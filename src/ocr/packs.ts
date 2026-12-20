@@ -238,11 +238,13 @@ export async function defaultPackFetch(
 export class OcrPackManager {
   readonly progress = new Map<string, OcrPackStatus>();
   private readonly inflight = new Map<string, Promise<StoredOcrPack>>();
+  private writes = Promise.resolve();
 
   constructor(
     private readonly store: OcrPackStore,
     private readonly fetchImpl: PackFetch = defaultPackFetch,
     private readonly catalog: readonly OcrPackMeta[] = OCR_PACK_CATALOG,
+    private readonly setEnabled?: (id: string, enabled: boolean) => Promise<void>,
   ) {}
 
   private meta(id: string): OcrPackMeta | undefined {
@@ -250,6 +252,7 @@ export class OcrPackManager {
   }
 
   async status(): Promise<OcrPackStatus[]> {
+    await this.writes;
     const ready = new Set(await this.store.listIds());
     return [
       ...DEFAULT_TESS_LANGS.map((id) => ({
@@ -320,7 +323,7 @@ export class OcrPackManager {
         data,
         ts: Date.now(),
       };
-      await this.store.put(pack);
+      await this.commit(id, pack);
       this.progress.set(id, { id, name: meta.name, bytes: pack.bytes, status: 'ready' });
       return pack;
     } catch (e) {
@@ -339,16 +342,38 @@ export class OcrPackManager {
   async remove(id: string): Promise<void> {
     const meta = this.meta(id);
     if (!meta) throw new Error('unknown OCR pack: ' + id);
-    await this.store.delete(id);
+    await this.inflight.get(id)?.catch(() => undefined);
+    await this.commit(id);
     this.progress.delete(id);
-    await clearTesseractLangCache(id);
+  }
+
+  /** Downloads run concurrently. Serialize publication and restore the old
+   * file if the separate settings store rejects an enable/disable change. */
+  private commit(id: string, pack?: StoredOcrPack): Promise<void> {
+    const work = this.writes.then(async () => {
+      const previous = await this.store.get(id);
+      if (pack) await this.store.put(pack);
+      else await this.store.delete(id);
+      try {
+        if (!pack) await clearTesseractLangCache(id);
+        await this.setEnabled?.(id, !!pack);
+      } catch (error) {
+        if (previous) await this.store.put(previous);
+        else await this.store.delete(id);
+        throw error;
+      }
+    });
+    this.writes = work.catch(() => undefined);
+    return work;
   }
 
   async getReady(id: string): Promise<StoredOcrPack | undefined> {
+    await this.writes;
     const pack = await this.store.get(id);
     if (!pack) return undefined;
     const meta = this.meta(id);
-    if (meta && pack.sha256 !== meta.sha256) {
+    if (!meta || pack.sha256 !== meta.sha256 || pack.data.byteLength !== pack.bytes ||
+        await sha256Hex(pack.data) !== meta.sha256) {
       await this.store.delete(id);
       this.progress.delete(id);
       await clearTesseractLangCache(id);
@@ -358,7 +383,20 @@ export class OcrPackManager {
   }
 
   async readyIds(): Promise<string[]> {
+    await this.writes;
     return this.store.listIds();
+  }
+
+  async prepare(requested: string[], extraLangs: string[]): Promise<{ langs: string[]; missing: string[] }> {
+    const ready: string[] = [];
+    for (const id of new Set([...requested, ...extraLangs])) {
+      if (!this.meta(id)) continue;
+      const pack = await this.getReady(id);
+      if (!pack) continue;
+      await seedTesseractLangCache(id, pack.data);
+      ready.push(id);
+    }
+    return resolveTessLangs(requested, extraLangs, ready);
   }
 }
 
@@ -400,33 +438,7 @@ export function ocrMissingPackMessage(missing: string[]): string | null {
  * Drop a seeded tesseract.js idb-keyval traineddata entry (M-63).
  */
 export async function clearTesseractLangCache(lang: string): Promise<void> {
-  if (typeof indexedDB === 'undefined') return;
-  await new Promise<void>((resolve, reject) => {
-    const req = indexedDB.open('keyval-store', 1);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains('keyval')) db.createObjectStore('keyval');
-    };
-    req.onerror = () => reject(req.error ?? new Error('tesseract cache open failed'));
-    req.onsuccess = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains('keyval')) {
-        db.close();
-        resolve();
-        return;
-      }
-      const tx = db.transaction('keyval', 'readwrite');
-      tx.objectStore('keyval').delete('./' + lang + '.traineddata');
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        reject(tx.error ?? new Error('tesseract cache delete failed'));
-      };
-    };
-  });
+  return updateTesseractCache(lang);
 }
 
 /**
@@ -434,6 +446,10 @@ export async function clearTesseractLangCache(lang: string): Promise<void> {
  * without fetching them from langPath (vendor/tessdata only has eng/chi_sim).
  */
 export async function seedTesseractLangCache(lang: string, data: ArrayBuffer): Promise<void> {
+  return updateTesseractCache(lang, data);
+}
+
+async function updateTesseractCache(lang: string, data?: ArrayBuffer): Promise<void> {
   if (typeof indexedDB === 'undefined') return;
   await new Promise<void>((resolve, reject) => {
     const req = indexedDB.open('keyval-store', 1);
@@ -449,16 +465,25 @@ export async function seedTesseractLangCache(lang: string, data: ArrayBuffer): P
         resolve();
         return;
       }
-      const tx = db.transaction('keyval', 'readwrite');
-      tx.objectStore('keyval').put(new Uint8Array(data), './' + lang + '.traineddata');
-      tx.oncomplete = () => {
+      let finished = false;
+      const finish = (error?: unknown) => {
+        if (finished) return;
+        finished = true;
         db.close();
-        resolve();
+        if (error) reject(error);
+        else resolve();
       };
-      tx.onerror = () => {
-        db.close();
-        reject(tx.error ?? new Error('tesseract cache write failed'));
-      };
+      try {
+        const tx = db.transaction('keyval', 'readwrite');
+        tx.oncomplete = () => finish();
+        tx.onerror = tx.onabort = () => finish(tx.error ?? new Error('tesseract cache transaction failed'));
+        const store = tx.objectStore('keyval');
+        const key = './' + lang + '.traineddata';
+        if (data) store.put(new Uint8Array(data), key);
+        else store.delete(key);
+      } catch (error) {
+        finish(error);
+      }
     };
   });
 }

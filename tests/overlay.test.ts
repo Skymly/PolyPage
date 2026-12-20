@@ -4,7 +4,7 @@
  * getBoundingClientRect after scroll / resize, batched on rAF.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { applyImageOverlay, relayoutAll, removeImageOverlay, scheduleRelayout } from '../src/ocr/overlay';
+import { applyImageOverlay, removeImageOverlay, scheduleRelayout } from '../src/ocr/overlay';
 
 function mockRect(el: HTMLElement, rect: { left: number; top: number; width: number; height: number }): void {
   vi.spyOn(el, 'getBoundingClientRect').mockReturnValue({
@@ -26,6 +26,7 @@ describe('image overlay relayout', () => {
   afterEach(() => {
     removeImageOverlay();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it('recomputes host box from the image rect after a move', () => {
@@ -36,16 +37,30 @@ describe('image overlay relayout', () => {
     document.body.appendChild(img);
     mockRect(img, { left: 10, top: 20, width: 200, height: 100 });
     applyImageOverlay(img, [
-      { text: 'HELLO', translation: '你好', bbox: { x0: 0, y0: 0, x1: 80, y1: 20 } },
+      { text: 'HELLO', translation: '你好', bbox: { x0: 12, y0: 10, x1: 92, y1: 30 } },
+      { text: 'WORLD', translation: '世界', bbox: { x0: 22, y0: 45, x1: 152, y1: 70 } },
     ]);
     const host = document.querySelector('.wt-ocr-overlay-host') as HTMLElement;
     expect(host.style.left).toBe('10px');
     expect(host.style.top).toBe('20px');
 
-    mockRect(img, { left: 40, top: 80, width: 200, height: 100 });
-    relayoutAll();
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => frames.push(cb));
+    const boxes = () => [...host.children].map(el => {
+      const {left,top,width,height}=(el as HTMLElement).style;
+      return [left,top,width,height];
+    });
+    expect(boxes()).toEqual([['12px','10px','80px','20px'],['22px','45px','130px','25px']]);
+    mockRect(img, { left: 40, top: 80, width: 400, height: 300 });
+    for (const name of ['scroll','resize','scroll']) window.dispatchEvent(new Event(name));
+    expect(frames).toHaveLength(1);
+    frames[0](10);
+    expect(boxes()).toEqual([['24px','30px','160px','60px'],['44px','135px','260px','75px']]);
     expect(host.style.left).toBe('40px');
     expect(host.style.top).toBe('80px');
+    removeImageOverlay(img);
+    window.dispatchEvent(new Event('scroll'));
+    expect(frames).toHaveLength(1);
     img.remove();
   });
 

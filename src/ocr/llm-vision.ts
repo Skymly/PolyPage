@@ -8,8 +8,7 @@
 import { ProviderError } from '../providers/provider';
 import type { TranslationContext, TranslationProvider } from '../providers/provider';
 import type { OcrSegment } from '../shared/types';
-import { stripThinkTags } from '../shared/sanitize';
-import { stripCodeFences } from '../shared/utils';
+import { stripCodeFences, stripReasoningBlocks } from '../shared/utils';
 import type { ImageInput, OcrEngine } from './engine';
 import type { OcrResult } from '../shared/types';
 
@@ -34,7 +33,9 @@ function pickString(obj: Record<string, unknown>, keys: string[]): string | null
  * key names; throws attributed ProviderError('invalid_response') otherwise.
  */
 export function parseVisionResponse(content: string): OcrSegment[] {
-  const cleaned = stripCodeFences(stripThinkTags(content)).trim();
+  // Only remove surrounding reasoning. Literal tags in JSON source strings
+  // belong to the screenshot; translations are sanitized after parsing.
+  const cleaned = stripCodeFences(stripReasoningBlocks(content)).trim();
   if (cleaned === '') {
     throw new ProviderError('invalid_response', '视觉模型返回了空内容');
   }

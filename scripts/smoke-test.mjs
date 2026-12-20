@@ -10,24 +10,32 @@
  *    site rules, selection translate, SSE streaming hover, bilingual export,
  *    the REAL .NET gateway via Native Messaging, and failover chains.
  *
- * The DevTools pipe loads the unpacked build and returns its extension ID.
+ * All commands go to the child browser's private DevTools pipe.
+ * --isolated omits system installation, registry access and the installed-host case.
  *
  * Env overrides (M-91): EDGE_PATH, SMOKE_PORT_PAGE / SMOKE_PORT_API /
  * SMOKE_PORT_XORIGIN, SMOKE_CDP_PORT, FFMPEG_PATH.
  */
 import { createServer } from 'node:http';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
+import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import os from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_GATEWAY_EXE, ensurePublishedGateway } from './ensure-gateway-publish.mjs';
+import { openFixtureBrowser } from './chromium-fixture.mjs';
+import { activeSmokeHost, autoTranslationComplete, cueComplete, fixtureReady, hoverComplete, hoverSentence, recoveredPdf, replyToAsr,
+  smokeHosts, syntheticVideo, tmComplete, tmHit, tmSentence } from './smoke-checks.mjs';
+import { hasThinkResidue } from './translation-output-check.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const distDir = path.join(root, 'dist');
+const isolated = process.argv.includes('--isolated');
+if (process.argv.slice(2).some(arg => arg !== '--isolated')) throw Error('Usage: smoke-test.mjs [--isolated]');
 function envPort(name, fallback) {
   const raw = process.env[name];
   if (raw == null || raw === '') return fallback;
@@ -41,23 +49,17 @@ function envPort(name, fallback) {
 const PORT_PAGE = envPort('SMOKE_PORT_PAGE', 8123);
 const PORT_API = envPort('SMOKE_PORT_API', 8124);
 const PORT_XORIGIN = envPort('SMOKE_PORT_XORIGIN', 8125);
-const PORT_CDP = envPort('SMOKE_CDP_PORT', 9222);
+const PORT_CDP = !isolated && process.env.SMOKE_CDP_PORT ? envPort('SMOKE_CDP_PORT', 9222) : undefined;
 const BROWSER =
   process.env.EDGE_PATH ||
   'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
 const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
 const GATEWAY_EXE = DEFAULT_GATEWAY_EXE;
-const PRODUCTION_HOST_NAME = 'com.skymly.polypage.gateway';
-const HOST_NAME = 'com.skymly.polypage.gateway.smoke';
+const { installed: HOST_NAME, missing: MISSING_HOST } = smokeHosts();
 const LOCAL_APP_DATA = process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local');
 const GATEWAY_DIR = path.join(LOCAL_APP_DATA, 'PolyPage');
 const HOST_MANIFEST = path.join(GATEWAY_DIR, `${HOST_NAME}.json`);
 const SMOKE_INSTALLED_EXE = path.join(GATEWAY_DIR, `${HOST_NAME}.exe`);
-const NMH_ROOTS = [
-  'Software\\Google\\Chrome\\NativeMessagingHosts',
-  'Software\\Microsoft\\Edge\\NativeMessagingHosts',
-  'Software\\Mozilla\\NativeMessagingHosts',
-];
 
 /* ------------------------------- test fixtures ------------------------------- */
 
@@ -254,35 +256,13 @@ const videoPage = `<!doctype html>
 <html><head><meta charset="utf-8"><title>Video</title></head>
 <body>
   <p id="vid-caption">A fixture video with a WebVTT subtitle track.</p>
-  <video id="vid" width="480" height="270" controls preload="metadata" style="background:#000;">
+  <video id="vid" width="480" height="270" controls src="/clip.webm" preload="auto" style="background:#000;">
     <track kind="subtitles" src="/subs.vtt" srclang="en" label="English" default />
   </video>
 </body></html>`;
 
-function loadCaptionlessWebm() {
-  const dir = path.join(root, 'scripts', 'fixtures');
-  const out = path.join(dir, 'captionless.webm');
-  if (existsSync(out)) {
-    const buf = readFileSync(out);
-    if (buf.byteLength > 32) return buf;
-  }
-  mkdirSync(dir, { recursive: true });
-  const ffmpeg = spawnSync(
-    FFMPEG,
-    ['-y', '-f', 'lavfi', '-i', 'anullsrc=r=16000:cl=mono', '-t', '1', '-c:a', 'libopus', out],
-    { stdio: 'ignore' },
-  );
-  if (ffmpeg.status === 0 && existsSync(out)) return readFileSync(out);
-  const why = ffmpeg.error?.message || `exit ${ffmpeg.status}`;
-  console.warn(
-    `WARN: ffmpeg unavailable (${why}). Set FFMPEG_PATH or install ffmpeg. Using a tiny WebM stub; ASR media assertions may be weak.`,
-  );
-  // Fallback: tiny WebM header. Content script fetch-src fallback still
-  // uploads these bytes to the mock /audio/transcriptions endpoint.
-  return Buffer.from('GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQRChYECGFOA', 'base64');
-}
-
-const clipWebm = loadCaptionlessWebm();
+// Set FFMPEG_PATH when FFmpeg with libvpx and libopus is not on PATH.
+const clipWebm = syntheticVideo(FFMPEG);
 
 const captionlessPage = `<!doctype html>
 <html><head><meta charset="utf-8"><title>Captionless</title></head>
@@ -303,8 +283,8 @@ function startPageServer() {
         '/selection.html': selectionPage,
         '/inline.html': inlinePage,
         '/nav.html': navPage,
-  '/tm-a.html': `<!doctype html><html><body><p id="tm-sent">The translation memory should reuse this exact sentence.</p></body></html>`,
-  '/tm-b.html': `<!doctype html><html><body><p id="tm-sent">The translation memory should reuse this exact sentence.</p></body></html>`,
+        '/tm-a.html': `<!doctype html><p id="tm-sent">${tmSentence}</p>`,
+        '/tm-b.html': `<!doctype html><p id="tm-sent">${tmSentence}</p>`,
         '/image.html': imagePage,
         '/tess-image.html': tessImagePage,
         '/video.html': videoPage,
@@ -328,8 +308,12 @@ function startPageServer() {
         return res.end(subtitleVtt);
       }
       if (pathOnly === '/clip.webm') {
-        res.writeHead(200, { 'Content-Type': 'video/webm' });
-        return res.end(clipWebm);
+        const start = Number(req.headers.range?.match(/^bytes=(\d+)-/)?.[1] ?? 0);
+        res.writeHead(req.headers.range ? 206 : 200, {
+          'Content-Type': 'video/webm', 'Content-Length': clipWebm.length - start, 'Accept-Ranges':'bytes',
+          ...(req.headers.range ? { 'Content-Range': `bytes ${start}-${clipWebm.length-1}/${clipWebm.length}` } : {}),
+        });
+        return res.end(clipWebm.subarray(start));
       }
       const html = pages[pathOnly];
       if (!html) {
@@ -357,21 +341,23 @@ function startMockApi() {
   let requests = 0;
   let sseRequests = 0;
   let visionRequests = 0;
-  let asrRequests = 0;
+  const audio = [];
+  const history = [];
+  let pending = 0;
+  const hover = Promise.withResolvers();
+  const pdf = { target: 'The bilingual reader extracts text layers page by page.', held: false,
+    interrupted: false, replayed: 0, enabled: false };
   const server = createServer((req, res) => {
+    if (!['/v1/chat/completions', '/custom-translate', '/slow-translate'].includes(req.url)) {
+      return void replyToAsr(req, res, bytes => audio.push(bytes));
+    }
+    if (req.method !== 'POST') return res.writeHead(405).end();
+    pending++;
+    res.once('close', () => pending--);
     let body = '';
+    req.setEncoding('utf8');
     req.on('data', (c) => (body += c));
     req.on('end', async () => {
-      if ((req.url ?? '').includes('/audio/transcriptions')) {
-        asrRequests++;
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(
-          JSON.stringify({
-            text: 'Hello from ASR',
-            segments: [{ start: 0, end: 2, text: 'Hello from ASR' }],
-          }),
-        );
-      }
       requests++;
       let parsed;
       try {
@@ -384,6 +370,15 @@ function startMockApi() {
       // 2.0: deliberately slow endpoint for the cancel-on-restore phase.
       if ((req.url ?? '').startsWith('/slow-translate')) {
         const slowTexts = Array.isArray(parsed.q) ? parsed.q : [];
+        if (pdf.enabled && slowTexts.some(t => t.startsWith(pdf.target))) {
+          if (!pdf.held) {
+            pdf.held = true;
+            pdf.text = slowTexts.find(t => t.startsWith(pdf.target));
+            res.once('close', () => { pdf.interrupted = !res.writableEnded; });
+            return; // Old request can never deliver a successful response.
+          }
+          pdf.replayed++;
+        }
         await sleep(2000);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(
@@ -433,6 +428,8 @@ function startMockApi() {
       const singleMatch = user.match(/Translate the following text from [^:]+:\s*\n\n([\s\S]+)$/);
       const texts =
         numbered.length > 0 ? numbered : [singleMatch ? singleMatch[1].trim() : user.trim()];
+      const target = user.match(/^Translate the following (?:text|\d+ texts) from .+? to (.+?)[.:]$/m)?.[1];
+      for (const text of texts) history.push({ text, stream: parsed.stream === true, target });
       const translations = texts.map((t) =>
         String(t).includes('Open source software')
           ? `<think>internal reasoning should not leak</think>[译] ${t}`
@@ -455,6 +452,7 @@ function startMockApi() {
           res.write(
             `data: ${JSON.stringify({ choices: [{ delta: { content: chunk } }] })}\n\n`,
           );
+          if (texts[0] === hoverSentence && chunk === chunks[0]) await hover.promise;
           await sleep(40);
         }
         res.write('data: [DONE]\n\n');
@@ -473,7 +471,9 @@ function startMockApi() {
         count: () => requests,
         sseCount: () => sseRequests,
         visionCount: () => visionRequests,
-        asrCount: () => asrRequests,
+        asrCount: () => audio.length,
+        pending: () => pending,
+        audio, history, hover, pdf,
       }),
     );
   });
@@ -481,14 +481,14 @@ function startMockApi() {
 
 /* --------------------------------- CDP client -------------------------------- */
 
-async function fetchJson(url) {
-  const res = await fetch(url);
-  return res.json();
+let browserCdp;
+async function targets() {
+  return (await browserCdp.send('Target.getTargets')).targetInfos;
 }
 
-function truncateExpr(expression, max = 240) {
-  const oneLine = String(expression).replace(/\s+/g, ' ').trim();
-  return oneLine.length <= max ? `${oneLine}` : `${oneLine.slice(0, max)}…`;
+async function connect(target) {
+  const session = await browserCdp.attach(target.targetId);
+  return { ...session, eval: (expression, timeoutMs) => session.eval(expression, { timeoutMs }) };
 }
 
 async function captureSmokeScreenshot() {
@@ -496,10 +496,9 @@ async function captureSmokeScreenshot() {
   mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `crash-${Date.now()}.png`);
   try {
-    const targets = await fetchJson(`http://127.0.0.1:${PORT_CDP}/json`);
-    const page = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+    const page = (await targets()).find((t) => t.type === 'page');
     if (!page) return null;
-    const client = await CDP.connect(page.webSocketDebuggerUrl);
+    const client = await connect(page);
     try {
       const { data } = await client.send('Page.captureScreenshot', { format: 'png' }, 8000);
       if (!data) return null;
@@ -513,248 +512,34 @@ async function captureSmokeScreenshot() {
   }
 }
 
-class CDP {
-  constructor(ws) {
-    this.ws = ws;
-    this.seq = 0;
-    this.pending = new Map();
-  }
-  static async connect(wsUrl) {
-    const ws = new WebSocket(wsUrl);
-    await new Promise((resolve, reject) => {
-      ws.addEventListener('open', resolve, { once: true });
-      ws.addEventListener('error', () => reject(new Error('ws connect failed')), { once: true });
-    });
-    const client = new CDP(ws);
-    ws.addEventListener('message', (ev) => {
-      const msg = JSON.parse(String(ev.data));
-      if (msg.id && client.pending.has(msg.id)) {
-        const { resolve, reject } = client.pending.get(msg.id);
-        client.pending.delete(msg.id);
-        if (msg.error) reject(new Error(JSON.stringify(msg.error)));
-        else resolve(msg.result);
-      }
-    });
-    return client;
-  }
-  send(method, params = {}, timeoutMs = 20000) {
-    const id = ++this.seq;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
-      setTimeout(() => {
-        if (this.pending.has(id)) {
-          this.pending.delete(id);
-          const expr =
-            typeof params?.expression === 'string' ? ` expr=${truncateExpr(params.expression)}` : '';
-          reject(new Error(`CDP timeout: ${method}${expr}`));
-        }
-      }, timeoutMs);
-    });
-  }
-  async eval(expression, timeoutMs = 20000) {
-    try {
-      const { result, exceptionDetails } = await this.send(
-        'Runtime.evaluate',
-        { expression, awaitPromise: true, returnByValue: true },
-        timeoutMs,
-      );
-      if (exceptionDetails) {
-        throw new Error(
-          `evaluate failed: ${JSON.stringify(exceptionDetails)}\n  expression: ${truncateExpr(expression, 400)}`,
-        );
-      }
-      return result?.value;
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      if (msg.includes('\n  expression:')) throw e;
-      const err = new Error(`${msg}\n  expression: ${truncateExpr(expression, 400)}`);
-      throw err;
-    }
-  }
-  close() {
-    try {
-      this.ws.close();
-    } catch {
-      /* ignore */
-    }
-  }
-}
-
-async function waitForTarget(port, predicate, label, timeoutMs = 20000) {
+async function until(label, test, timeoutMs = 6000) {
   const deadline = Date.now() + timeoutMs;
-  let lastError = null;
   while (Date.now() < deadline) {
-    try {
-      const targets = await fetchJson(`http://127.0.0.1:${port}/json`);
-      const found = targets.find(predicate);
-      if (found) return found;
-    } catch (e) {
-      lastError = e; // DevTools port not up yet
-    }
-    await sleep(400);
+    const found = await test();
+    if (found) return found;
+    await sleep(50);
   }
-  throw new Error(
-    `timed out waiting for target: ${label}${lastError ? ` (last error: ${lastError.message})` : ''}`,
-  );
+  throw Error(`Timed out: ${label}`);
 }
 
-/** Use the browser pipe for extension installation, then use target WebSockets. */
-function loadUnpackedExtension(browser, dir) {
-  const input = browser.stdio[3];
-  const output = browser.stdio[4];
-  return new Promise((resolve, reject) => {
-    let buffer = '';
-    const finish = (error, id) => {
-      clearTimeout(timer);
-      output.off('data', onData);
-      browser.off('exit', onExit);
-      browser.off('error', onError);
-      if (error) reject(error);
-      else resolve(id);
-    };
-    const onError = (error) => finish(error);
-    const onExit = () => finish(new Error('Edge exited before the extension was loaded'));
-    const onData = (chunk) => {
-      buffer += chunk;
-      for (let end = buffer.indexOf('\0'); end !== -1; end = buffer.indexOf('\0')) {
-        let message;
-        try {
-          message = JSON.parse(buffer.slice(0, end));
-        } catch {
-          finish(new Error('Edge returned an invalid DevTools pipe response'));
-          return;
-        }
-        buffer = buffer.slice(end + 1);
-        if (message.id !== 1) continue;
-        const id = message.result?.id;
-        if (/^[a-p]{32}$/.test(id ?? '')) finish(null, id);
-        else finish(new Error(message.error?.message ?? 'Edge did not return an extension ID'));
-        return;
-      }
-    };
-    const timer = setTimeout(() => finish(new Error('Timed out loading the unpacked extension')), 20000);
-    browser.once('exit', onExit);
-    browser.once('error', onError);
-    input.on('error', onError);
-    output.on('error', onError);
-    output.setEncoding('utf8');
-    output.on('data', onData);
-    input.write(JSON.stringify({ id: 1, method: 'Extensions.loadUnpacked', params: { path: dir } }) + '\0');
-  });
+function waitForTarget(predicate, label, timeoutMs = 20000) {
+  return until(label, async () => (await targets()).find(predicate), timeoutMs);
 }
 /* ----------------------------------- main ------------------------------------ */
 
-// Refuse to run against a stale browser from a previous run.
-try {
-  await fetch(`http://127.0.0.1:${PORT_CDP}/json/version`);
-  console.error(`ABORT: something is already listening on port ${PORT_CDP} (stale browser?). Kill it first.`);
-  process.exit(2);
-} catch {
-  // port free — good
+if (!existsSync(BROWSER)) {
+  throw new Error(`Edge not found at ${BROWSER}. Set EDGE_PATH to msedge.exe.`);
 }
 
-function killTree(proc) {
-  if (process.platform === 'win32') {
-    try {
-      spawnSync('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
-    } catch {
-      /* ignore */
-    }
-    for (let i = 0; i < 10; i++) {
-      const out = spawnSync('netstat', ['-ano'], { encoding: 'utf8' }).stdout ?? '';
-      const line = out.split('\n').find((l) => l.includes(':' + PORT_CDP) && l.includes('LISTENING'));
-      if (!line) break;
-      const pid = line.trim().split(/\s+/).pop();
-      if (pid) spawnSync('taskkill', ['/F', '/T', '/PID', pid], { stdio: 'ignore' });
-    }
-  } else {
-    try {
-      proc.kill('SIGKILL');
-    } catch {
-      /* ignore */
-    }
-  }
-}
-
-function nmhKey(root, hostName) {
-  return `HKCU\\${root}\\${hostName}`;
-}
-
-function queryRegDefault(key) {
-  const r = spawnSync('reg', ['query', key, '/ve'], { encoding: 'utf8' });
-  if (r.status !== 0) return null;
-  const m = (r.stdout || '').match(/REG_SZ\s+(.+)$/m);
-  return m ? m[1].trim() : null;
-}
-
-function snapshotHost(hostName) {
-  const keys = {};
-  for (const root of NMH_ROOTS) {
-    const key = nmhKey(root, hostName);
-    keys[key] = queryRegDefault(key);
-  }
-  const exeName =
-    hostName === PRODUCTION_HOST_NAME ? 'PolyPage.Gateway.exe' : `${hostName}.exe`;
-  const fileMap = {};
-  for (const name of [`${hostName}.json`, `${hostName}.firefox.json`, exeName]) {
-    const p = path.join(GATEWAY_DIR, name);
-    fileMap[p] = existsSync(p) ? readFileSync(p) : null;
-  }
-  return { keys, files: fileMap };
-}
-
-function restoreHostSnapshot(label, snap) {
-  let restored = 0;
-  for (const [filePath, bytes] of Object.entries(snap.files)) {
-    const exists = existsSync(filePath);
-    if (bytes == null) {
-      if (exists) {
-        try {
-          rmSync(filePath, { force: true });
-          restored++;
-        } catch {
-          /* locked copy — finally still uninstalled the smoke host */
-        }
-      }
-      continue;
-    }
-    const current = exists ? readFileSync(filePath) : null;
-    if (!current || Buffer.compare(current, bytes) !== 0) {
-      writeFileSync(filePath, bytes);
-      restored++;
-    }
-  }
-  for (const [key, value] of Object.entries(snap.keys)) {
-    const current = queryRegDefault(key);
-    if (value == null) {
-      if (current != null) {
-        spawnSync('reg', ['delete', key, '/f'], { stdio: 'ignore' });
-        restored++;
-      }
-      continue;
-    }
-    if (current !== value) {
-      spawnSync('reg', ['add', key, '/ve', '/t', 'REG_SZ', '/d', value, '/f'], { stdio: 'ignore' });
-      restored++;
-    }
-  }
-  if (restored > 0) {
-    console.log(`Restored ${restored} production ${label} artefact(s) after smoke.`);
-  }
-}
-
+let ownsInstallation = false;
 function uninstallSmokeHost() {
-  spawnSync(GATEWAY_EXE, ['--host-name', HOST_NAME, '--uninstall'], { stdio: 'ignore' });
+  if (isolated || !ownsInstallation) return;
+  const run = spawnSync(GATEWAY_EXE, ['--host-name', HOST_NAME, '--uninstall'], { stdio: 'ignore' });
+  if (run.status !== 0) throw Error('Smoke gateway removal failed: ' + HOST_NAME);
+  ownsInstallation = false;
 }
 
-process.on('exit', () => {
-  try {
-    uninstallSmokeHost();
-  } catch {
-    /* ignore */
-  }
-});
+if (!isolated) ensurePublishedGateway(GATEWAY_EXE);
 
 const pageServer = await startPageServer();
 const xoriginServer = await startCrossOriginServer();
@@ -785,55 +570,6 @@ await writeFile(
   }),
 );
 
-// M-17: never install / talk to a stale publish/ exe.
-try {
-  ensurePublishedGateway(GATEWAY_EXE);
-} catch (e) {
-  console.error(e instanceof Error ? e.message : e);
-  process.exit(1);
-}
-
-const productionSnapshot = snapshotHost(PRODUCTION_HOST_NAME);
-uninstallSmokeHost();
-
-// Isolated smoke host — never --install the production host name (M-45).
-if (existsSync(GATEWAY_EXE)) {
-  const install = spawnSync(
-    GATEWAY_EXE,
-    ['--host-name', HOST_NAME, '--install', '--allow', 'chrome-extension://placeholder/'],
-    { encoding: 'utf8' },
-  );
-  gatewayInstalled = install.status === 0;
-  console.log(
-    gatewayInstalled
-      ? `Gateway smoke host ${HOST_NAME} installed.`
-      : `Gateway install failed: ${install.stderr || install.stdout}`,
-  );
-} else {
-  console.log(`WARN: gateway exe not found at ${GATEWAY_EXE} — native-host phases will fail.`);
-}
-
-const profileDir = await mkdtemp(path.join(tmpdir(), 'polypage-smoke-'));
-const browserArgs = [
-  '--headless=new',
-  '--no-first-run',
-  '--no-default-browser-check',
-  '--disable-gpu',
-  '--disable-sync',
-  '--remote-debugging-pipe',
-  '--enable-unsafe-extension-debugging',
-  `--remote-debugging-port=${PORT_CDP}`,
-  '--user-data-dir=' + profileDir,
-  'about:blank',
-];
-if (!existsSync(BROWSER)) {
-  throw new Error(`Edge not found at ${BROWSER}. Set EDGE_PATH to msedge.exe.`);
-}
-const browser = spawn(BROWSER, browserArgs, {
-  stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
-  env: { ...process.env, POLYPAGE_GATEWAY_CONFIG: gatewayConfigPath },
-});
-
 let failures = 0;
 let passed = 0;
 let lastCheckName = '(none yet)';
@@ -858,6 +594,7 @@ function providerOpenAi(id, name, baseUrl) {
     baseUrl,
     apiKey: 'test-key',
     model: 'mock-model',
+    transcriptionModel: 'whisper-1',
     sourceLanguage: 'English',
     targetLanguage: 'Chinese',
     timeoutMs: 15000,
@@ -902,14 +639,14 @@ function settingsPayload(overrides) {
 let ext = null;
 let extensionId = null;
 
-/** Send a command to the content script of the tab whose URL matches prefix. */
-function sendToTabWithUrl(urlPrefix, cmdJson) {
+/** Target an exact fixture URL. Only readiness probes address the top frame alone. */
+function sendToTabWithUrl(url, cmdJson, topOnly = false) {
   return `
     (async () => {
       const tabs = await chrome.tabs.query({});
-      const tab = tabs.find((t) => (t.url ?? '').startsWith(${JSON.stringify(urlPrefix)}));
-      if (!tab) throw new Error('no tab matching ${urlPrefix.replace(/'/g, '')}');
-      return await chrome.tabs.sendMessage(tab.id, ${cmdJson});
+      const tab = tabs.find((t) => t.url === ${JSON.stringify(url)});
+      if (!tab) throw new Error('no tab matching ' + ${JSON.stringify(url)});
+      return await chrome.tabs.sendMessage(tab.id, ${cmdJson}${topOnly ? ', {frameId:0}' : ''});
     })()`;
 }
 
@@ -924,27 +661,50 @@ async function requestImageOcr(urlPrefix, src) {
   );
 }
 
-/** Open a fixture page in a new tab. */
-async function openPage(browserCdp, url) {
-  await browserCdp.send('Target.createTarget', { url });
+async function hoverFixtureImage(client, reload = false) {
+  const previous = reload ? await client.eval('performance.timeOrigin') : null;
+  if (reload) await client.eval('location.reload()');
+  const deadline = Date.now() + 6000;
+  // The caption is indexed after the image controller has received settings.
+  const point = await until('image and content listener ready', () => client.eval(`(() => {
+    const img = document.querySelector('#photo');
+    if (performance.timeOrigin === ${previous} || !img?.naturalWidth ||
+        !document.querySelector('p[data-wt-id]')) return null;
+    const r = img.getBoundingClientRect();
+    return {x:r.left + 12, y:r.top + r.height/2};
+  })()`).catch(() => null));
+  await client.send('Input.dispatchMouseEvent', {type:'mouseMoved', x:1, y:1});
+  await client.send('Input.dispatchMouseEvent', {type:'mouseMoved', ...point});
+  return until('visible OCR hover entry', () => client.eval(`(() => {
+    const button = document.querySelector('.wt-img-btn');
+    const r = button?.getBoundingClientRect();
+    if (!r?.width || !r.height) return null;
+    const x = r.left + r.width/2, y = r.top + r.height/2;
+    return document.elementFromPoint(x,y) === button && {x,y,title:button.title,cursor:button.style.cursor};
+  })()`), deadline - Date.now());
 }
 
-async function pageFor(urlPrefix) {
-  const target = await waitForTarget(
-    PORT_CDP,
-    (t) => t.type === 'page' && t.url.startsWith(urlPrefix),
-    urlPrefix,
-  );
-  const client = await CDP.connect(target.webSocketDebuggerUrl);
+/** CDP can report a new target before tabs.query or the content script is ready.
+ * Retry only the read-only probe; a translate command must run exactly once. */
+async function openPage(browserCdp, url) {
+  const deadline = Date.now() + 20000;
+  const target = await browserCdp.send('Target.createTarget', { url });
+  const client = await connect(target);
   await client.send('Runtime.enable');
+  await until(`fixture ready: ${url}`, async () => {
+    const loaded = await client.eval(`location.href === ${JSON.stringify(url)} &&
+      document.readyState === 'complete'`).catch(() => false);
+    if (!loaded || !url.startsWith('http:')) return loaded;
+    const state = await ext.eval(sendToTabWithUrl(url, `{type:'wt:get-state'}`, true)).catch(() => null);
+    return fixtureReady(state, url);
+  }, deadline - Date.now());
   return client;
 }
 
 async function closePage(browserCdp, urlPrefix) {
-  const targets = await fetchJson(`http://127.0.0.1:${PORT_CDP}/json`);
-  for (const t of targets.filter((x) => x.type === 'page' && x.url.startsWith(urlPrefix))) {
+  for (const t of (await targets()).filter((x) => x.type === 'page' && x.url.startsWith(urlPrefix))) {
     try {
-      await browserCdp.send('Target.closeTarget', { targetId: t.id });
+      await browserCdp.send('Target.closeTarget', { targetId: t.targetId });
     } catch {
       /* ignore */
     }
@@ -953,16 +713,31 @@ async function closePage(browserCdp, urlPrefix) {
 }
 
 async function visitReaderPage(viewer, number, selector) {
-  await viewer.eval(`(() => {
-    const field = document.querySelector('#page-number');
-    field.value = '${number}';
-    document.querySelector('#page-jump').requestSubmit();
-  })()`);
-  for (let i = 0; i < 60; i++) {
-    if (await viewer.eval(`!!document.querySelector(${JSON.stringify(`[data-page="${number}"] ${selector}`)})`)) return;
-    await sleep(150);
+  const deadline = Date.now() + 9000;
+  try {
+    await until('PDF jump form ready', () => viewer.eval(`(() => {
+      const form = document.querySelector('#page-jump');
+      const field = document.querySelector('#page-number');
+      if (!form?.offsetWidth || !field || document.querySelector('#document')?.getAttribute('aria-busy') !== 'false') return false;
+      field.value = '${number}';
+      let handled = false;
+      form.addEventListener('submit', event => { handled = event.defaultPrevented; }, {once:true});
+      form.requestSubmit();
+      if (!handled) throw Error('Unhandled PDF page jump');
+      return true;
+    })()`), deadline - Date.now());
+    await until(`page ${number} shows ${selector}`, () =>
+      viewer.eval(`!!document.querySelector(${JSON.stringify(`[data-page="${number}"] ${selector}`)})`),
+      deadline - Date.now());
+  } catch (error) {
+    console.error('PDF reader state:', await viewer.eval(`({
+      hasSource: new URLSearchParams(location.search).has('src'),
+      busy: document.querySelector('#document')?.getAttribute('aria-busy'),
+      progress: document.querySelector('#progress')?.textContent,
+      error: document.querySelector('#fatal:not(.hidden),.page-error,.dst.error')?.textContent
+    })`).catch(() => null));
+    throw error;
   }
-  throw new Error(`Page ${number} did not show ${selector}`);
 }
 
 async function saveSettingsThroughExtension(payload) {
@@ -972,40 +747,101 @@ async function saveSettingsThroughExtension(payload) {
   return res?.ok === true;
 }
 
+async function reloadForLanguageCheck(page, url, label, accept, timeoutMs) {
+  const previous = await page.eval('performance.timeOrigin');
+  await page.eval('location.reload()');
+  let state;
+  try {
+    return await until(label, async () => {
+      // A tab can still answer messages from the old document, or lose the
+      // reply channel during the navigation. Wait inside the original deadline.
+      const ready = await page.eval(`performance.timeOrigin !== ${previous} &&
+        document.readyState === 'complete' && location.href === ${JSON.stringify(url)}`).catch(() => false);
+      if (!ready) return false;
+      state = await ext.eval(sendToTabWithUrl(url, `{type:'wt:get-state'}`)).catch(() => null);
+      return state?.frameUrl === url && accept(state) && state;
+    }, timeoutMs);
+  } catch (error) {
+    const { active, autoSkipped, pageLanguage, translated, pending, failed } = state ?? {};
+    console.error('Auto-translation state:', { active, autoSkipped, pageLanguage, translated, pending, failed });
+    throw error;
+  }
+}
+
+async function waitForTmPage(page, url) {
+  const value = await until('exact settled TM translation', async () => {
+    const text = await page.eval(`document.querySelector('#tm-sent + .wt-bilingual-block:not(.wt-bilingual-pending):not(.wt-bilingual-error)')?.textContent`);
+    const state = await ext.eval(sendToTabWithUrl(url, `{ type: 'wt:get-state' }`));
+    return tmComplete(text, state, mock.pending()) && text;
+  });
+  const stats = await ext.eval(`chrome.runtime.sendMessage({type:'tm-stats'})`);
+  return { ...stats, value, calls: mock.count() };
+}
+
+async function waitForCue(client, text) {
+  return until('bilingual cue: ' + text, async () => {
+    const rows = await client.eval(`(() => {
+      const box = document.querySelector('.wt-subtitle-host')?.shadowRoot?.querySelector('.wt-sub-box');
+      return {src:box?.querySelector('.wt-sub-src')?.textContent, dst:box?.querySelector('.wt-sub-dst')?.textContent};
+    })()`);
+    return cueComplete(rows, text) && rows;
+  }, 10000);
+}
+
+async function restartWorker(isExtensionWorker) {
+  const old = (await targets()).find(isExtensionWorker);
+  assert.ok(old?.targetId, 'No extension worker to terminate');
+  const oldId = old.targetId;
+  const closed = await browserCdp.send('Target.closeTarget', { targetId: oldId });
+  assert.equal(closed.success, true, 'Failed to terminate extension worker');
+  const oldGone = await until('old worker must disappear', async () =>
+    !(await targets()).some(t => t.targetId === oldId));
+  await until('new worker answers an extension request', () =>
+    ext.eval(`chrome.runtime.sendMessage({type:'get-cache-stats'}).then(r=>!!r).catch(()=>false)`, 4000).catch(()=>false));
+  const replacement = await waitForTarget(t => isExtensionWorker(t) && t.targetId !== oldId, 'distinct replacement worker', 6000);
+  return { oldId, newId: replacement.targetId, oldGone };
+}
+
+async function saveAndProbe(payload, hostName, worker) {
+  assert.ok(activeSmokeHost(JSON.parse(payload), hostName), 'Unexpected host in test configuration');
+  assert.ok(await saveSettingsThroughExtension(payload));
+  const current = await ext.eval(`chrome.runtime.sendMessage({type:'get-full-settings'}).then(r=>r.settings)`);
+  assert.ok(activeSmokeHost(current, hostName), 'Saved host differs from requested test host');
+  const status = await ext.eval(`chrome.runtime.sendMessage({v:6,type:'host-status',hostName:${JSON.stringify(hostName)}})`);
+  const seen = await worker.eval('globalThis.smokeHostsSeen');
+  assert.ok(seen.includes(hostName) && seen.every(name => [HOST_NAME,MISSING_HOST].includes(name)));
+  console.log('  Native target:', hostName, 'installed:', status.installed, 'protocol:', status.protocol);
+  return status;
+}
+
 try {
   const builtManifest = JSON.parse(await readFile(path.join(distDir, 'manifest.json'), 'utf8'));
-  extensionId = await loadUnpackedExtension(browser, distDir);
+  browserCdp = await openFixtureBrowser(distDir, { gatewayDirectory: path.dirname(gatewayConfigPath), debugPort: PORT_CDP });
+  extensionId = browserCdp.extensionId;
+  assert.match(extensionId, /^[a-p]{32}$/);
   const extensionOrigin = `chrome-extension://${extensionId}`;
   const workerUrl = `${extensionOrigin}/${builtManifest.background.service_worker}`;
   const isExtensionWorker = (target) => target.type === 'service_worker' && target.url === workerUrl;
 
-  // Now that we know the extension id, refresh the host manifest's
-  // allowed_origins so connectNative will accept it.
-  if (gatewayInstalled) {
-    try {
-      const manifest = JSON.parse(await readFile(HOST_MANIFEST, 'utf8'));
-      manifest.allowed_origins = [`chrome-extension://${extensionId}/`];
-      await writeFile(HOST_MANIFEST, JSON.stringify(manifest, null, 2));
-    } catch (e) {
-      console.log(`WARN: could not refresh host manifest origins: ${e.message}`);
-    }
+  if (isolated) {
+    console.log('ISOLATED: no system installation or registry changes. Installed-host verification excluded.');
+  } else {
+    if (existsSync(SMOKE_INSTALLED_EXE) || existsSync(HOST_MANIFEST)) throw Error('Test host already exists');
+    ownsInstallation = true;
+    process.once('exit', uninstallSmokeHost);
+    const install = spawnSync(GATEWAY_EXE,
+      ['--host-name', HOST_NAME, '--install', '--allow', `${extensionOrigin}/`], {encoding:'utf8'});
+    assert.equal(install.status, 0, 'Test gateway installation failed');
+    const manifest = JSON.parse(await readFile(HOST_MANIFEST, 'utf8'));
+    assert.equal(manifest.name, HOST_NAME);
+    assert.deepEqual(manifest.allowed_origins, [`${extensionOrigin}/`]);
+    gatewayInstalled = true;
   }
 
   // Open the extension's options page via the browser-level debugger.
-  await waitForTarget(PORT_CDP, (t) => t.type === 'page' && t.url === 'about:blank', 'Edge blank tab');
-  const version = await fetchJson(`http://127.0.0.1:${PORT_CDP}/json/version`);
-  const browserCdp = await CDP.connect(version.webSocketDebuggerUrl);
   const optionsUrl = `${extensionOrigin}/${builtManifest.options_page}`;
-  await openPage(browserCdp, optionsUrl);
-
-  const optionsTarget = await waitForTarget(
-    PORT_CDP,
-    (t) => t.type === 'page' && t.url.startsWith(optionsUrl),
-    'options page',
-  );
-  ext = await CDP.connect(optionsTarget.webSocketDebuggerUrl);
-  await ext.send('Runtime.enable');
-  await waitForTarget(PORT_CDP, isExtensionWorker, 'PolyPage service worker', 30000);
+  ext = await openPage(browserCdp, optionsUrl);
+  await waitForTarget(isExtensionWorker, 'PolyPage service worker', 30000);
   check('extension loaded (service worker registered)', true);
 
   // Wait for onInstalled to finish writing defaults, then overwrite through
@@ -1064,8 +900,7 @@ try {
 
   // Boot the popup page inside the extension and verify its UI initializes.
   const popupUrl = `chrome-extension://${extensionId}/popup/popup.html`;
-  await openPage(browserCdp, popupUrl);
-  const popup = await pageFor(popupUrl);
+  const popup = await openPage(browserCdp, popupUrl);
   let popupModes = 0;
   for (let i = 0; i < 20; i++) {
     popupModes = await popup.eval(`document.querySelectorAll('.mode-item').length`);
@@ -1082,7 +917,7 @@ try {
   /* ============================ 1.0 baseline suite ============================ */
 
   const pageUrl = `http://127.0.0.1:${PORT_PAGE}/`;
-  await openPage(browserCdp, pageUrl);
+  const page = await openPage(browserCdp, pageUrl);
   let state = null;
   for (let i = 0; i < 25; i++) {
     try {
@@ -1096,7 +931,14 @@ try {
   check('content script injected', state?.injected === true, JSON.stringify(state));
   check('scanner found paragraphs', (state?.total ?? 0) >= 4, `total=${state?.total}`);
 
-  const page = await pageFor(pageUrl);
+  for (const v of [undefined, 5, 6, 2, 7, '5', '6', null, false, {}, []]) {
+    const api = await ext.eval(`chrome.runtime.sendMessage(${JSON.stringify({ type:'get-content-settings', v })})`);
+    const tab = await ext.eval(sendToTabWithUrl(pageUrl, JSON.stringify({ type:'wt:get-state', v })));
+    const supported = v === undefined || v === 5 || v === 6;
+    check(`background and content ${supported ? 'accept' : 'reject'} protocol ${JSON.stringify(v) ?? 'omitted'}`,
+      supported ? api?.defaultDisplayMode === 'bilingual' && tab?.injected === true
+        : api?.ok === false && api.kind === 'config' && tab?.ok === false);
+  }
 
   // Trigger translation (bilingual default mode).
   await ext.eval(sendToTabWithUrl(pageUrl, `{ type: 'wt:translate' }`), 5000);
@@ -1126,13 +968,14 @@ try {
   const pageHtml = await page.eval(`document.body.innerHTML`);
   check(
     'think tags stripped from page translations',
-    typeof pageHtml === 'string' && !pageHtml.includes('<think') && !pageHtml.includes('</think>') && !pageHtml.includes('internal reasoning should not leak'),
+    blocks.every(text => !hasThinkResidue(text)) && typeof pageHtml === 'string' &&
+      !hasThinkResidue(pageHtml) && !pageHtml.includes('internal reasoning should not leak'),
     'think leaked into page HTML',
   );
   const p3Next = await page.eval(`document.getElementById('p3')?.nextElementSibling?.textContent ?? ''`);
   check(
     'qwen3-style think residue absent from p3 translation',
-    typeof p3Next === 'string' && p3Next.includes('[译]') && !p3Next.includes('<think') && !p3Next.includes('internal reasoning'),
+     typeof p3Next === 'string' && p3Next.includes('[译]') && !hasThinkResidue(p3Next) && !p3Next.includes('internal reasoning'),
     JSON.stringify(p3Next).slice(0, 160),
   );
 
@@ -1186,8 +1029,7 @@ try {
   /* ============================== nav chrome (4.0) ============================== */
 
   const navUrl = `http://127.0.0.1:${PORT_PAGE}/nav.html`;
-  await openPage(browserCdp, navUrl);
-  const navPageCdp = await pageFor(navUrl);
+  const navPageCdp = await openPage(browserCdp, navUrl);
   await ext.eval(sendToTabWithUrl(navUrl, `{ type: 'wt:translate' }`), 5000);
   let navSnap = { contents: '', href: '', suffix: '', tools: '', about: '', navBlocks: 0, proseBlocks: 0 };
   for (let i = 0; i < 30; i++) {
@@ -1237,39 +1079,20 @@ try {
   );
   const tmA = `http://127.0.0.1:${PORT_PAGE}/tm-a.html`;
   const tmB = `http://127.0.0.1:${PORT_PAGE}/tm-b.html`;
+  await ext.eval(`chrome.runtime.sendMessage({type:'tm-clear'})`);
   const tmCallsBefore = mock.count();
-  await openPage(browserCdp, tmA);
-  const tmACdp = await pageFor(tmA);
+  const tmACdp = await openPage(browserCdp, tmA);
   await ext.eval(sendToTabWithUrl(tmA, `{ type: 'wt:translate' }`), 5000);
-  let tmAText = '';
-  for (let i = 0; i < 30; i++) {
-    tmAText = await tmACdp.eval(`document.querySelector('#tm-sent + .wt-bilingual-block, .wt-bilingual-block')?.textContent ?? document.body.innerText`);
-    if (tmAText.includes('[译]') || tmAText.includes('译')) break;
-    await sleep(200);
-  }
-  let tmEntries = 0;
-  for (let i = 0; i < 20; i++) {
-    const stats = await ext.eval(`chrome.runtime.sendMessage({ type: 'tm-stats' })`);
-    tmEntries = stats?.entries ?? 0;
-    if (tmEntries > 0) break;
-    await sleep(150);
-  }
-  const tmCallsAfterFirst = mock.count();
-  check('TM first page translated via mock', tmCallsAfterFirst > tmCallsBefore, `before=${tmCallsBefore} after=${tmCallsAfterFirst} text=${JSON.stringify(tmAText).slice(0,80)}`);
-  check('TM wrote at least one entry', tmEntries > 0, `entries=${tmEntries}`);
+  const first = await waitForTmPage(tmACdp, tmA);
+  check('TM first page translated via mock', first.calls === tmCallsBefore + 1, JSON.stringify(first));
+  check('TM wrote exactly one entry', first.entries === 1 && first.hits === 0, JSON.stringify(first));
   await closePage(browserCdp, tmA);
   tmACdp.close();
-  await openPage(browserCdp, tmB);
-  const tmBCdp = await pageFor(tmB);
+  const tmBCdp = await openPage(browserCdp, tmB);
   await ext.eval(sendToTabWithUrl(tmB, `{ type: 'wt:translate' }`), 5000);
-  let tmBHit = false;
-  for (let i = 0; i < 30; i++) {
-    const txt = await tmBCdp.eval(`document.body.innerText`);
-    if (txt.includes('[译]') || txt.includes('译')) { tmBHit = true; break; }
-    await sleep(200);
-  }
-  check('TM second page shows a translation', tmBHit, 'no translated text');
-  check('TM second page adds zero mock provider calls', mock.count() === tmCallsAfterFirst, `before=${tmCallsAfterFirst} after=${mock.count()}`);
+  const second = await waitForTmPage(tmBCdp, tmB);
+  check('TM second page shows exact completed translation', second.value === first.value);
+  check('TM adds one durable and session hit with zero additional requests', tmHit(first, second), JSON.stringify({first,second}));
   await closePage(browserCdp, tmB);
   tmBCdp.close();
   check(
@@ -1326,9 +1149,7 @@ try {
   /* ============================ 2.0 inline mode ============================== */
 
   const inlineUrl = `http://127.0.0.1:${PORT_PAGE}/inline.html`;
-  await openPage(browserCdp, inlineUrl);
-  const inlinePageClient = await pageFor(inlineUrl);
-  await sleep(800);
+  const inlinePageClient = await openPage(browserCdp, inlineUrl);
   await ext.eval(sendToTabWithUrl(inlineUrl, `{ type: 'wt:set-mode', mode: 'inline' }`), 5000);
 
   let dstTexts = [];
@@ -1381,9 +1202,7 @@ try {
   /* ============================ 2.0 Shadow DOM =============================== */
 
   const shadowUrl = `http://127.0.0.1:${PORT_PAGE}/shadow.html`;
-  await openPage(browserCdp, shadowUrl);
-  const shadowClient = await pageFor(shadowUrl);
-  await sleep(800);
+  const shadowClient = await openPage(browserCdp, shadowUrl);
   const shadowStateBefore = await ext.eval(
     sendToTabWithUrl(shadowUrl, `{ type: 'wt:get-state' }`),
   );
@@ -1425,7 +1244,7 @@ try {
   /* ========================== 2.0 iframes + aggregation ======================= */
 
   const iframesUrl = `http://127.0.0.1:${PORT_PAGE}/iframes.html`;
-  await openPage(browserCdp, iframesUrl);
+  const iframesClient = await openPage(browserCdp, iframesUrl);
   await sleep(1200); // let both frames load + inject
   await ext.eval(sendToTabWithUrl(iframesUrl, `{ type: 'wt:translate' }`), 5000);
 
@@ -1439,7 +1258,7 @@ try {
   let frames = [];
   for (let i = 0; i < 30; i++) {
     const res = await ext.eval(
-      `chrome.runtime.sendMessage({ type: 'get-frame-states', tabId: ${iframesTabId} })`,
+      `chrome.runtime.sendMessage({ v: 6, type: 'get-frame-states', tabId: ${iframesTabId} })`,
     );
     frames = res?.frames ?? [];
     if (frames.length >= 3 && frames.every((f) => f.state.active)) break;
@@ -1450,7 +1269,6 @@ try {
   check('aggregated totals cover all frames', aggregatedTotal >= 5, `total=${aggregatedTotal}`);
 
   // Same-origin iframe: inspect through contentDocument.
-  const iframesClient = await pageFor(iframesUrl);
   let sameOriginBlocks = 0;
   for (let i = 0; i < 30; i++) {
     sameOriginBlocks = await iframesClient.eval(`
@@ -1460,43 +1278,26 @@ try {
   }
   check('same-origin iframe translated', sameOriginBlocks >= 2, `blocks=${sameOriginBlocks}`);
 
-  // Cross-origin iframe: prefer direct CDP inspection of the OOPIF target;
-  // fall back to the background's per-frame state (translated count >= 2)
-  // which also proves the frame ran the translation end-to-end.
-  let xoriginOk = false;
-  const xoriginTarget = await waitForTarget(
-    PORT_CDP,
-    (t) => (t.type === 'iframe' || t.type === 'page') && t.url.startsWith(`http://127.0.0.1:${PORT_XORIGIN}`),
-    'cross-origin iframe target',
-    15000,
-  ).catch(() => null);
+  // Cross-origin frames may share a process; always verify the second report,
+  // and inspect the rendered DOM directly if there is an independent target.
+  const crossOrigin = `http://127.0.0.1:${PORT_XORIGIN}/`;
+  const secondReport = await until('three live frames with completed child translations', async () => {
+    const res = await ext.eval(
+      `chrome.runtime.sendMessage({ v: 6, type: 'get-frame-states', tabId: ${iframesTabId} })`,
+    );
+    const xframe = res?.frames?.find(f => f.state.frameUrl?.startsWith(crossOrigin));
+    return res?.frames?.length >= 3 && xframe?.state.translated >= 2 && xframe.state.failed === 0 && res.frames;
+  });
+  check('cross-origin iframe translated (all_frames)', secondReport.length >= 3);
+  const xoriginTarget = (await targets()).find(
+    t => (t.type === 'iframe' || t.type === 'page') && t.url.startsWith(crossOrigin));
   if (xoriginTarget) {
-    const xclient = await CDP.connect(xoriginTarget.webSocketDebuggerUrl);
+    const xclient = await connect(xoriginTarget);
     await xclient.send('Runtime.enable');
-    for (let i = 0; i < 30; i++) {
-      const n = await xclient.eval(`document.querySelectorAll('.wt-bilingual-block').length`).catch(() => 0);
-      if (n >= 2) {
-        xoriginOk = true;
-        break;
-      }
-      await sleep(500);
-    }
-    xclient.close();
+    await until('translated cross-origin target', () => xclient.eval(
+      `[...document.querySelectorAll('.wt-bilingual-block')].filter(b => b.textContent.includes('[译]')).length >= 2`));
+    await xclient.close();
   }
-  if (!xoriginOk) {
-    for (let i = 0; i < 20; i++) {
-      const res = await ext.eval(
-        `chrome.runtime.sendMessage({ type: 'get-frame-states', tabId: ${iframesTabId} })`,
-      );
-      const xframe = (res?.frames ?? []).find((f) => (f.state.frameUrl ?? '').startsWith(`http://127.0.0.1:${PORT_XORIGIN}`));
-      if (xframe && xframe.state.translated >= 2 && xframe.state.failed === 0) {
-        xoriginOk = true;
-        break;
-      }
-      await sleep(500);
-    }
-  }
-  check('cross-origin iframe translated (all_frames)', xoriginOk);
 
   // Restore on the top frame must broadcast restore to all frames.
   await ext.eval(sendToTabWithUrl(iframesUrl, `{ type: 'wt:restore' }`), 5000);
@@ -1514,9 +1315,7 @@ try {
   /* =========================== 2.0 selection translate ======================== */
 
   const selectionUrl = `http://127.0.0.1:${PORT_PAGE}/selection.html`;
-  await openPage(browserCdp, selectionUrl);
-  const selectionClient = await pageFor(selectionUrl);
-  await sleep(800);
+  const selectionClient = await openPage(browserCdp, selectionUrl);
   await selectionClient.eval(`
     (() => {
       const p = document.getElementById('sel-p');
@@ -1572,7 +1371,7 @@ try {
   );
   check(
     'selection panel hides split think tags and the preceding reasoning',
-    selectionUpdates.every((text) => !/fixture reasoning|<\/?thi/i.test(text)),
+     selectionUpdates.every((text) => !/fixture reasoning/i.test(text) && !hasThinkResidue(text)),
     JSON.stringify(selectionUpdates),
   );
   const panelIsolated = await selectionClient.eval(`
@@ -1623,8 +1422,12 @@ try {
     JSON.stringify(sseResult?.final),
   );
 
-  // (b) Content level: hover on-demand translate of a dynamically inserted
-  // (still idle) paragraph uses the streaming path with typewriter tooltip.
+  // Keep the paragraph outside the viewport observer's margin. A positioned
+  // inline child remains a real pointer target inside the viewport.
+  assert.ok(await saveSettingsThroughExtension(settingsPayload({
+    siteRules: [{id:'hover', match:['127.0.0.1'], enabled:true, viewportOnly:true}],
+    cacheEnabled:false, translationMemory:{enabled:false},
+  })));
   await page.eval(`location.reload()`);
   await sleep(1200);
   await ext.eval(
@@ -1643,50 +1446,40 @@ try {
     await sleep(400);
   }
   check('initial batch finished before streaming hover', initialDone);
+  const hoverRequests = () => mock.history.filter(r => r.text === hoverSentence);
   await page.eval(`
     (() => {
       const p = document.createElement('p');
       p.id = 'p-dyn';
-      p.textContent = ${JSON.stringify(dynText)};
+      p.style.cssText='position:absolute;top:5000px;width:480px';
+      const span = document.createElement('span');
+      span.style.cssText='position:fixed;left:20px;top:230px;width:440px;line-height:28px';
+      span.textContent=${JSON.stringify(hoverSentence)};
+      p.append(span);
       document.querySelector('article').appendChild(p);
     })()`);
-  await sleep(1800); // observer debounce + rescan registers the idle entry
-  await page.eval(
-    `document.getElementById('p-dyn').dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))`,
-  );
-  let tooltipFinal = '';
-  for (let i = 0; i < 50; i++) {
-    const text = await page.eval(
-      `document.querySelector('.wt-tooltip-host')?.shadowRoot?.querySelector('.wt-tooltip')?.textContent ?? ''`,
-    );
-    if (text === `[译] ${dynText}`) {
-      tooltipFinal = text;
-      break;
-    }
-    await sleep(100);
+  await until('registered idle paragraph', () => page.eval(`!!document.querySelector('#p-dyn[data-wt-id]')`));
+  const beforeHover = await ext.eval(sendToTabWithUrl(pageUrl, `{type:'wt:get-state'}`));
+  assert.ok(beforeHover.viewportOnly && beforeHover.pending === 0 && beforeHover.translated === 4);
+  assert.deepEqual(hoverRequests(), []);
+  const tip = loading => page.eval(`document.querySelector('.wt-tooltip-host')?.shadowRoot
+    ?.querySelector('.wt-tooltip${loading ? '.wt-tooltip--loading' : ':not(.wt-tooltip--loading)'}')?.textContent`);
+  let preview;
+  try {
+    await page.send('Input.dispatchMouseEvent', {type:'mouseMoved', x:35, y:240});
+    preview = await until('visible hover delta before releasing SSE', async () => {
+      const text = await tip(true);
+      return text?.startsWith('[译] ') && text;
+    }, 5000);
+  } finally {
+    mock.hover.resolve();
   }
-  if (tooltipFinal !== `[译] ${dynText}`) {
-    const dbg = await page.eval(`
-      (() => {
-        const p = document.getElementById('p-dyn');
-        const host = document.querySelector('.wt-tooltip-host');
-        return {
-          hasP: !!p,
-          wtId: p?.getAttribute('data-wt-id'),
-          bodyText: p?.textContent?.slice(0, 60),
-          tooltipHost: !!host,
-          tooltipText: host?.shadowRoot?.querySelector('.wt-tooltip')?.textContent?.slice(0, 120) ?? null,
-        };
-      })()`);
-    const dbgState = await ext.eval(sendToTabWithUrl(pageUrl, `{ type: 'wt:get-state' }`));
-    console.log('  DEBUG hover:', JSON.stringify(dbg), JSON.stringify(dbgState));
-  }
-  check(
-    'dynamically inserted paragraph translated on hover (tooltip)',
-    tooltipFinal === `[译] ${dynText}`,
-    JSON.stringify(tooltipFinal),
-  );
+  const finalTip = await until('hover tooltip completion', () => tip(false), 5000);
+  check('trusted hover issued exactly one stream; intermediate and final tooltip matched',
+    hoverComplete(hoverRequests(), preview, finalTip), JSON.stringify({preview,finalTip,requests:hoverRequests()}));
   await ext.eval(sendToTabWithUrl(pageUrl, `{ type: 'wt:restore' }`), 5000);
+  await page.eval(`document.getElementById('p-dyn').remove()`);
+  assert.ok(await saveSettingsThroughExtension(settingsPayload({})));
 
   /* ============================ 2.0 bilingual export ========================== */
 
@@ -1701,7 +1494,7 @@ try {
   let exportEntries = [];
   for (let i = 0; i < 30; i++) {
     const res = await ext.eval(
-      `chrome.runtime.sendMessage({ type: 'get-export-payload', tabId: ${mainTabId} })`,
+      `chrome.runtime.sendMessage({ v: 6, type: 'get-export-payload', tabId: ${mainTabId} })`,
     );
     exportEntries = res?.ok ? res.entries : [];
     if (exportEntries.length >= 4 && exportEntries.every((e) => e.status === 'done')) break;
@@ -1791,22 +1584,33 @@ try {
   );
   await ext.eval(sendToTabWithUrl(pageUrl, `{ type: 'wt:restore' }`), 5000);
 
-  // Auto-translate guard: target language == page language -> skip + hint.
+  // The active provider overrides the global default in both directions.
+  const guardCalls = mock.count();
+  const guardHistory = mock.history.length;
+  assert.ok(await saveSettingsThroughExtension(settingsPayload({
+    autoTranslate: true, defaultTargetLanguage: 'English',
+  })));
+  const translatedState = await reloadForLanguageCheck(page, pageUrl, 'English page translated to provider target Chinese',
+    s => s.translated === 4 && s.pending === 0, 6000);
+  const guardRequests = mock.history.slice(guardHistory);
+  check('global English default does not override provider Chinese',
+    autoTranslationComplete(translatedState, guardRequests, P1) && mock.count() > guardCalls,
+    JSON.stringify({targets:guardRequests.map(r => r.target), count:guardRequests.length}));
+  await ext.eval(sendToTabWithUrl(pageUrl, `{type:'wt:restore'}`));
+  const beforeSkip = mock.count();
   const sameLangSettings = settingsPayload({
     autoTranslate: true,
-    defaultTargetLanguage: 'English',
+    providers: [{ ...providerOpenAi('mock', 'Mock LLM', `http://127.0.0.1:${PORT_API}/v1`), targetLanguage: 'English' }],
   });
   check('same-language guard settings saved', await saveSettingsThroughExtension(sameLangSettings));
-  await page.eval(`location.reload()`);
-  let guardState;
-  for (let i = 0; i < 40; i++) {
-    guardState = await ext.eval(sendToTabWithUrl(pageUrl, `{ type: 'wt:get-state' }`)).catch(() => null);
-    if (guardState?.pageLanguage && guardState.autoSkipped) break;
-    await sleep(250);
-  }
+  const effectiveTarget = await ext.eval(`chrome.runtime.sendMessage({type:'get-content-settings'}).then(r=>r.defaultTargetLanguage)`);
+  assert.equal(effectiveTarget, 'English');
+  const guardState = await reloadForLanguageCheck(page, pageUrl, 'English page skipped for provider target English',
+    s => s.pageLanguage && s.autoSkipped, 10000);
   check(
     'auto-translate skipped when page language == target',
-    guardState?.autoSkipped === true && guardState?.active === false,
+    guardState?.pageLanguage === 'en' && guardState?.autoSkipped === true && guardState?.active === false &&
+      guardState.pending === 0 && mock.count() === beforeSkip,
     JSON.stringify(guardState),
   );
   const guardBlocks = await page.eval(`document.querySelectorAll('.wt-bilingual-block').length`);
@@ -1865,9 +1669,7 @@ try {
   /* ========================== 3.0 Alt+Q repeat-selection ====================== */
 
   const repeatUrl = `http://127.0.0.1:${PORT_PAGE}/selection.html`;
-  await openPage(browserCdp, repeatUrl);
-  const repeatClient = await pageFor(repeatUrl);
-  await sleep(800);
+  const repeatClient = await openPage(browserCdp, repeatUrl);
   await repeatClient.eval(`
     (() => {
       const p = document.getElementById('sel-p');
@@ -1923,19 +1725,9 @@ try {
   check('cache enabled for OCR/PDF phases', await saveSettingsThroughExtension(settingsPayload({ cacheEnabled: true })));
 
   const imageUrl = `http://127.0.0.1:${PORT_PAGE}/image.html`;
-  await openPage(browserCdp, imageUrl);
-  const imageClient = await pageFor(imageUrl);
-  await sleep(900);
-  await imageClient.eval(
-    `document.getElementById('photo').dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))`,
-  );
-  let hoverBtn = false;
-  for (let i = 0; i < 20; i++) {
-    hoverBtn = await imageClient.eval(`document.querySelector('.wt-img-btn') !== null`);
-    if (hoverBtn) break;
-    await sleep(300);
-  }
-  check('image hover translate button appears (>=200px)', hoverBtn === true);
+  const imageClient = await openPage(browserCdp, imageUrl);
+  const hoverBtn = await hoverFixtureImage(imageClient);
+  check('image hover translate button appears (>=200px)', hoverBtn.cursor === 'pointer');
 
   const visionBefore = mock.visionCount();
   const imageSrc = `http://127.0.0.1:${PORT_PAGE}/img.png`;
@@ -2008,23 +1800,17 @@ try {
   check('no-vision provider saved', await saveSettingsThroughExtension(noVisionSettings));
   const csGrey = await ext.eval(`chrome.runtime.sendMessage({ type: 'get-content-settings' })`);
   check('content settings report visionSupported=false', csGrey?.visionSupported === false);
-  await imageClient.eval(`location.reload()`);
-  await sleep(900);
-  await imageClient.eval(
-    `document.getElementById('photo').dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))`,
-  );
-  let greyTitle = '';
-  for (let i = 0; i < 20; i++) {
-    greyTitle = await imageClient.eval(`document.querySelector('.wt-img-btn')?.title ?? ''`);
-    if (greyTitle) break;
-    await sleep(300);
+  const grey = await hoverFixtureImage(imageClient, true);
+  check('hover entry greyed out with reason', grey.title.includes('不支持视觉') && grey.cursor === 'not-allowed', JSON.stringify(grey));
+  const beforeGrey = mock.count();
+  for (const type of ['mouseMoved','mousePressed','mouseReleased']) {
+    await imageClient.send('Input.dispatchMouseEvent', { type, x:grey.x, y:grey.y,
+      ...(type === 'mouseMoved' ? {} : {button:'left', clickCount:1}) });
   }
-  check('hover entry greyed out with reason', greyTitle.includes('不支持视觉'), JSON.stringify(greyTitle));
-  await imageClient.eval(`document.querySelector('.wt-img-btn')?.click()`);
   await sleep(600);
   check(
     'greyed entry never opens the OCR panel',
-    (await imageClient.eval(`document.querySelector('.wt-ocr-host') === null`)) === true,
+    (await imageClient.eval(`document.querySelector('.wt-ocr-host') === null`)) === true && mock.count() === beforeGrey,
   );
   check('settings restored after grey-out test', await saveSettingsThroughExtension(settingsPayload({ cacheEnabled: true })));
 
@@ -2044,19 +1830,9 @@ try {
   const csTess = await ext.eval(`chrome.runtime.sendMessage({ type: 'get-content-settings' })`);
   check('content settings report tesseract available', csTess?.ocrEngine === 'tesseract-wasm' && csTess?.ocrAvailable === true, JSON.stringify(csTess));
   const tessUrl = `http://127.0.0.1:${PORT_PAGE}/tess-image.html`;
-  await openPage(browserCdp, tessUrl);
-  const tessClient = await pageFor(tessUrl);
-  await sleep(900);
-  await tessClient.eval(
-    `document.getElementById('photo').dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))`,
-  );
-  let tessHover = false;
-  for (let i = 0; i < 20; i++) {
-    tessHover = await tessClient.eval(`document.querySelector('.wt-img-btn') !== null`);
-    if (tessHover) break;
-    await sleep(300);
-  }
-  check('tesseract hover button appears', tessHover === true);
+  const tessClient = await openPage(browserCdp, tessUrl);
+  const tessHover = await hoverFixtureImage(tessClient);
+  check('tesseract hover button appears', tessHover.cursor === 'pointer');
   const visionBeforeTess = mock.visionCount();
   await requestImageOcr(tessUrl, `http://127.0.0.1:${PORT_PAGE}/hello-world.png`);
   let tessText = '';
@@ -2074,11 +1850,10 @@ try {
       tessDiag += ` | error-log=${e instanceof Error ? e.message : e}`;
     }
     try {
-      const targets = await fetchJson(`http://127.0.0.1:${PORT_CDP}/json`);
-      const off = (targets ?? []).find((t) => String(t.url ?? '').includes('offscreen'));
+      const off = (await targets()).find((t) => String(t.url ?? '').includes('offscreen'));
       tessDiag += ` | offscreen=${off ? off.url : 'missing'}`;
-      if (off?.webSocketDebuggerUrl) {
-        const offClient = await CDP.connect(off.webSocketDebuggerUrl);
+      if (off) {
+        const offClient = await connect(off);
         try {
           const log = await offClient.eval(`globalThis.__ppTessLog ?? null`, 5000);
           tessDiag += ` | tessLog=${JSON.stringify(log)}`;
@@ -2109,9 +1884,9 @@ try {
   /* ========================== 3.0 video subtitles (pillar G) ================= */
 
   const videoUrl = `http://127.0.0.1:${PORT_PAGE}/video.html`;
-  await openPage(browserCdp, videoUrl);
-  const videoClient = await pageFor(videoUrl);
-  await sleep(1200); // allow the VTT track to load
+  const videoClient = await openPage(browserCdp, videoUrl);
+  await until('decoded VTT video and two cues', () => videoClient.eval(
+    `document.querySelector('video')?.readyState >= 2 && document.querySelector('track')?.track.cues?.length === 2`));
   await ext.eval(sendToTabWithUrl(videoUrl, `{ type: 'wt:toggle-subtitles' }`), 5000);
   await videoClient.eval(`
     (() => {
@@ -2119,17 +1894,10 @@ try {
       v.currentTime = 1.2;
       v.dispatchEvent(new Event('timeupdate'));
     })()`);
-  let cueText = '';
-  for (let i = 0; i < 40; i++) {
-    cueText = await videoClient.eval(
-      `document.querySelector('.wt-subtitle-host')?.shadowRoot?.querySelector('.wt-sub-box')?.textContent ?? ''`,
-    );
-    if (cueText.includes('[译]') && cueText.includes('Hello from the smoke fixture')) break;
-    await sleep(400);
-  }
+  const cueText = await waitForCue(videoClient, 'Hello from the smoke fixture');
   check(
     'subtitle layer renders bilingual cue (译 + 原文)',
-    cueText.includes('[译] Hello from the smoke fixture') && cueText.includes('Hello from the smoke fixture'),
+    cueComplete(cueText, 'Hello from the smoke fixture'),
     JSON.stringify(cueText),
   );
   check(
@@ -2144,17 +1912,10 @@ try {
       v.currentTime = 4.5;
       v.dispatchEvent(new Event('timeupdate'));
     })()`);
-  let cue2 = '';
-  for (let i = 0; i < 40; i++) {
-    cue2 = await videoClient.eval(
-      `document.querySelector('.wt-subtitle-host')?.shadowRoot?.querySelector('.wt-sub-box')?.textContent ?? ''`,
-    );
-    if (cue2.includes('Second cue line here')) break;
-    await sleep(400);
-  }
+  const cue2 = await waitForCue(videoClient, 'Second cue line here');
   check(
     'cue switch renders the second cue bilingually',
-    cue2.includes('Second cue line here') && cue2.includes('[译]'),
+    cueComplete(cue2, 'Second cue line here'),
     JSON.stringify(cue2),
   );
 
@@ -2189,23 +1950,23 @@ try {
     ),
   );
   const asrUrl = `http://127.0.0.1:${PORT_PAGE}/captionless.html`;
-  await openPage(browserCdp, asrUrl);
-  const asrClient = await pageFor(asrUrl);
-  await sleep(800);
+  const asrClient = await openPage(browserCdp, asrUrl);
+  await until('captionless video decoded', () => asrClient.eval(`document.querySelector('video')?.readyState >= 2`));
+  const media = await asrClient.eval(`(() => {
+    const video = document.querySelector('video'), stream = video.captureStream();
+    const tracks = stream.getTracks().map(t => t.kind);
+    stream.getTracks().forEach(t => t.stop());
+    return { duration:video.duration, tracks };
+  })()`);
+  assert.ok(media.duration >= 7 && media.duration < 7.1 && media.tracks.includes('audio') && media.tracks.includes('video'), JSON.stringify(media));
   const asrBefore = mock.asrCount();
   const asrRes = await ext.eval(sendToTabWithUrl(asrUrl, `{ type: 'wt:transcribe-media' }`), 25000);
   check('captionless wt:transcribe-media returns ok', asrRes?.ok === true, JSON.stringify(asrRes));
-  await asrClient.eval(
-    `(() => { const v = document.querySelector('video'); if (v) { v.currentTime = 0.25; } })()`,
-  );
-  let asrCue = '';
-  for (let i = 0; i < 40; i++) {
-    asrCue = await asrClient.eval(
-      `document.querySelector('.wt-subtitle-host')?.shadowRoot?.querySelector('.wt-sub-box')?.textContent ?? ''`,
-    );
-    if (asrCue.includes('Hello from ASR') || asrCue.includes('[译]')) break;
-    await sleep(250);
-  }
+  assert.equal((await ext.eval(sendToTabWithUrl(asrUrl, `{ type: 'wt:replay-asr' }`))).ok, true);
+  const asrCue = await waitForCue(asrClient, 'Hello from ASR');
+  const recording = mock.audio[asrBefore];
+  assert.ok(recording?.length > 1000 && !recording.equals(clipWebm));
+  console.log('  Synthetic media:', media, 'recorded bytes:', recording.length);
   check(
     'captionless video mock /audio/transcriptions called exactly once',
     mock.asrCount() === asrBefore + 1,
@@ -2213,8 +1974,8 @@ try {
   );
   check(
     'captionless ASR injects bilingual memory cues',
-    asrCue.includes('Hello from ASR') || asrCue.includes('[译]'),
-    JSON.stringify(asrCue.slice(0, 160)),
+    cueComplete(asrCue, 'Hello from ASR'),
+    JSON.stringify(asrCue),
   );
   await ext.eval(sendToTabWithUrl(asrUrl, `{ type: 'wt:transcribe-media' }`), 5000);
   check(
@@ -2228,9 +1989,7 @@ try {
 
   const pdfSrc = `http://127.0.0.1:${PORT_PAGE}/sample.pdf`;
   const viewerUrl = `chrome-extension://${extensionId}/viewer/pdf-viewer.html?src=${encodeURIComponent(pdfSrc)}`;
-  await openPage(browserCdp, viewerUrl);
-  const viewer = await pageFor(viewerUrl);
-  await sleep(800);
+  const viewer = await openPage(browserCdp, viewerUrl);
   await visitReaderPage(viewer, 1, '.dst:not(.pending):not(.error)');
   await visitReaderPage(viewer, 2, '.dst:not(.pending):not(.error)');
   await visitReaderPage(viewer, 3, '.dst:not(.pending):not(.error)');
@@ -2299,9 +2058,7 @@ try {
   // Reopen: every paragraph must come from the fingerprint cache — zero calls.
   const apiCallsBeforeReopen = mock.count();
   await sleep(400);
-  await openPage(browserCdp, viewerUrl);
-  const viewer2 = await pageFor(viewerUrl);
-  await sleep(800);
+  const viewer2 = await openPage(browserCdp, viewerUrl);
   await visitReaderPage(viewer2, 1, '.dst:not(.pending):not(.error)');
   await visitReaderPage(viewer2, 2, '.dst:not(.pending):not(.error)');
   await visitReaderPage(viewer2, 3, '.dst:not(.pending):not(.error)');
@@ -2311,7 +2068,8 @@ try {
     if (pdfDst2.filter((t) => t.includes('[译]')).length >= 4) break;
     await sleep(500);
   }
-  check('reopened document shows cached translations', pdfDst2.filter((t) => t.includes('[译]')).length >= 4, JSON.stringify(pdfDst2));
+  check('reopened document shows cached translations', pdfDst2.filter((t) => t.includes('[译]')).length >= 4 &&
+    JSON.stringify(pdfDst2) === JSON.stringify(pdfDst), JSON.stringify({pdfDst, pdfDst2}));
   check(
     'reopening costs zero API calls (document fingerprint cache)',
     mock.count() === apiCallsBeforeReopen,
@@ -2330,29 +2088,8 @@ try {
   await ext.eval(sendToTabWithUrl(pageUrl, `{ type: 'wt:translate' }`), 5000);
   await sleep(500); // tasks now recorded in-flight against the slow endpoint
 
-  const targetsBeforeKill = await fetchJson(`http://127.0.0.1:${PORT_CDP}/json`);
-  const swTarget = targetsBeforeKill.find(isExtensionWorker);
-  check('service worker target located for the kill', !!swTarget);
-  if (swTarget) {
-    await browserCdp.send('Target.closeTarget', { targetId: swTarget.id });
-  }
-  await sleep(900);
-
-  // Wake the restarted SW through a runtime message; retry while it boots.
-  let swUp = false;
-  for (let i = 0; i < 25 && !swUp; i++) {
-    try {
-      const r = await ext.eval(
-        `chrome.runtime.sendMessage({ type: 'get-cache-stats' }).then(() => 'up').catch(() => 'down')`,
-        4000,
-      );
-      swUp = r === 'up';
-    } catch {
-      swUp = false;
-    }
-    if (!swUp) await sleep(400);
-  }
-  check('service worker restarted and reachable', swUp === true);
+  const webRestart = await restartWorker(isExtensionWorker);
+  check('service worker terminated and distinct instance reachable', webRestart.oldGone && webRestart.newId !== webRestart.oldId);
 
   let resumeBlocks = [];
   for (let i = 0; i < 50; i++) {
@@ -2369,46 +2106,46 @@ try {
   );
 
   /* PDF viewer resume (M-03): extension pages have no content script. */
+  mock.pdf.enabled = true;
   const pdfResumeSrc = `http://127.0.0.1:${PORT_PAGE}/sample.pdf`;
   const pdfResumeUrl = `chrome-extension://${extensionId}/viewer/pdf-viewer.html?src=${encodeURIComponent(pdfResumeSrc)}`;
-  await openPage(browserCdp, pdfResumeUrl);
-  const pdfResumeClient = await pageFor(pdfResumeUrl);
-  await sleep(800);
+  const pdfResumeClient = await openPage(browserCdp, pdfResumeUrl);
   await visitReaderPage(pdfResumeClient, 1, '.dst.pending');
   await visitReaderPage(pdfResumeClient, 2, '.dst.pending');
-  let sawPending = false;
-  for (let i = 0; i < 40; i++) {
-    const texts = await pdfResumeClient.eval(
-      `[...document.querySelectorAll('.para .dst')].map((d) => d.textContent)`,
-    );
-    if (texts.some((t) => typeof t === 'string' && t.includes('翻译中'))) {
-      sawPending = true;
-      break;
-    }
-    await sleep(250);
-  }
-  check('PDF resume: paragraphs in-flight before SW kill', sawPending === true);
-  const targetsBeforePdfKill = await fetchJson(`http://127.0.0.1:${PORT_CDP}/json`);
-  const swPdf = targetsBeforePdfKill.find(isExtensionWorker);
-  check('PDF resume: PolyPage service worker target located for the kill', !!swPdf);
-  if (swPdf) {
-    await browserCdp.send('Target.closeTarget', { targetId: swPdf.id });
-  }
-  await sleep(900);
-  let swPdfUp = false;
-  for (let i = 0; i < 25 && !swPdfUp; i++) {
-    try {
-      const r = await ext.eval(
-        `chrome.runtime.sendMessage({ type: 'get-cache-stats' }).then(() => 'up').catch(() => 'down')`,
-        4000,
-      );
-      swPdfUp = r === 'up';
-    } catch {
-      swPdfUp = false;
-    }
-    if (!swPdfUp) await sleep(400);
-  }
-  check('PDF resume: service worker reachable after kill', swPdfUp === true);
+  await visitReaderPage(pdfResumeClient, 1, '.dst.pending');
+  await until('held PDF request at the slow endpoint', () => mock.pdf.held);
+  const saved = await pdfResumeClient.eval(`(async () => {
+    const {id} = await chrome.tabs.getCurrent();
+    globalThis.resumed = [];
+    chrome.runtime.onMessage.addListener(m => {
+      if (m.type === 'viewer:resume-inflight' && m.tabId === id) globalThis.resumed.push(...m.tasks);
+    });
+    const records = await new Promise((resolve,reject) => {
+      const open = indexedDB.open('polypage-tasktable');
+      open.onsuccess = () => {
+        const db = open.result, tx = db.transaction('tasks'), req = tx.objectStore('tasks').getAll();
+        tx.oncomplete = () => {db.close();resolve(req.result)};
+        tx.onabort = () => reject(tx.error);
+      };
+      open.onerror = () => reject(open.error);
+    });
+    const row = records.find(t => t.tabId === id && t.pageUrl === location.href &&
+      t.state === 'inflight' && t.taskKey === 'p1-0');
+    const para = document.querySelector('[data-page="1"] .para');
+    return row && para.querySelector('.dst.pending')?.textContent === '翻译中…' &&
+      {key:row.taskKey, textHash:row.textHash, text:para.querySelector('.src').textContent};
+  })()`);
+  assert.ok(saved?.textHash && saved.text === mock.pdf.text && mock.pdf.replayed === 0, 'Missing persisted pending PDF task');
+  const pdfRestart = await restartWorker(isExtensionWorker);
+  await until('old HTTP request interrupted', () => mock.pdf.interrupted);
+  await visitReaderPage(pdfResumeClient, 1, '.dst:not(.pending):not(.error)');
+  const final = await pdfResumeClient.eval(`document.querySelector('[data-page="1"] .para .dst').textContent`);
+  const resumed = await pdfResumeClient.eval('globalThis.resumed');
+  console.log('  PDF restart:', pdfRestart, 'recovered:', resumed.map(t => t.key), 'replays:', mock.pdf.replayed);
+  check('PDF restart terminated old HTTP, delivered matching persisted task and translated it exactly once',
+    recoveredPdf({...pdfRestart,...mock.pdf,saved,resumed,final}), JSON.stringify({saved,resumed,final}));
+  await visitReaderPage(pdfResumeClient, 2, '.dst:not(.pending):not(.error)');
+  await visitReaderPage(pdfResumeClient, 3, '.dst:not(.pending):not(.error)');
   let pdfResumeDst = [];
   for (let i = 0; i < 50; i++) {
     pdfResumeDst = await pdfResumeClient.eval(
@@ -2430,17 +2167,19 @@ try {
 
   /* ====================== 2.0 native-host gateway + failover ================= */
 
+  // Fail closed even if a future normalizer replaces a test ID with the default.
+  const nativeWorker = await connect(await waitForTarget(isExtensionWorker, 'native probe worker'));
+  await nativeWorker.eval(`(() => {
+    const connect = chrome.runtime.connectNative.bind(chrome.runtime);
+    const allowed = ${JSON.stringify(isolated ? [MISSING_HOST] : [HOST_NAME, MISSING_HOST])};
+    globalThis.smokeHostsSeen = [];
+    chrome.runtime.connectNative = name => {
+      globalThis.smokeHostsSeen.push(name);
+      if (!allowed.includes(name)) throw Error('Non-fixture native host blocked');
+      return connect(name);
+    };
+  })()`);
   if (gatewayInstalled) {
-    // host-status probe through the background.
-    const hostStatus = await ext.eval(
-      `chrome.runtime.sendMessage({ type: 'host-status', hostName: ${JSON.stringify(HOST_NAME)} })`,
-    );
-    check(
-      'options host-status detects installed gateway',
-      hostStatus?.installed === true,
-      JSON.stringify(hostStatus),
-    );
-
     // Configure a native-host provider (gateway backend stub-http) as active.
     const nativeSettings = settingsPayload({
       activeProviderId: 'native-gw',
@@ -2470,7 +2209,9 @@ try {
         },
       ],
     });
-    check('native-host provider saved', await saveSettingsThroughExtension(nativeSettings));
+    const hostStatus = await saveAndProbe(nativeSettings, HOST_NAME, nativeWorker);
+    check('native-host provider saved; installed host responds with protocol 2',
+      hostStatus.installed === true && hostStatus.protocol === 2);
 
     await page.eval(`location.reload()`);
     await sleep(1200);
@@ -2491,7 +2232,10 @@ try {
     const gwState = await ext.eval(sendToTabWithUrl(pageUrl, `{ type: 'wt:get-state' }`));
     check('gateway translation reports no failures', (gwState?.failed ?? -1) === 0, JSON.stringify(gwState));
     await ext.eval(sendToTabWithUrl(pageUrl, `{ type: 'wt:restore' }`), 5000);
-
+  } else if (!isolated) {
+    check('gateway installed for native-host phases', false, 'gateway exe missing or install failed');
+  }
+  {
     // Failover: point the native provider at a host that is NOT installed;
     // the chain must fall back to the mock provider (spec 2.0 §5.6).
     const failoverSettings = settingsPayload({
@@ -2516,13 +2260,17 @@ try {
           maxTokens: 4096,
           headers: {},
           enabled: true,
-          hostName: 'com.skymly.polypage.smoke.missing',
+          hostName: MISSING_HOST,
           backend: '',
           fallbackProviderId: 'mock',
         },
       ],
     });
-    check('failover settings saved', await saveSettingsThroughExtension(failoverSettings));
+    const missing = await saveAndProbe(failoverSettings, MISSING_HOST, nativeWorker);
+    assert.equal(missing.installed, false);
+    assert.equal(missing.probe, 'missing');
+    check('missing gateway is distinct, persisted and unavailable', MISSING_HOST !== HOST_NAME && !!missing.reason);
+    const startCalls = mock.history.length;
     await page.eval(`location.reload()`);
     await sleep(1200);
     await ext.eval(sendToTabWithUrl(pageUrl, `{ type: 'wt:translate' }`), 5000);
@@ -2535,8 +2283,9 @@ try {
       await sleep(500);
     }
     check(
-      'failover: missing gateway falls back to cloud provider',
-      foBlocks.length >= 4 && foBlocks.every((t) => t.includes('[译]')),
+      'failover: missing gateway sends the article to the loopback fallback',
+      foBlocks.length >= 4 && foBlocks.every((t) => t.includes('[译]')) &&
+        foBlocks.includes(`[译] ${P1}`) && mock.history.slice(startCalls).some(r => r.text === P1),
       JSON.stringify(foBlocks),
     );
     const logRes = await ext.eval(`chrome.runtime.sendMessage({ type: 'get-error-log' })`);
@@ -2551,9 +2300,10 @@ try {
       JSON.stringify(foState?.actualProvider),
     );
     await ext.eval(sendToTabWithUrl(pageUrl, `{ type: 'wt:restore' }`), 5000);
-  } else {
-    check('gateway installed for native-host phases', false, 'gateway exe missing or install failed');
+    const seen = await nativeWorker.eval('globalThis.smokeHostsSeen');
+    check('only test Native Messaging names were opened', seen.every(name => name === MISSING_HOST || (!isolated && name === HOST_NAME)));
   }
+  await nativeWorker.close();
 } catch (e) {
   failures++;
   console.log(`  FAIL  smoke test crashed — ${e instanceof Error ? e.message : e}`);
@@ -2561,12 +2311,13 @@ try {
   const shot = await captureSmokeScreenshot();
   console.log(`         screenshot: ${shot ?? '(unavailable)'}`);
 } finally {
-  killTree(browser);
+  mock.hover.resolve();
+  await browserCdp?.close();
   pageServer.close();
   xoriginServer.close();
   mock.server.close();
 
-  try {
+  if (ownsInstallation) {
     uninstallSmokeHost();
     for (let i = 0; i < 5 && existsSync(SMOKE_INSTALLED_EXE); i++) {
       try {
@@ -2575,15 +2326,13 @@ try {
         await sleep(600);
       }
     }
-    restoreHostSnapshot('host', productionSnapshot);
-  } catch {
-    /* best effort */
+    check('test gateway executable removed', !existsSync(SMOKE_INSTALLED_EXE));
   }
   await rm(path.dirname(gatewayConfigPath), { recursive: true, force: true }).catch(() => {});
-  await rm(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
 }
 
 console.log(
+  isolated ? `ISOLATED BROWSER CHECKS: ${passed} passed, ${failures} failed. Installed gateway not run.` :
   failures === 0
     ? `SMOKE TEST: ALL PASSED (${passed} assertions)`
     : `SMOKE TEST: ${failures} FAILURE(S) / ${passed} passed`,

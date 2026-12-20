@@ -42,6 +42,15 @@ public class TemplateHelperTests
     }
 
     [Fact]
+    public void ParseBatch_PreservesInlineMentionsAndStripsOnlyOuterBlocks()
+    {
+        var reply = "  <THINK id=\"test\">[\"draft\"]</THINK>\n[\"请加上 <think> 再试\"]";
+        Assert.Equal(new[] { "请加上 <think> 再试" }, TemplateHelper.ParseBatchTranslation(reply, 1));
+        Assert.Equal(new[] { "请加上 <think> 再试" }, TemplateHelper.ParseBatchTranslation("请加上 <think> 再试", 1));
+        Assert.Equal(new[] { "正式" }, TemplateHelper.ParseBatchTranslation("[\"draft\"]\n</think>\n[\"正式\"]", 1));
+    }
+
+    [Fact]
     public void GetByPath_WalksObjectsAndArrays()
     {
         using var doc = System.Text.Json.JsonDocument.Parse(

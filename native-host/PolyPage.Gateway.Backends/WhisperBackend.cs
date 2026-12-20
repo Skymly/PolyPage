@@ -1,5 +1,7 @@
 using System.Net.Http.Headers;
 using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Globalization;
 
 namespace PolyPage.Gateway.Backends;
 
@@ -29,40 +31,49 @@ public sealed class WhisperBackend : IGatewayBackend
     public string Id => _config.Id;
     public string Name => _config.Name;
     public string Kind => "whisper";
-    public BackendCapabilities Capabilities => new(false, 1, 1, SupportsVision: false, SupportsAsr: true);
+    public BackendCapabilities Capabilities =>
+        new(false, 1, 1, SupportsVision: false, SupportsAsr: true, SupportsText: false);
 
     public Task<string[]> TranslateAsync(IReadOnlyList<string> texts, TranslateContext ctx, CancellationToken ct)
         => throw new GatewayBackendException(RpcCodes.Config, "Whisper 后端只支持 transcribe，不支持文本翻译");
 
     public IAsyncEnumerable<string>? StreamAsync(string text, TranslateContext ctx, CancellationToken ct) => null;
 
-    public async Task<BackendHealth> ProbeAsync(CancellationToken ct)
+    public Task<BackendHealth> ProbeAsync(CancellationToken ct)
     {
-        if (!string.IsNullOrWhiteSpace(_config.Command))
-            return new BackendHealth(true, "whisper.cpp 命令已配置（未探测可执行文件）");
-        if (string.IsNullOrWhiteSpace(_config.Url))
-            return new BackendHealth(false, "未配置 Whisper HTTP url");
-        return new BackendHealth(true, $"Whisper HTTP {_config.Url}");
+        return Task.FromResult(!string.IsNullOrWhiteSpace(_config.Command)
+            ? new BackendHealth(false, "whisper.cpp 命令已配置（未探测可执行文件）")
+            : BackendHealth.HttpConfiguration(_config.Url));
     }
 
     public async Task<TranscriptResult?> TranscribeAsync(byte[] audio, string mime, TranslateContext ctx, CancellationToken ct)
     {
+        if (!MediaTypeHeaderValue.TryParse(mime, out var type) || type.MediaType is null ||
+            !type.MediaType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) ||
+            type.MediaType.Contains('*') || mime.Contains('\r') || mime.Contains('\n'))
+            throw new GatewayBackendException(RpcCodes.Config, "转写需要有效的音频 MIME 类型，例如 audio/webm;codecs=opus");
+        var extension = type.MediaType.ToLowerInvariant() switch
+        {
+            "audio/mp4" => ".mp4", "audio/mpeg" => ".mp3", "audio/ogg" => ".ogg",
+            "audio/wav" or "audio/x-wav" => ".wav", "audio/flac" => ".flac",
+            "audio/webm" => ".webm", _ => ".audio",
+        };
         if (!string.IsNullOrWhiteSpace(_config.Command))
-            return await TranscribeViaCommandAsync(audio, mime, ct);
+            return await TranscribeViaCommandAsync(audio, extension, ct);
         if (string.IsNullOrWhiteSpace(_config.Url))
             throw new GatewayBackendException(RpcCodes.Config, "Whisper 后端未配置 url 或 command");
-        return await TranscribeViaHttpAsync(audio, mime, ctx, ct);
+        return await TranscribeViaHttpAsync(audio, type, extension, ctx, ct);
     }
 
-    private async Task<TranscriptResult> TranscribeViaHttpAsync(byte[] audio, string mime, TranslateContext ctx, CancellationToken ct)
+    private async Task<TranscriptResult> TranscribeViaHttpAsync(byte[] audio, MediaTypeHeaderValue mime, string extension, TranslateContext ctx, CancellationToken ct)
     {
         var url = TranscriptionUrl(_config.Url);
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(_config.TimeoutMs);
         using var content = new MultipartFormDataContent();
         var file = new ByteArrayContent(audio);
-        file.Headers.ContentType = new MediaTypeHeaderValue(string.IsNullOrWhiteSpace(mime) ? "audio/webm" : mime);
-        content.Add(file, "file", "audio.webm");
+        file.Headers.ContentType = mime;
+        content.Add(file, "file", "audio" + extension);
         content.Add(new StringContent(_config.Model), "model");
         content.Add(new StringContent("verbose_json"), "response_format");
         if (!string.IsNullOrWhiteSpace(ctx.Source) && ctx.Source != "auto")
@@ -72,14 +83,13 @@ public sealed class WhisperBackend : IGatewayBackend
             req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {_config.ApiKey}");
         try
         {
-            using var res = await Http.SendAsync(req, timeoutCts.Token);
-            var raw = await HttpContentLimits.ReadBoundedStringAsync(res.Content, timeoutCts.Token);
+            using var res = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
             if (!res.IsSuccessStatusCode)
             {
                 throw new GatewayBackendException(ClassifyStatus((int)res.StatusCode),
                     $"Whisper 请求失败 (HTTP {(int)res.StatusCode})");
             }
-            return ParseVerboseJson(raw);
+            return ParseVerboseJson(await HttpContentLimits.ReadBoundedStringAsync(res.Content, timeoutCts.Token));
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -87,35 +97,51 @@ public sealed class WhisperBackend : IGatewayBackend
         }
         catch (HttpRequestException e)
         {
-            throw new GatewayBackendException(RpcCodes.Network, $"无法连接 Whisper：{e.Message}", e);
+            throw new GatewayBackendException(RpcCodes.Network, "无法连接 Whisper，请检查服务地址和连接", e);
         }
     }
 
-    private async Task<TranscriptResult> TranscribeViaCommandAsync(byte[] audio, string mime, CancellationToken ct)
+    private async Task<TranscriptResult> TranscribeViaCommandAsync(byte[] audio, string ext, CancellationToken ct)
     {
-        var ext = mime.Contains("mp4", StringComparison.OrdinalIgnoreCase) ? ".mp4" : ".webm";
         var tmp = Path.Combine(Path.GetTempPath(), $"polypage-whisper-{Guid.NewGuid():N}{ext}");
-        await File.WriteAllBytesAsync(tmp, audio, ct);
         try
         {
+            await File.WriteAllBytesAsync(tmp, audio, ct);
             var command = _config.Command!.Replace("{input}", tmp).Replace("{model}", _config.Model);
             var psi = WhisperCli.CreateStartInfo(command);
-            var (exit, stdout, stderr) = await WhisperCli.RunAsync(psi, _config.TimeoutMs, ct);
+            var (exit, stdout, _) = await WhisperCli.RunAsync(psi, _config.TimeoutMs, ct);
             if (exit != 0)
-                throw new GatewayBackendException(RpcCodes.Server, $"whisper.cpp 退出码 {exit}: {stderr}");
-            try
-            {
-                return ParseVerboseJson(stdout);
-            }
-            catch (GatewayBackendException)
-            {
-                return new TranscriptResult(stdout.Trim(), null);
-            }
+                throw new GatewayBackendException(RpcCodes.Server, $"whisper.cpp 退出码 {exit}，请检查模型和输入格式");
+            return ParseCommandOutput(stdout.Trim());
         }
         finally
         {
             try { File.Delete(tmp); } catch { /* best effort */ }
         }
+    }
+
+    private static TranscriptResult ParseCommandOutput(string output)
+    {
+        if (output.Length == 0)
+            throw new GatewayBackendException(RpcCodes.InvalidResponse, "whisper.cpp 没有输出字幕");
+        if (output.StartsWith('{') || output.StartsWith('"')) return ParseVerboseJson(output);
+        var lines = output.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        var timed = output.StartsWith('[');
+        var segments = new List<TranscriptSegment>();
+        foreach (var line in lines)
+        {
+            if (Regex.IsMatch(line, @"^(?:whisper_|ggml_|main:|system_info:|error[: ]|warning:|usage:|failed to )", RegexOptions.IgnoreCase))
+                throw new GatewayBackendException(RpcCodes.InvalidResponse, "whisper.cpp 标准输出包含诊断信息，请将诊断写入 stderr");
+            if (!timed && !line.StartsWith('[')) continue;
+            var match = Regex.Match(line, @"^\[(\d\d:[0-5]\d:[0-5]\d\.\d{3})\s*-->\s*(\d\d:[0-5]\d:[0-5]\d\.\d{3})\]\s*(.+)$");
+            if (!timed || !match.Success ||
+                !TimeSpan.TryParseExact(match.Groups[1].Value, @"hh\:mm\:ss\.fff", CultureInfo.InvariantCulture, out var start) ||
+                !TimeSpan.TryParseExact(match.Groups[2].Value, @"hh\:mm\:ss\.fff", CultureInfo.InvariantCulture, out var end) || end <= start)
+                throw new GatewayBackendException(RpcCodes.InvalidResponse, "whisper.cpp 时间戳或结构化输出无效");
+            segments.Add(new TranscriptSegment(start.TotalSeconds, end.TotalSeconds, match.Groups[3].Value.Trim()));
+        }
+        return timed ? new TranscriptResult(string.Join(" ", segments.Select(s => s.Text)), segments)
+                     : new TranscriptResult(output, null);
     }
 
     private static string TranscriptionUrl(string url)
@@ -128,25 +154,31 @@ public sealed class WhisperBackend : IGatewayBackend
 
     private static TranscriptResult ParseVerboseJson(string raw)
     {
-        using var doc = JsonDocument.Parse(raw);
-        var root = doc.RootElement;
-        var text = root.TryGetProperty("text", out var t) ? t.GetString() ?? "" : raw;
+        JsonElement root;
+        try { root = JsonSerializer.Deserialize<JsonElement>(raw); }
+        catch (JsonException) { throw new GatewayBackendException(RpcCodes.InvalidResponse, "Whisper 返回的 JSON 损坏"); }
+        if (root.ValueKind != JsonValueKind.Object || root.TryGetProperty("error", out _))
+            throw new GatewayBackendException(RpcCodes.InvalidResponse, "Whisper 响应格式错误");
+        var text = root.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() ?? "" : "";
         List<TranscriptSegment>? segments = null;
         if (root.TryGetProperty("segments", out var arr) && arr.ValueKind == JsonValueKind.Array)
         {
             segments = new List<TranscriptSegment>();
             foreach (var item in arr.EnumerateArray())
             {
-                var segText = item.TryGetProperty("text", out var st) ? st.GetString() ?? "" : "";
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var segText = item.TryGetProperty("text", out var st) && st.ValueKind == JsonValueKind.String ? st.GetString() ?? "" : "";
                 if (string.IsNullOrWhiteSpace(segText)) continue;
-                var start = item.TryGetProperty("start", out var s) && s.TryGetDouble(out var sd) ? sd : 0;
-                var end = item.TryGetProperty("end", out var e) && e.TryGetDouble(out var ed) ? ed : 0;
+                if (!item.TryGetProperty("start", out var s) || s.ValueKind != JsonValueKind.Number || !s.TryGetDouble(out var start) ||
+                    !item.TryGetProperty("end", out var e) || e.ValueKind != JsonValueKind.Number || !e.TryGetDouble(out var end) ||
+                    start < 0 || end <= start || !double.IsFinite(end)) continue;
                 segments.Add(new TranscriptSegment(start, end, segText.Trim()));
             }
         }
         if (string.IsNullOrWhiteSpace(text) && (segments is null || segments.Count == 0))
             throw new GatewayBackendException(RpcCodes.InvalidResponse, "Whisper 返回了空内容");
-        return new TranscriptResult(text.Trim(), segments);
+        return new TranscriptResult(string.IsNullOrWhiteSpace(text)
+            ? string.Join(" ", segments!.Select(s => s.Text)) : text.Trim(), segments);
     }
 
     private static int ClassifyStatus(int status) => status switch

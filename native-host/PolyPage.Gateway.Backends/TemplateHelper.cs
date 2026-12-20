@@ -1,11 +1,16 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace PolyPage.Gateway.Backends;
 
 /// <summary>Template/response helpers shared by backends.</summary>
 public static class TemplateHelper
 {
-    /// <summary>Replace {{var}} placeholders; unknown variables are kept.</summary>
+    /// <summary>
+    /// Replace {{var}} placeholders once; inserted values are opaque and are
+    /// never scanned again, so literal placeholders in source text survive.
+    /// Unknown variables are kept for configuration diagnostics.
+    /// </summary>
     public static string Render(string template, IReadOnlyDictionary<string, string> vars)
     {
         return System.Text.RegularExpressions.Regex.Replace(
@@ -96,9 +101,32 @@ public static class TemplateHelper
     /// </summary>
     public static string[]? ParseBatchTranslation(string content, int expectedCount)
     {
-        var cleaned = StripCodeFences(content).Trim();
+        var cleaned = StripCodeFences(StripReasoningBlocks(content));
         if (cleaned.Length == 0) return null;
-        if (expectedCount == 1) return new[] { cleaned };
+        if (expectedCount == 1)
+        {
+            var singleStart = cleaned.IndexOf('[');
+            var singleEnd = cleaned.LastIndexOf(']');
+            if (singleStart >= 0 && singleEnd > singleStart)
+            {
+                try
+                {
+                    using var singleDoc = JsonDocument.Parse(cleaned[singleStart..(singleEnd + 1)]);
+                    if (singleDoc.RootElement.ValueKind == JsonValueKind.Array)
+                    {
+                        var values = singleDoc.RootElement.EnumerateArray().ToList();
+                        return values.Count == 1 && values[0].ValueKind == JsonValueKind.String
+                            ? new[] { values[0].GetString() ?? "" }
+                            : null;
+                    }
+                }
+                catch (JsonException)
+                {
+                    // A non-JSON bracketed translation remains plain text.
+                }
+            }
+            return new[] { cleaned };
+        }
 
         var start = cleaned.IndexOf('[');
         var end = cleaned.LastIndexOf(']');
@@ -149,10 +177,27 @@ public static class TemplateHelper
         return null;
     }
 
+    // Keep inline mentions inside translated strings. Extracting even a
+    // well-formed array from a reasoning block would turn drafts into answers.
+    private const RegexOptions BlockOptions = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant |
+        RegexOptions.Multiline | RegexOptions.NonBacktracking;
+    private static readonly Regex Reasoning = new(@"^[ \t]*<think\b[^>]*>[\s\S]*?(?:</think>|\z)", BlockOptions);
+    private static readonly Regex OrphanClose = new(@"^[ \t]*</think>", BlockOptions);
+
+    private static string StripReasoningBlocks(string text)
+    {
+        var visible = Reasoning.Replace(text, "");
+        var close = OrphanClose.Match(visible);
+        return close.Success ? visible[(close.Index + close.Length)..] : visible;
+    }
+
     public static string StripCodeFences(string text)
     {
-        var m = System.Text.RegularExpressions.Regex.Match(text, "```(?:json)?\\s*([\\s\\S]*?)```",
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-        return (m.Success ? m.Groups[1].Value : text).Trim();
+        var trimmed = text.Trim();
+        if (trimmed.Length < 6 || !trimmed.StartsWith("```", StringComparison.Ordinal) ||
+            !trimmed.EndsWith("```", StringComparison.Ordinal)) return trimmed;
+        var inner = trimmed[3..^3];
+        if (inner.StartsWith("json", StringComparison.OrdinalIgnoreCase)) inner = inner[4..];
+        return inner.Trim();
     }
 }

@@ -30,7 +30,7 @@
 
 | 权限 | 原因 |
 |---|---|
-| 麦克风 | ASR 只从已有媒体元素 `captureStream`（或同源 `src` fetch），不录制环境声 |
+| 麦克风 | ASR 只从已有媒体元素 `captureStream`/`mozCaptureStream`，不录制环境声，也不下载整段媒体 |
 | `tabCapture` | 不捕获标签页混音 |
 | `identity` / `sidePanel` | 无账号、无侧栏 |
 

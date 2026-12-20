@@ -6,7 +6,8 @@
 
 - 原文 / 译文 / 双语对照 / **段内 inline 对照** 等六种网页显示模式；
 - **PDF 双语阅读器**：扩展内阅读器页（本地 pdf.js），逐页文本聚类、按页惰性翻译、
-  文档指纹缓存（重复打开零 API 调用）、扫描页可按当前 OCR 引擎识别；
+  文档指纹缓存、扫描页可按当前 OCR 引擎识别。开启缓存和输出清洗，文档、语言、服务及术语等缓存条件不变且段落全部命中时，重开无需新增翻译请求。排障时关闭输出清洗会跳过缓存和句子 TM，未命中的段落可能重新请求服务。
+  阅读器和 PDF 工作线程都提供 `Promise.withResolvers` 兼容实现。`chrome116` 是构建目标，Chromium 清单未声明最低版本；Firefox 清单仍要求 121 或更新版本。
 - **图片文字翻译（OCR）**：右键 / 悬停按钮触发；多模态视觉一步翻译，或
   **tesseract-wasm 本地识别后再走文本管线**；Shadow DOM 结果面板；
 - **视频字幕翻译**：接管 `<track>` 字幕，自绘双语字幕层；`subtitleSelectors`
@@ -100,15 +101,19 @@
 
 ## 开发
 
-推荐 Node.js 24（支持范围见 `package.json` 的 `engines`）。运行完整网关验证需要 Windows、
-.NET 10 SDK 与 .NET 8 运行时（网关测试目标为 `net8.0`）。
+推荐 Node.js 24（支持范围见 `package.json` 的 `engines`）。PR 验证在 Windows x64
+上运行。`verify` 包含 xUnit，需 .NET 10 SDK 和 .NET 10 运行时（SDK 自带，目标
+`net10.0`）。`test:contract` 还需 Git、Windows PowerShell 和可用的 win-x64 发布包源，
+会重新发布当前检出的网关并核对提交号。首次构建需能还原 NuGet 和 npm 依赖。
 
 ```bash
 npm ci
 npm run build        # 产出 dist/ 与 dist-firefox/
 npm run typecheck    # tsc --noEmit（strict）
 npm run test         # vitest（见命令输出）
+npm run test:gateway # .NET 网关 xUnit
 npm run smoke        # 无头 Edge 端到端冒烟（需已构建；含网关安装/卸载）
+npm run smoke -- --isolated  # 独立 Edge 配置；跳过网关安装，仍验证未安装时的备用翻译
 npm run verify       # typecheck + test + build + 网关 xUnit
 npm run test:contract # 当前提交的网关 stdio 契约
 npm run verify:all   # verify + stdio 契约 + Edge smoke（不含 Firefox）
@@ -117,6 +122,19 @@ npm run verify:all   # verify + stdio 契约 + Edge smoke（不含 Firefox）
 dotnet build native-host/PolyPage.slnx
 dotnet test  native-host/PolyPage.slnx                     # 见命令输出
 ```
+
+完整 `smoke` 与 `verify:all` 仅在获准安装测试主机、写入注册表的可丢弃 Windows
+环境运行。两种冒烟模式均需 Edge 及支持 libvpx 和 libopus 的 FFmpeg，可用
+`EDGE_PATH` 和 `FFMPEG_PATH` 指定路径。Firefox 另行验证：在独立配置执行
+`npm run firefox:gateway -- --missing` 检查降级（预期退出 3，`fallbackVerified=true`）。
+Windows 下可用 `npm run firefox:gateway -- --fixture-host` 验证成功路径：临时 Firefox
+进程内模拟测试主机的注册表查询，浏览器校验清单、启动本次发布的网关并调用回环端点
+（预期退出 0，`fixtureVerified=true`）。实际注册与卸载由 `browser-validation.yml`
+的 Firefox 作业验证。
+
+降级读回需要独立、来源已核验的 4.1 源码目录。运行
+`node scripts/check-settings-41.mjs <4.1源码目录>`，用该版本的 `normalizeSettings`
+读取迁移并序列化后的配置。常规测试覆盖历史 v5 样本的字段保留和损坏对照。
 
 加载扩展：
 
@@ -137,12 +155,19 @@ OpenCode Go 和 OpenAI 兼容服务的「模型」下方可设置「思考级别
 
 - **openai-compatible**：`POST {baseUrl}/chat/completions`，支持 SSE 流式、MiniMax Token Plan（`api.minimax.chat` / MiniMax-M3 视觉）、
 
-  **视觉翻译（image_url）** 与 **`/audio/transcriptions` 转写**；本地端点免 API Key。
+  **视觉翻译（image_url）** 与 **`/audio/transcriptions` 转写**；聊天模型和「转写模型」分开配置，
+  OpenAI 预设使用 `gpt-4o-mini` + `whisper-1`；本地端点免 API Key。
+- **DeepSeek** 预设使用官方当前 `deepseek-flash`；已保存的 `deepseek-chat` 不会被静默改写，
+  设置页会提示迁移。**Kimi** 预设使用 `kimi-k3.1-pro`，请求按 K3 约束发送
+  `reasoning_effort` / `max_completion_tokens`。
+- **DeepL Free / Pro** 预设分别发送到 `api-free.deepl.com` / `api.deepl.com`，
+  选择预设前即可看到 API Key 的目标主机。
 - **OpenCode Go** 使用已订阅工作区的个人 API Key。订阅额度显示 5 小时、每周和每月的剩余百分比及重置时间，可立即查询，也可在浏览器运行期间每 15 分钟自动刷新。OpenCode Go 官方主要面向编程客户端，翻译请求的可用性以连接测试为准。[OpenCode Go 官方说明](https://opencode.ai/docs/console/go/#where-can-i-use-it)
 - **deepl / azure-translator / google-translate**：各自官方端点与鉴权。
 - **custom-http**：Body 模板 + 响应路径。
-- **native-host**：经本地 .NET 网关路由到 Ollama / HTTP / Whisper。协议 1 旧网关
-  会置灰视觉与 ASR，不抛错。
+- **native-host**：经本地 .NET 网关路由到所选 backend。`本地网关 Whisper 转写`
+  预设选择 `backend=whisper`；Whisper 只负责转写，必须再配置一个文本翻译服务并
+  将它设为回退服务，转写后的 cue 才会得到译文。协议 1 旧网关会置灰视觉与 ASR。
 
 不支持某项可选能力的 Provider，对应入口置灰并给出原因，不另开旁路。
 
@@ -156,6 +181,7 @@ Prompt 模板变量：`{{sourceLanguage}} {{targetLanguage}} {{text}} {{texts}} 
 - **图片**。悬停图片或打开图片右键菜单，可先看到识别地点和服务名。使用本机 Tesseract 时，仅识别出的文字交给所配置的文本服务。面板支持复制、重试和收起原图覆盖层。
 - **字幕**。打开扩展弹窗，点击「字幕翻译」，在播放器里切换原字幕语言。点击「导出已译字幕 (.srt)」保存当前媒体已有译文。标准字幕沿用轨道时间，自绘字幕记录实际观看区间。再次点击字幕开关可恢复原字幕。
 - **无字幕媒体**：Popup / 右键「转写并翻译」；默认从当前播放位置起有限窗口，整段需二次确认。
+  Whisper 网关配置会在上传前检查转写后是否有文本翻译服务。
   关闭即丢弃内存 cue。不申请麦克风。
 - **划词**：选中文字出悬浮按钮；面板支持朗读（Alt+点击读原文）、标记坏句、复制；
   Alt+Q 重复上一次划词。
@@ -163,12 +189,15 @@ Prompt 模板变量：`{{sourceLanguage}} {{targetLanguage}} {{text}} {{texts}} 
 
 ## 架构要点
 
-- **统一后台管线**：网页、PDF、图片 OCR、字幕 cue 与 ASR 产物全部复用同一
-  队列 / 批量 / 缓存 / failover / 错误分类管线；内容脚本与视图页零 API 接触。
+- **统一后台管线**：网页、PDF、字幕 cue，以及 OCR 识别结果和 ASR 转写结果的
+  **文本翻译阶段**复用同一队列 / 批量 / 缓存 / failover / 错误分类管线；
+  一步视觉识别和音频转写分别只调用当前 Provider，失败不会把图片或音频交给
+  备用服务；文本阶段仍可按故障转移链重试。内容脚本与视图页零 API 接触。
 - **用户触发优先**：禁止自动转写整页视频；图片 / 扫描页只响应用户点击。
   PDF 阅读器打开后的按页惰性翻译受视口与并发限制。
 - **不破坏原始内容**：不改 PDF 源文件、不改视频源与字幕文件、不写回 SRT/VTT。
   网页翻译的还原是文本/标记结构级可逆（卸掉译文 chrome 与 `data-wt-id`），不是逐字节 DOM 等价；inline 模式用 `cloneNode` 保存原文，还原不恢复事件监听与框架绑定。
+  页面需要保留现有节点绑定时可使用双语或悬停模式；行内模式适合结构恢复优先的页面。
 - **消息协议 v6**（`src/messaging/messages.ts`）：旧消息仍可处理。
 - **续译**：任务表记录在途网页/PDF 任务；ASR 不入 3.0 续译表。tab 关闭即清理。
 - **敏感信息**：API Key 只存后台或本机网关；无新增必选权限，不申请麦克风。

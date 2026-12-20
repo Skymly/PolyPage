@@ -7,10 +7,10 @@ namespace PolyPage.Gateway;
 public sealed class JsonRpcRequest
 {
     [JsonPropertyName("jsonrpc")]
-    public string JsonRpc { get; set; } = "2.0";
+    public string JsonRpc { get; set; } = "";
 
     [JsonPropertyName("id")]
-    public JsonElement? Id { get; set; }
+    public JsonElement Id { get; set; }
 
     [JsonPropertyName("method")]
     public string Method { get; set; } = "";
@@ -18,7 +18,11 @@ public sealed class JsonRpcRequest
     [JsonPropertyName("params")]
     public JsonElement? Params { get; set; }
 
-    public bool IsNotification => Id is null;
+    public bool IsNotification => Id.ValueKind == JsonValueKind.Undefined;
+
+    public bool Valid => JsonRpc == "2.0" && !string.IsNullOrWhiteSpace(Method) &&
+        (Id.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null or JsonValueKind.String ||
+         (Id.ValueKind == JsonValueKind.Number && Id.TryGetInt64(out _)));
 }
 
 public sealed class JsonRpcResponse
@@ -27,6 +31,7 @@ public sealed class JsonRpcResponse
     public string JsonRpc { get; set; } = "2.0";
 
     [JsonPropertyName("id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public JsonElement? Id { get; set; }
 
     [JsonPropertyName("result")]

@@ -28,6 +28,7 @@ public sealed class GatewayServer
     private readonly Dictionary<string, BinaryTransfer> _transfers = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly int _maxBinaryBytes;
+    private readonly TimeProvider _clock;
 
     private sealed class BinaryTransfer
     {
@@ -36,15 +37,19 @@ public sealed class GatewayServer
         public string? Sha256 { get; set; }
         public Dictionary<int, byte[]> Parts { get; } = new();
         public byte[]? Assembled { get; set; }
-        public DateTime LastUtc { get; set; } = DateTime.UtcNow;
+        public DateTimeOffset LastUtc { get; set; }
+        public bool Failed { get; set; }
+        public bool Busy { get; set; }
         public long ReceivedBytes { get; set; }
     }
 
-    public GatewayServer(IEnumerable<IGatewayBackend> backends, string defaultBackendId, GatewayLog log, int maxBinaryBytes = DefaultMaxBinaryBytes)
+    public GatewayServer(IEnumerable<IGatewayBackend> backends, string defaultBackendId, GatewayLog log,
+        int maxBinaryBytes = DefaultMaxBinaryBytes, TimeProvider? clock = null)
     {
         _backends = backends.ToDictionary(b => b.Id, b => b);
         _defaultBackendId = defaultBackendId;
         _log = log;
+        _clock = clock ?? TimeProvider.System;
         _maxBinaryBytes = maxBinaryBytes > 0 ? maxBinaryBytes : DefaultMaxBinaryBytes;
     }
 
@@ -94,22 +99,27 @@ public sealed class GatewayServer
                 break;
             }
 
-            JsonRpcRequest request;
+            JsonElement root;
             try
             {
-                request = JsonSerializer.Deserialize<JsonRpcRequest>(frame)
-                    ?? throw new InvalidDataException("null request");
+                root = JsonSerializer.Deserialize<JsonElement>(frame);
             }
-            catch (Exception e)
+            catch (JsonException)
             {
-                await WriteAsync(output, JsonRpc.Fail(null, JsonRpc.ParseError, $"解析失败: {e.Message}"), runToken);
+                await WriteAsync(output, JsonRpc.Fail(null, JsonRpc.ParseError, "请求 JSON 解析失败"), runToken);
+                continue;
+            }
+            JsonRpcRequest? request;
+            try { request = root.Deserialize<JsonRpcRequest>(); }
+            catch (JsonException) { request = null; }
+            if (request is not { Valid: true })
+            {
+                await WriteAsync(output, JsonRpc.Fail(null, JsonRpc.InvalidRequest, "需要单个 JSON-RPC 2.0 请求"), runToken);
                 continue;
             }
             // Register the cancellation scope BEFORE dispatch so a `cancel`
             // arriving right after the request always finds it (spec §5.2).
-            long requestId = request.Id is { } idEl && idEl.ValueKind == JsonValueKind.Number
-                ? idEl.GetInt64()
-                : 0;
+            long requestId = request.Id.ValueKind == JsonValueKind.Number ? request.Id.GetInt64() : 0;
             CancellationTokenSource? requestCts = null;
             if (!request.IsNotification && requestId != 0)
             {
@@ -121,7 +131,7 @@ public sealed class GatewayServer
             // loop so a following transcribe/translate.image in the same stdin
             // burst cannot race past an incomplete assemble (M-70/M-72 CI).
             handlers.RemoveAll(t => t.IsCompleted);
-            if (request.Method == "binary.chunk")
+            if (request.Method is "binary.chunk" or "binary.release" or "cancel")
             {
                 await HandleAsync(output, request, requestId, requestCts, runToken);
             }
@@ -151,7 +161,7 @@ public sealed class GatewayServer
         var ct = requestCts?.Token ?? globalCt;
         try
         {
-            var response = await DispatchAsync(request, requestId, output, ct);
+            var response = await DispatchAsync(request, output, ct);
             if (!request.IsNotification)
             {
                 await WriteAsync(output, response, ct);
@@ -175,24 +185,27 @@ public sealed class GatewayServer
         }
         catch (Exception e)
         {
-            _log.Error($"{request.Method} crashed: {e}");
+            _log.Error($"{request.Method} crashed: {e.GetType().Name}");
             if (!request.IsNotification)
             {
-                await WriteAsync(output, JsonRpc.Fail(request.Id, JsonRpc.InternalError, e.Message), ct);
+                await WriteAsync(output, JsonRpc.Fail(request.Id, JsonRpc.InternalError, "网关处理失败，请检查后端配置"), ct);
             }
         }
         finally
         {
             if (requestCts is not null)
             {
-                lock (_pending) _pending.Remove(requestId);
+                lock (_pending)
+                {
+                    if (_pending.GetValueOrDefault(requestId) == requestCts) _pending.Remove(requestId);
+                }
                 requestCts.Dispose();
             }
         }
     }
 
     private async Task<JsonRpcResponse> DispatchAsync(
-        JsonRpcRequest request, long requestId, Stream output, CancellationToken ct)
+        JsonRpcRequest request, Stream output, CancellationToken ct)
     {
         switch (request.Method)
         {
@@ -202,27 +215,27 @@ public sealed class GatewayServer
                     protocol = ProtocolVersion,
                     name = Name,
                     version = Version,
+                    runtime = Environment.Version.ToString(),
                 });
 
             case "capabilities":
             {
-                var streaming = _backends.Values.Any(b => b.Capabilities.SupportsStreaming);
-                var vision = _backends.Values.Any(b => b.Capabilities.SupportsVision);
-                var asr = _backends.Values.Any(b => b.Capabilities.SupportsAsr);
-                _backends.TryGetValue(_defaultBackendId, out var defaultBackend);
-                var batchCaps = defaultBackend?.Capabilities;
+                var selectedBackend = ResolveBackend(request.Params);
+                var selectedCaps = selectedBackend.Capabilities;
                 return JsonRpc.Ok(request.Id, new
                 {
                     name = Name,
                     version = Version,
                     protocol = ProtocolVersion,
+                    backend = selectedBackend.Id,
                     backends = _backends.Keys.ToArray(),
-                    supportsStreaming = streaming,
-                    supportsVision = vision,
-                    supportsAsr = asr,
+                    supportsStreaming = selectedCaps.SupportsStreaming,
+                    supportsVision = selectedCaps.SupportsVision,
+                    supportsAsr = selectedCaps.SupportsAsr,
+                    supportsText = selectedCaps.SupportsText,
                     maxBinaryBytes = _maxBinaryBytes,
-                    maxBatchItems = batchCaps?.MaxBatchItems ?? 50,
-                    maxBatchChars = batchCaps?.MaxBatchChars ?? 20000,
+                    maxBatchItems = selectedCaps.MaxBatchItems,
+                    maxBatchChars = selectedCaps.MaxBatchChars,
                 });
             }
 
@@ -246,19 +259,17 @@ public sealed class GatewayServer
             }
 
             case "translate":
-                return await HandleTranslateAsync(request, requestId, output, ct);
+                return await HandleTranslateAsync(request, ct);
 
             case "translate.stream":
-                return await HandleTranslateStreamAsync(request, requestId, output, ct);
+                return await HandleTranslateStreamAsync(request, output, ct);
 
             case "cancel":
             {
                 var targetId = GetLong(request.Params, "id");
                 if (targetId is { } tid)
                 {
-                    CancellationTokenSource? cts;
-                    lock (_pending) _pending.TryGetValue(tid, out cts);
-                    cts?.Cancel();
+                    lock (_pending) _pending.GetValueOrDefault(tid)?.Cancel();
                 }
                 return JsonRpc.Ok(request.Id, new { ok = true });
             }
@@ -266,11 +277,15 @@ public sealed class GatewayServer
             case "binary.chunk":
                 return HandleBinaryChunk(request);
 
-            case "translate.image":
-                return await HandleTranslateImageAsync(request, ct);
+            case "binary.release":
+                var releasedId = GetString(request.Params, "transferId")
+                    ?? throw new GatewayBackendException(JsonRpc.InvalidParams, "binary.release 需要 transferId");
+                lock (_transfers) _transfers.Remove(releasedId);
+                return JsonRpc.Ok(request.Id, new { ok = true });
 
+            case "translate.image":
             case "transcribe":
-                return await HandleTranscribeAsync(request, ct);
+                return await HandleMediaAsync(request, ct);
 
             default:
                 throw new GatewayBackendException(JsonRpc.MethodNotFound, $"未知方法: {request.Method}");
@@ -300,7 +315,7 @@ public sealed class GatewayServer
     }
 
     private async Task<JsonRpcResponse> HandleTranslateAsync(
-        JsonRpcRequest request, long requestId, Stream output, CancellationToken ct)
+        JsonRpcRequest request, CancellationToken ct)
     {
         var backend = ResolveBackend(request.Params);
         var texts = GetStringArray(request.Params, "texts")
@@ -313,7 +328,7 @@ public sealed class GatewayServer
     }
 
     private async Task<JsonRpcResponse> HandleTranslateStreamAsync(
-        JsonRpcRequest request, long requestId, Stream output, CancellationToken ct)
+        JsonRpcRequest request, Stream output, CancellationToken ct)
     {
         var backend = ResolveBackend(request.Params);
         var text = GetString(request.Params, "text")
@@ -325,7 +340,8 @@ public sealed class GatewayServer
             // Fallback: one-shot translate returned as a single delta.
             var single = await backend.TranslateAsync(new[] { text }, ctx, ct);
             var full = single.Length > 0 ? single[0] : "";
-            await WriteAsync(output, null, ct, notification: ("translate.delta", new { id = requestId, delta = full }));
+            if (!request.IsNotification)
+                await WriteAsync(output, null, ct, notification: ("translate.delta", new { id = request.Id, delta = full }));
             return JsonRpc.Ok(request.Id, new { translation = full, backend = backend.Id });
         }
 
@@ -333,7 +349,8 @@ public sealed class GatewayServer
         await foreach (var delta in stream.WithCancellation(ct))
         {
             accumulated.Append(delta);
-            await WriteAsync(output, null, ct, notification: ("translate.delta", new { id = requestId, delta }));
+            if (!request.IsNotification)
+                await WriteAsync(output, null, ct, notification: ("translate.delta", new { id = request.Id, delta }));
         }
         return JsonRpc.Ok(request.Id, new { translation = accumulated.ToString(), backend = backend.Id });
     }
@@ -371,8 +388,12 @@ public sealed class GatewayServer
             {
                 if (_transfers.Count >= MaxInflightTransfers)
                 {
-                    throw new GatewayBackendException(RpcCodes.Config,
-                        $"同时进行的 binary.chunk 传输超过上限（{MaxInflightTransfers}）");
+                    var expired = _transfers.Where(pair => pair.Value.Failed && !pair.Value.Busy)
+                        .OrderBy(pair => pair.Value.LastUtc).Select(pair => pair.Key).FirstOrDefault();
+                    if (expired is null)
+                        throw new GatewayBackendException(RpcCodes.Config,
+                            $"同时进行的 binary.chunk 传输超过上限（{MaxInflightTransfers}）");
+                    _transfers.Remove(expired);
                 }
                 transfer = new BinaryTransfer { Mime = mime, Total = total };
                 _transfers[transferId] = transfer;
@@ -394,7 +415,7 @@ public sealed class GatewayServer
             }
             transfer.Parts[index] = part;
             transfer.ReceivedBytes = nextBytes;
-            transfer.LastUtc = DateTime.UtcNow;
+            transfer.LastUtc = _clock.GetUtcNow();
             if (!string.IsNullOrWhiteSpace(sha256)) transfer.Sha256 = sha256;
             if (transfer.Parts.Count < transfer.Total)
             {
@@ -437,11 +458,57 @@ public sealed class GatewayServer
         }
     }
 
-    private async Task<JsonRpcResponse> HandleTranslateImageAsync(JsonRpcRequest request, CancellationToken ct)
+    private async Task<JsonRpcResponse> HandleMediaAsync(JsonRpcRequest request, CancellationToken ct)
+    {
+        var transferId = GetString(request.Params, "transferId");
+        if (string.IsNullOrWhiteSpace(transferId))
+        {
+            if (request.Method == "transcribe")
+                throw new GatewayBackendException(JsonRpc.InvalidParams, "transcribe 需要 transferId（音频必须分块上传）");
+            var dataUrl = GetString(request.Params, "dataUrl")
+                ?? throw new GatewayBackendException(JsonRpc.InvalidParams, "translate.image 需要 transferId 或 dataUrl");
+            var (image, mime) = DecodeDataUrl(dataUrl);
+            return await HandleTranslateImageAsync(request, image, mime, ct);
+        }
+        BinaryTransfer transfer;
+        lock (_transfers)
+        {
+            PurgeExpiredTransfersLocked();
+            if (!_transfers.TryGetValue(transferId, out transfer!) || transfer.Assembled is null)
+                throw new GatewayBackendException(RpcCodes.Config, "未知或未完成的 transferId");
+            if (transfer.Busy) throw new GatewayBackendException(RpcCodes.Config, "传输正在处理中");
+            transfer.Busy = true;
+        }
+        var success = false;
+        try
+        {
+            var response = request.Method == "transcribe"
+                ? await HandleTranscribeAsync(request, transfer.Assembled, transfer.Mime, ct)
+                : await HandleTranslateImageAsync(request, transfer.Assembled, transfer.Mime, ct);
+            success = true;
+            return response;
+        }
+        finally
+        {
+            lock (_transfers)
+            {
+                if (_transfers.GetValueOrDefault(transferId) == transfer)
+                {
+                    if (success || ct.IsCancellationRequested) _transfers.Remove(transferId);
+                    else
+                    {
+                        transfer.Busy = false;
+                        transfer.Failed = true;
+                        transfer.LastUtc = _clock.GetUtcNow();
+                    }
+                }
+            }
+        }
+    }
+
+    private async Task<JsonRpcResponse> HandleTranslateImageAsync(JsonRpcRequest request, byte[] bytes, string mime, CancellationToken ct)
     {
         var backend = ResolveBackend(request.Params);
-        var transferId = GetString(request.Params, "transferId");
-        var (bytes, mime) = ResolveImagePayload(request.Params);
         var source = GetString(request.Params, "source") ?? "auto";
         var target = GetString(request.Params, "target") ?? "zh-CN";
         var result = await backend.TranslateImageAsync(bytes, mime, new TranslateContext(source, target), ct);
@@ -449,7 +516,6 @@ public sealed class GatewayServer
         {
             throw new GatewayBackendException(RpcCodes.Config, $"后端 \"{backend.Id}\" 不支持视觉翻译");
         }
-        if (!string.IsNullOrWhiteSpace(transferId)) RemoveTransfer(transferId);
         return JsonRpc.Ok(request.Id, new
         {
             segments = result.Segments.Select(s => new { text = s.Text, translation = s.Translation }).ToArray(),
@@ -457,16 +523,13 @@ public sealed class GatewayServer
         });
     }
 
-    private async Task<JsonRpcResponse> HandleTranscribeAsync(JsonRpcRequest request, CancellationToken ct)
+    private async Task<JsonRpcResponse> HandleTranscribeAsync(JsonRpcRequest request, byte[] bytes, string mime, CancellationToken ct)
     {
         var backend = ResolveBackend(request.Params);
-        var transferId = GetString(request.Params, "transferId")
-            ?? throw new GatewayBackendException(JsonRpc.InvalidParams, "transcribe 需要 transferId（音频必须分块上传）");
         if (GetString(request.Params, "dataUrl") is not null)
         {
             throw new GatewayBackendException(JsonRpc.InvalidParams, "transcribe 不接受内联音频");
         }
-        var (bytes, mime) = PeekAssembled(transferId);
         var source = GetString(request.Params, "source") ?? "auto";
         var target = GetString(request.Params, "target") ?? "zh-CN";
         var hint = GetString(request.Params, "languageHint");
@@ -476,7 +539,6 @@ public sealed class GatewayServer
         {
             throw new GatewayBackendException(RpcCodes.Config, $"后端 \"{backend.Id}\" 不支持转写");
         }
-        RemoveTransfer(transferId);
         return JsonRpc.Ok(request.Id, new
         {
             text = result.Text,
@@ -485,37 +547,10 @@ public sealed class GatewayServer
         });
     }
 
-    private (byte[] bytes, string mime) ResolveImagePayload(JsonElement? paramsElement)
-    {
-        var transferId = GetString(paramsElement, "transferId");
-        if (!string.IsNullOrWhiteSpace(transferId)) return PeekAssembled(transferId);
-        var dataUrl = GetString(paramsElement, "dataUrl")
-            ?? throw new GatewayBackendException(JsonRpc.InvalidParams, "translate.image 需要 transferId 或 dataUrl");
-        return DecodeDataUrl(dataUrl);
-    }
-
-    private (byte[] bytes, string mime) PeekAssembled(string transferId)
-    {
-        lock (_transfers)
-        {
-            PurgeExpiredTransfersLocked();
-            if (!_transfers.TryGetValue(transferId, out var transfer) || transfer.Assembled is null)
-            {
-                throw new GatewayBackendException(RpcCodes.Config, $"未知或未完成的 transferId: {transferId}");
-            }
-            return (transfer.Assembled, transfer.Mime);
-        }
-    }
-
-    private void RemoveTransfer(string transferId)
-    {
-        lock (_transfers) _transfers.Remove(transferId);
-    }
-
     private void PurgeExpiredTransfersLocked()
     {
-        var cutoff = DateTime.UtcNow - TransferTtl;
-        var stale = _transfers.Where(kv => kv.Value.LastUtc < cutoff).Select(kv => kv.Key).ToList();
+        var cutoff = _clock.GetUtcNow() - TransferTtl;
+        var stale = _transfers.Where(kv => !kv.Value.Busy && kv.Value.LastUtc <= cutoff).Select(kv => kv.Key).ToList();
         foreach (var id in stale) _transfers.Remove(id);
     }
 

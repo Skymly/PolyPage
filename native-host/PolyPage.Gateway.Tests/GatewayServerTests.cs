@@ -39,6 +39,7 @@ internal sealed class FakeBackend : IGatewayBackend
 /// <summary>Backend that blocks until cancelled (for cancel-semantics tests).</summary>
 internal sealed class BlockingBackend : IGatewayBackend
 {
+    public readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public string Id => "blocking";
     public string Name => "Blocking backend";
     public string Kind => "blocking";
@@ -49,6 +50,7 @@ internal sealed class BlockingBackend : IGatewayBackend
     {
         try
         {
+            Started.TrySetResult();
             await Task.Delay(30000, ct);
             return texts.ToArray();
         }
@@ -64,6 +66,14 @@ internal sealed class BlockingBackend : IGatewayBackend
     public Task<BackendHealth> ProbeAsync(CancellationToken ct) => Task.FromResult(new BackendHealth(true, "ok"));
 }
 
+internal sealed class LogFixture : IDisposable
+{
+    private readonly DirectoryInfo _dir = Directory.CreateTempSubdirectory("polypage-log-");
+    public string Root => _dir.FullName;
+    public GatewayLog Create() => new(Path.Combine(Root, "logs"));
+    public void Dispose() => _dir.Delete(true);
+}
+
 internal static class Pipe
 {
     public static byte[] Frame(object message)
@@ -77,7 +87,8 @@ internal static class Pipe
 
     public static async Task<List<JsonElement>> RunAsync(IEnumerable<object> requests, params IGatewayBackend[] backends)
     {
-        using var log = new GatewayLog();
+        using var fixture = new LogFixture();
+        using var log = fixture.Create();
         var server = new GatewayServer(backends, backends[0].Id, log);
         var input = new MemoryStream();
         foreach (var request in requests) input.Write(Frame(request));
@@ -110,6 +121,53 @@ internal static class Pipe
 /// </summary>
 public class GatewayServerTests
 {
+    [Fact]
+    public void ProtocolTwoCodesRemainStable()
+    {
+        Assert.Equal(new[] {-32001,-32002,-32003,-32004,-32005,-32006,-32007,-32008},
+            new[] {RpcCodes.Network, RpcCodes.Timeout, RpcCodes.Auth, RpcCodes.RateLimit, RpcCodes.Server,
+                RpcCodes.InvalidResponse, RpcCodes.Config, RpcCodes.Aborted});
+    }
+
+    [Fact]
+    public async Task DistinguishesNullIdNotificationAndMalformedRequest()
+    {
+        var responses = await Pipe.RunAsync(new object[] {
+            new { jsonrpc="2.0",method="ping" },
+            new { jsonrpc="2.0",id=(int?)null,method="ping" },
+            new { jsonrpc="1.0",id=3,method="ping" },
+            new { id=4,method="ping" },
+            new { jsonrpc="2.0",id=5,method="ping" },
+            new[] { Pipe.Request(6,"ping") },
+        },new FakeBackend());
+        Assert.Equal(5,responses.Count);
+        Assert.Single(responses,r=>r.GetProperty("id").ValueKind==JsonValueKind.Null && r.TryGetProperty("result",out _));
+        Assert.Single(responses,r=>r.TryGetProperty("result",out _) && r.GetProperty("id").ToString()=="5");
+        Assert.Equal(3,responses.Count(r=>r.TryGetProperty("error",out var e) && e.GetProperty("code").GetInt32()==-32600));
+    }
+    [Fact]
+    public void OnlyFixtureLogsAreRotated()
+    {
+        using var fixture = new LogFixture();
+        var user = Directory.CreateDirectory(Path.Combine(fixture.Root, "user", "logs")).FullName;
+        var logs = Directory.CreateDirectory(Path.Combine(fixture.Root, "logs")).FullName;
+        var config = Path.Combine(fixture.Root, "user", "gateway.json");
+        File.WriteAllText(config, "original");
+        foreach (var dir in new[] { user, logs })
+        {
+            var old = Path.Combine(dir, "gateway-old.log");
+            File.WriteAllText(old, "old");
+            File.SetLastWriteTime(old, DateTime.Now.AddDays(-8));
+            File.WriteAllText(Path.Combine(dir, "gateway-new.log"), "new");
+        }
+        using (var log = fixture.Create()) log.Info("fixture");
+        Assert.Equal("old", File.ReadAllText(Path.Combine(user, "gateway-old.log")));
+        Assert.Equal("original", File.ReadAllText(config));
+        Assert.False(File.Exists(Path.Combine(logs, "gateway-old.log")));
+        Assert.Equal("new", File.ReadAllText(Path.Combine(logs, "gateway-new.log")));
+        Assert.Contains(Directory.GetFiles(logs), f => File.ReadAllText(f).Contains("fixture"));
+    }
+
     [Fact]
     public async Task PingReturnsProtocolAndVersion()
     {
@@ -144,6 +202,31 @@ public class GatewayServerTests
         Assert.Equal(10, result.GetProperty("maxBatchItems").GetInt32());
         Assert.Equal(6000, result.GetProperty("maxBatchChars").GetInt32());
         Assert.True(result.GetProperty("supportsStreaming").GetBoolean());
+    }
+
+    [Fact]
+    public async Task CapabilitiesFollowTheRequestedBackend()
+    {
+        var text = new FakeBackend
+        {
+            Id = "text",
+            Capabilities = new(true, 10, 6000, SupportsVision: false, SupportsAsr: false),
+        };
+        var vision = new FakeBackend
+        {
+            Id = "vision",
+            Capabilities = new(false, 2, 400, SupportsVision: true, SupportsAsr: false),
+        };
+        var responses = await Pipe.RunAsync(
+            new[] { Pipe.Request(1, "capabilities", new { backend = "vision" }) },
+            text,
+            vision);
+        var result = responses.Single().GetProperty("result");
+        Assert.Equal("vision", result.GetProperty("backend").GetString());
+        Assert.False(result.GetProperty("supportsStreaming").GetBoolean());
+        Assert.True(result.GetProperty("supportsVision").GetBoolean());
+        Assert.Equal(2, result.GetProperty("maxBatchItems").GetInt32());
+        Assert.Equal(400, result.GetProperty("maxBatchChars").GetInt32());
     }
 
     [Fact]
@@ -214,16 +297,19 @@ public class GatewayServerTests
             Pipe.Request(9, "translate.stream", new { text = "aa bb", source = "en", target = "zh" }),
         }, new FakeBackend());
 
-        var deltas = responses
-            .Where(r => r.TryGetProperty("method", out var m) && m.GetString() == "translate.delta")
-            .ToList();
-        Assert.Equal(2, deltas.Count);
-        foreach (var delta in deltas)
+        Assert.Equal(3, responses.Count);
+        var pieces = new List<string>();
+        foreach (var delta in responses.Take(2))
         {
+            Assert.Equal("translate.delta",delta.GetProperty("method").GetString());
+            Assert.False(delta.TryGetProperty("id",out _));
             Assert.Equal(9, delta.GetProperty("params").GetProperty("id").GetInt64());
+            pieces.Add(delta.GetProperty("params").GetProperty("delta").GetString()!);
         }
-        var final = responses.Single(
-            r => r.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.Number && id.GetInt32() == 9);
+        Assert.Equal(new[] {"aa ","bb "}, pieces);
+        var final = responses[2];
+        Assert.Equal(9,final.GetProperty("id").GetInt32());
+        Assert.Equal(string.Concat(pieces), final.GetProperty("result").GetProperty("translation").GetString());
         Assert.Equal("aa bb ", final.GetProperty("result").GetProperty("translation").GetString());
     }
 
@@ -232,31 +318,19 @@ public class GatewayServerTests
     {
         // A backend that blocks until its cancellation token fires.
         var blocking = new BlockingBackend();
-        using var log = new GatewayLog();
-        var server = new GatewayServer(new IGatewayBackend[] { blocking }, blocking.Id, log);
-
-        var input = new MemoryStream();
-        input.Write(Pipe.Frame(new { jsonrpc = "2.0", id = 21, method = "translate", @params = new { texts = new[] { "x" } } }));
-        input.Write(Pipe.Frame(new { jsonrpc = "2.0", id = 22, method = "cancel", @params = new { id = 21 } }));
-        input.Position = 0;
-        var output = new MemoryStream();
-
-        await server.RunAsync(input, output, CancellationToken.None);
-
-        output.Position = 0;
-        var responses = new List<System.Text.Json.JsonElement>();
-        for (; ; )
-        {
-            var frame = await NativeMessaging.ReadFrameAsync(output, CancellationToken.None);
-            if (frame is null) break;
-            responses.Add(System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(frame));
-        }
-
-        var cancelled = responses.FirstOrDefault(
-            r => r.TryGetProperty("id", out var id) && id.ValueKind == System.Text.Json.JsonValueKind.Number && id.GetInt32() == 21);
+        await using var session = await RpcSession.Open(blocking,new FakeBackend());
+        await session.Send(Pipe.Request(21,"translate",new {texts=new[]{"x"}}));
+        await blocking.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var control = await session.Call(22,"translate",new {backend="fake",texts=new[]{"y"}});
+        Assert.Equal("[fake] y",control.GetProperty("result").GetProperty("translations")[0].GetString());
+        Assert.False(blocking.WasCancelled);
+        await session.Send(new {jsonrpc="2.0",method="cancel",@params=new {id=21}});
+        var cancelled = await session.Read();
+        Assert.Equal(21,cancelled.GetProperty("id").GetInt32());
         Assert.True(cancelled.TryGetProperty("error", out var error), "translate #21 should have been cancelled");
         Assert.Equal(RpcCodes.Aborted, error.GetProperty("code").GetInt32());
         Assert.True(blocking.WasCancelled, "backend cancellation token must fire");
+        await session.Call(23,"ping");
     }
 
     [Fact]
@@ -391,6 +465,56 @@ public class GatewayServerTests
     }
 
     [Fact]
+    public async Task RetryExpiryAndActiveCancellationAreIndependent()
+    {
+        var clock = new TestClock();
+        var backend = new MultimodalFakeBackend { Block = true };
+        await using var session = await RpcSession.Open(clock, backend, new FakeBackend());
+        foreach (var id in new[] { 1, 2 })
+            await session.Call(id,"binary.chunk",new {transferId=id.ToString(),index=0,total=1,mime="audio/webm",data="AQID"});
+        await session.Call(3,"transcribe",new {transferId="2",backend="fake"});
+        await session.Send(Pipe.Request(4,"transcribe",new {transferId="1"}));
+        await backend.Started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        clock.Now += TimeSpan.FromSeconds(120);
+        var expired = await session.Call(5,"transcribe",new {transferId="2"});
+        Assert.Contains("未知",expired.GetProperty("error").GetProperty("message").GetString());
+        var overlap = await session.Call(6,"transcribe",new {transferId="1"});
+        Assert.Contains("处理中",overlap.GetProperty("error").GetProperty("message").GetString());
+        await session.Send(new {jsonrpc="2.0",method="cancel",@params=new {id=4}});
+        var result = await session.Read();
+        Assert.Equal(4,result.GetProperty("id").GetInt32());
+        Assert.Equal(-32008,result.GetProperty("error").GetProperty("code").GetInt32());
+        backend.Block=false;
+        var cancelled = await session.Call(7,"transcribe",new {transferId="1"});
+        Assert.Contains("未知",cancelled.GetProperty("error").GetProperty("message").GetString());
+    }
+
+    private sealed class TestClock : TimeProvider
+    {
+        public DateTimeOffset Now = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    [Fact]
+    public async Task AbandonedFailedTransfersDoNotBlockNewUploads()
+    {
+        await using var session=await RpcSession.Open(new FakeBackend(),new MultimodalFakeBackend());
+        for(var i=0;i<=16;i++)
+        {
+            var transferId=$"abandoned-{i}";
+            var chunk=await session.Call(2*i+1,"binary.chunk",new {transferId,index=0,total=1,mime="audio/webm",data="AQID"});
+            Assert.True(chunk.GetProperty("result").GetProperty("complete").GetBoolean());
+            var failure=await session.Call(2*i+2,i%2==0?"transcribe":"translate.image",new {transferId});
+            Assert.Contains("不支持",failure.GetProperty("error").GetProperty("message").GetString());
+        }
+        var retry=await session.Call(41,"transcribe",new {transferId="abandoned-16",backend="multi"});
+        Assert.True(retry.TryGetProperty("result",out _));
+        await session.Send(new {jsonrpc="2.0",method="binary.release",@params=new {transferId="abandoned-15"}});
+        var released=await session.Call(42,"transcribe",new {transferId="abandoned-15",backend="multi"});
+        Assert.Contains("未知",released.GetProperty("error").GetProperty("message").GetString());
+    }
+
+    [Fact]
     public async Task FailedTranscribeKeepsAssembledTransferForRetry()
     {
         var audio = new byte[] { 9, 8, 7, 6 };
@@ -402,24 +526,29 @@ public class GatewayServerTests
             mime = "audio/webm",
             data = Convert.ToBase64String(audio),
         });
-        var first = await Pipe.RunAsync(new[]
-        {
-            chunk,
-            Pipe.Request(61, "transcribe", new { transferId = "keep-me" }),
-            Pipe.Request(62, "transcribe", new { transferId = "keep-me" }),
-        }, new FakeBackend());
-        Assert.Equal(RpcCodes.Config, first.Single(r => r.GetProperty("id").GetInt32() == 61).GetProperty("error").GetProperty("code").GetInt32());
-        var second = first.Single(r => r.GetProperty("id").GetInt32() == 62).GetProperty("error");
+        var multi = new MultimodalFakeBackend();
+        await using var session = await RpcSession.Open(new FakeBackend(),multi);
+        await session.Send(chunk);
+        Assert.True((await session.Read()).GetProperty("result").GetProperty("complete").GetBoolean());
+        var first=await session.Call(61,"transcribe",new {transferId="keep-me"});
+        Assert.Equal(-32007,first.GetProperty("error").GetProperty("code").GetInt32());
+        var second=(await session.Call(62,"transcribe",new {transferId="keep-me"})).GetProperty("error");
         Assert.Equal(RpcCodes.Config, second.GetProperty("code").GetInt32());
         Assert.DoesNotContain("未知", second.GetProperty("message").GetString());
         Assert.Contains("不支持转写", second.GetProperty("message").GetString());
+        var retry=await session.Call(63,"transcribe",new {transferId="keep-me",backend="multi"});
+        Assert.Equal("hello from audio",retry.GetProperty("result").GetProperty("text").GetString());
+        Assert.Equal(audio, multi.Audio);
+        var consumed=await session.Call(64,"transcribe",new {transferId="keep-me",backend="multi"});
+        Assert.Contains("未知",consumed.GetProperty("error").GetProperty("message").GetString());
     }
 
     [Fact]
     public async Task StdinEofCancelsInFlightTranslate()
     {
         var blocking = new BlockingBackend();
-        using var log = new GatewayLog();
+        using var fixture = new LogFixture();
+        using var log = fixture.Create();
         var server = new GatewayServer(new IGatewayBackend[] { blocking }, blocking.Id, log);
         var input = new MemoryStream();
         input.Write(Pipe.Frame(new { jsonrpc = "2.0", id = 41, method = "translate", @params = new { texts = new[] { "x" } } }));
@@ -432,10 +561,12 @@ public class GatewayServerTests
     [Fact]
     public async Task MalformedFrameWritesParseErrorThenExits()
     {
-        using var log = new GatewayLog();
+        using var fixture = new LogFixture();
+        using var log = fixture.Create();
         var server = new GatewayServer(new IGatewayBackend[] { new FakeBackend() }, "fake", log);
         var input = new MemoryStream();
-        input.Write(BitConverter.GetBytes(NativeMessaging.MaxMessageBytes + 1));
+        input.Write(BitConverter.GetBytes(1048577));
+        input.Write(new byte[1048577]);
         input.Position = 0;
         var output = new MemoryStream();
         await server.RunAsync(input, output, CancellationToken.None);
@@ -444,12 +575,17 @@ public class GatewayServerTests
         Assert.NotNull(frame);
         var msg = JsonSerializer.Deserialize<JsonElement>(frame);
         Assert.Equal(JsonRpc.ParseError, msg.GetProperty("error").GetProperty("code").GetInt32());
+        Assert.Equal(JsonValueKind.Null,msg.GetProperty("id").ValueKind);
+        Assert.Contains("帧长度",msg.GetProperty("error").GetProperty("message").GetString());
     }
 }
 
 /// <summary>Fake backend that implements vision + ASR for protocol v2 tests.</summary>
 internal sealed class MultimodalFakeBackend : IGatewayBackend
 {
+    public bool Block { get; set; }
+    public byte[]? Audio { get; private set; }
+    public readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public string Id => "multi";
     public string Name => "Multimodal fake";
     public string Kind => "fake";
@@ -466,6 +602,11 @@ internal sealed class MultimodalFakeBackend : IGatewayBackend
     public Task<ImageTranslateResult?> TranslateImageAsync(byte[] image, string mime, TranslateContext ctx, CancellationToken ct)
         => Task.FromResult<ImageTranslateResult?>(new ImageTranslateResult(new[] { new ImageSegment("hello", "[img] hello") }));
 
-    public Task<TranscriptResult?> TranscribeAsync(byte[] audio, string mime, TranslateContext ctx, CancellationToken ct)
-        => Task.FromResult<TranscriptResult?>(new TranscriptResult("hello from audio", new[] { new TranscriptSegment(0, 1, "hello from audio") }));
+    public async Task<TranscriptResult?> TranscribeAsync(byte[] audio, string mime, TranslateContext ctx, CancellationToken ct)
+    {
+        Audio = audio;
+        Started.TrySetResult();
+        if (Block) await Task.Delay(Timeout.Infinite, ct);
+        return new TranscriptResult("hello from audio", new[] { new TranscriptSegment(0, 1, "hello from audio") });
+    }
 }

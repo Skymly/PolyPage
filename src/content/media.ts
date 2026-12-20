@@ -72,21 +72,25 @@ const SUB_CSS = `
 :host { all: initial; }
 .wt-sub-box {
   position: fixed; z-index: 2147483646; pointer-events: none;
-  display: flex; flex-direction: column; align-items: center; gap: 2px;
+  display: flex; flex-direction: column; align-items: center;
   font-family: system-ui, -apple-system, sans-serif;
   text-align: center; max-width: 86vw;
 }
 .wt-sub-pos-top { align-items: center; }
 .wt-sub-pos-bottom { align-items: center; }
-.wt-sub-row { padding: 2px 10px; border-radius: 4px; background: rgba(0,0,0,.62); color: #fff; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+.wt-sub-row { pointer-events: auto; padding: 2px 10px; border-radius: 4px; background: rgba(0,0,0,.62); color: #fff; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
 .wt-sub-src { font-size: .82em; color: #d8dbe4; }
 .wt-sub-dst { font-size: 1em; }
+/* Keep the controls contiguous so the pointer can travel from either row to
+   the button without crossing a gap. Only the rows and visible button hit-test. */
 .wt-sub-mark {
-  pointer-events: auto; display: none; margin-top: 2px;
+  pointer-events: none; opacity: 0;
   border: 1px solid rgba(255,255,255,.45); background: rgba(0,0,0,.55);
   color: #fff; border-radius: 4px; font-size: 11px; padding: 0 8px; cursor: pointer;
 }
-.wt-sub-box:hover .wt-sub-mark { display: inline-block; }
+.wt-sub-box:hover .wt-sub-mark, .wt-sub-mark:focus-visible { pointer-events: auto; opacity: 1; }
+.wt-sub-mark:focus-visible { outline: 2px solid white; outline-offset: 1px; }
+.wt-sub-mark:disabled { opacity: 1; }
 `;
 
 interface CueHost {
@@ -129,11 +133,6 @@ class VideoSubtitleController {
 
   setMemoryCues(cues: CueLike[]): void {
     this.memoryCues = mergeMemoryCues(this.memoryCues, cues);
-    for (const cue of cues) {
-      if (cue.translation !== undefined && cue.translation !== '') {
-        this.scheduler.resolve(stripVttTags(cue.text) || cue.text, cue.translation);
-      }
-    }
     this.lastRendered = null;
     this.ensureLayer();
     if (this.timer === null) this.timer = window.setInterval(this.tick, 250);
@@ -315,6 +314,27 @@ class VideoSubtitleController {
     this.positionLayer();
     const cues = this.collectCues();
     const time = this.media.currentTime;
+    if (this.memoryCues.length > 0) {
+      const active = cues.filter((cue) => time >= cue.startTime && time < cue.endTime);
+      if (active.length === 0) {
+        if (this.cueHost?.box.childElementCount || this.fullscreenTrack?.track.cues?.length) {
+          this.render(null, null);
+          this.lastRendered = null;
+        }
+        return;
+      }
+      const source = active.map((cue) => stripVttTags(cue.text) || cue.text).filter(Boolean).join('\n');
+      const hasTranslation = active.some((cue) => cue.translation?.trim());
+      const translation = hasTranslation
+        ? active.map((cue) => cue.translation?.trim() || '…').join('\n')
+        : null;
+      const renderKey = `memory|${source}|${translation ?? ''}`;
+      if (this.lastRendered !== renderKey) {
+        this.render(source || null, translation);
+        this.lastRendered = renderKey;
+      }
+      return;
+    }
     const decision = this.scheduler.decide(cues, time);
     if (decision.kind === 'none') {
       // Keep last frame only while a fetch is in flight; otherwise clear.
@@ -325,10 +345,6 @@ class VideoSubtitleController {
       return;
     }
     if (decision.kind === 'fetch') {
-      if (this.memoryCues.length > 0) {
-        this.render(decision.text, this.scheduler.cachedTranslation(decision.text));
-        return;
-      }
       this.render(decision.text, null);
       void this.fetchTranslation(decision.text);
       return;
@@ -385,19 +401,25 @@ class VideoSubtitleController {
     }
     if (translation !== null) {
       const mark = document.createElement('button');
+      mark.type = 'button';
       mark.className = 'wt-sub-mark';
       mark.textContent = '标记坏句';
       mark.addEventListener('click', (e) => {
         e.stopPropagation();
+        if (mark.disabled) return;
+        mark.disabled = true;
         void sendRuntime({
           type: 'mark-feedback',
           source,
           translation,
           pageUrl: location.href,
           where: 'subtitle',
-        }).then(() => {
+        }).then(res => {
+          if (!res?.ok) throw new Error('保存失败');
           mark.textContent = '已标记';
-          window.setTimeout(() => (mark.textContent = '标记坏句'), 1200);
+        }).catch(() => {
+          mark.disabled = false;
+          mark.textContent = '保存失败，重试';
         });
       });
       box.appendChild(mark);
@@ -410,8 +432,11 @@ class VideoSubtitleController {
 export class SubtitleManager {
   private controllers = new Map<HTMLMediaElement, VideoSubtitleController>();
   private activeVideo: HTMLVideoElement | null = null;
+  private clickedMedia: HTMLMediaElement | null = null;
   /** Media that started the current ASR capture; partials must not re-pick. */
   private asrTarget: HTMLMediaElement | null = null;
+  private asrSource = '';
+  private replayRange?: { start: number; end: number };
   private style: SubtitleStyleConfig = { ...DEFAULT_SUBTITLE_STYLE };
   private domCaptions: DomCaptionSession | null = null;
   private selectorsEnabled = false;
@@ -435,6 +460,8 @@ export class SubtitleManager {
   };
 
   private onVideoClick = (e: Event): void => {
+    if (e.type === 'focusin' && navigator.userActivation?.isActive === false) return;
+    if (e.target instanceof HTMLMediaElement) this.clickedMedia = e.target;
     if (e.target instanceof HTMLVideoElement) this.activeVideo = e.target;
   };
 
@@ -453,10 +480,13 @@ export class SubtitleManager {
     }
   }
 
-  private wireInteraction(): void {
+  wireInteraction(): void {
     if (this.wired) return;
     this.wired = true;
     document.addEventListener('mouseenter', this.onVideoMouseEnter, true);
+    // Native playback controls can consume click before it reaches the media.
+    document.addEventListener('pointerdown', this.onVideoClick, true);
+    document.addEventListener('focusin', this.onVideoClick, true);
     document.addEventListener('click', this.onVideoClick, true);
     document.addEventListener('fullscreenchange', this.onFullscreenChange);
   }
@@ -464,6 +494,8 @@ export class SubtitleManager {
   private unwireInteraction(): void {
     if (!this.wired) return;
     document.removeEventListener('mouseenter', this.onVideoMouseEnter, true);
+    document.removeEventListener('pointerdown', this.onVideoClick, true);
+    document.removeEventListener('focusin', this.onVideoClick, true);
     document.removeEventListener('click', this.onVideoClick, true);
     document.removeEventListener('fullscreenchange', this.onFullscreenChange);
     this.wired = false;
@@ -486,7 +518,25 @@ export class SubtitleManager {
   }
 
   private videos(): HTMLVideoElement[] {
+    this.pruneDetached();
     return Array.from(document.querySelectorAll('video'));
+  }
+
+  private pruneDetached(): void {
+    for (const [media, controller] of this.controllers) {
+      if (media.isConnected) continue;
+      controller.restore();
+      this.controllers.delete(media);
+      if (media instanceof HTMLVideoElement && this.pipWired.delete(media)) {
+        media.removeEventListener('enterpictureinpicture', this.onPipChange);
+        media.removeEventListener('leavepictureinpicture', this.onPipChange);
+      }
+    }
+    if (!this.activeVideo?.isConnected) this.activeVideo = null;
+    if (!this.clickedMedia?.isConnected) this.clickedMedia = null;
+    if (this.asrTarget && (!this.asrTarget.isConnected || this.asrTarget.currentSrc !== this.asrSource)) {
+      this.closeAsr();
+    }
   }
 
   private controllerFor(media: HTMLMediaElement): VideoSubtitleController {
@@ -500,17 +550,19 @@ export class SubtitleManager {
 
   /** Number of videos carrying subtitle/caption tracks. */
   subtitleVideoCount(): number {
-    return this.hasDomCaptions() ? 1 : this.videos().filter((v) => this.controllerFor(v).hasTracks).length;
+    return this.videos().filter((v) => this.controllerFor(v).hasTracks).length + Number(this.hasDomCaptions());
   }
 
   captionlessMediaCount(): number {
-    const videos = this.videos().filter((v) => !this.controllerFor(v).hasTracks).length;
+    const dom = this.hasDomCaptions() ? this.domPlayer?.video : null;
+    const videos = this.videos().filter((v) => v !== dom && !this.controllerFor(v).hasTracks).length;
     const audios = document.querySelectorAll('audio').length;
     return videos + audios;
   }
 
   asrActive(): boolean {
-    return [...this.controllers.values()].some((c) => c.active && !c.hasTracks);
+    this.pruneDetached();
+    return [...this.controllers.values()].some((c) => c.cueCount > 0);
   }
 
   applyMemoryCues(media: HTMLMediaElement, cues: CueLike[]): void {
@@ -522,18 +574,39 @@ export class SubtitleManager {
 
   pinAsrTarget(media: HTMLMediaElement): void {
     this.asrTarget = media;
+    this.asrSource = media.currentSrc;
+    this.replayRange = undefined;
+  }
+
+  closeAsr(): void {
+    if (this.asrTarget) this.controllers.get(this.asrTarget)?.restore();
+    this.asrTarget = null;
+    this.asrSource = '';
+    this.replayRange = undefined;
+  }
+
+  setReplayWindow(start: number, duration: number): void {
+    this.replayRange = { start, end: start + duration };
+  }
+
+  get asrWindow(): { start: number; end: number } | undefined {
+    return this.asrTargetMedia() ? this.replayRange : undefined;
+  }
+
+  async replayAsr(): Promise<void> {
+    const target = this.asrTargetMedia();
+    if (!target || !this.replayRange) throw new Error('转写对应的媒体已失效，请重新转写');
+    target.currentTime = this.replayRange.start;
+    await target.play();
   }
 
   asrTargetMedia(): HTMLMediaElement | null {
-    if (!this.asrTarget || !this.asrTarget.isConnected) {
-      this.asrTarget = null;
-      return null;
-    }
+    this.pruneDetached();
     return this.asrTarget;
   }
 
   applyAsrPartial(cues: CueLike[]): void {
-    const media = this.asrTargetMedia() ?? this.pickCaptionlessMedia();
+    const media = this.asrTargetMedia();
     if (media) this.applyMemoryCues(media, cues);
   }
 
@@ -545,12 +618,16 @@ export class SubtitleManager {
     return this.controllers.get(media)?.cuesSnapshot() ?? [];
   }
 
+  mediaForTranscription(): HTMLMediaElement | null {
+    this.pruneDetached();
+    const media = document.querySelectorAll<HTMLMediaElement>('video,audio');
+    return this.clickedMedia ?? this.activeVideo ?? (media.length === 1 ? media[0] : null);
+  }
+
   pickCaptionlessMedia(): HTMLMediaElement | null {
-    this.wireInteraction();
-    const videos = this.videos().filter((v) => !this.controllerFor(v).hasTracks);
-    if (this.activeVideo && videos.includes(this.activeVideo)) return this.activeVideo;
-    if (videos[0]) return videos[0];
-    return document.querySelector('audio');
+    const media = this.mediaForTranscription();
+    if (!media || this.controllerFor(media).hasTracks) return null;
+    return this.hasDomCaptions() && this.domPlayer?.video === media ? null : media;
   }
 
   state(): SubtitleState {
@@ -589,6 +666,8 @@ export class SubtitleManager {
 
   restoreAll(): void {
     this.asrTarget = null;
+    this.replayRange = undefined;
+    this.clickedMedia = null;
     this.activeVideo = null;
     for (const [media, controller] of this.controllers) {
       controller.restore();
@@ -603,6 +682,14 @@ export class SubtitleManager {
     this.unwireInteraction();
   }
 
+  /** Disable subtitle integration entirely until settings enable it again. */
+  disable(): void {
+    this.restoreAll();
+    this.selectors = [];
+    this.selectorsEnabled = false;
+    this.domPlayer = null;
+  }
+
   /* ------------------------- subtitleSelectors (P1) ------------------------- */
 
   applySelectors(selectors: string[]): void {
@@ -611,7 +698,6 @@ export class SubtitleManager {
     this.selectorsEnabled = true;
     this.domPlayer = null;
     this.selectors = selectors;
-    if (selectors.length) this.startSelectors();
   }
 
   private readDomCaptions(): { media: HTMLVideoElement | null; nodes: Element[] } {
@@ -720,10 +806,15 @@ export function delay(ms: number, signal?: AbortSignal): Promise<void> {
 /** In-flight ASR capture / round-trip (M-10). */
 export class AsrSession {
   private controller: AbortController | null = null;
+  private sequence = 0;
   requestId: string | null = null;
 
   get active(): boolean {
     return this.controller !== null && !this.controller.signal.aborted;
+  }
+
+  get inFlight(): boolean {
+    return this.controller !== null;
   }
 
   get signal(): AbortSignal | undefined {
@@ -731,18 +822,23 @@ export class AsrSession {
   }
 
   start(): { requestId: string; signal: AbortSignal } {
+    this.abort();
     this.controller = new AbortController();
-    this.requestId = `asr-${Date.now()}`;
+    this.requestId = `asr-${Date.now()}-${++this.sequence}-${Math.random().toString(36).slice(2)}`;
     return { requestId: this.requestId, signal: this.controller.signal };
   }
 
   abort(): string | null {
     const id = this.requestId;
-    this.controller?.abort();
+    const previous = this.controller;
+    this.controller = null;
+    this.requestId = null;
+    previous?.abort();
     return id;
   }
 
-  finish(): void {
+  finish(requestId: string): void {
+    if (this.requestId !== requestId) return;
     this.controller = null;
     this.requestId = null;
   }
@@ -750,6 +846,18 @@ export class AsrSession {
 
 /** Hard cap after the user confirms a full-file capture (M-88). */
 export const ASR_FULL_CONFIRM_CAP_SECONDS = 30 * 60;
+
+export function fullCapturePrompt(
+  maxSeconds: number,
+  remaining: number,
+  capSeconds = ASR_FULL_CONFIRM_CAP_SECONDS,
+): string {
+  const capMinutes = Math.round(capSeconds / 60);
+  if (remaining > capSeconds) {
+    return `当前剩余约 ${Math.round(remaining)} 秒；从当前位置最多 ${capMinutes} 分钟，末尾约 ${Math.round(remaining - capSeconds)} 秒将不会被覆盖。确定将这 ${capMinutes} 分钟上传到当前 Provider 或本地网关，取消则只转写 ${maxSeconds} 秒。`;
+  }
+  return `默认只转写 ${maxSeconds} 秒。整段约 ${Math.round(remaining)} 秒将上传到当前 Provider 或本地网关。确定转写整段，取消则只转写 ${maxSeconds} 秒。`;
+}
 
 export function resolveCaptureDuration(input: {
   mediaDuration: number;
@@ -802,55 +910,70 @@ export async function captureMediaWindow(
   if (!streamFn) {
     throw new Error('当前媒体无法 captureStream（可能受 DRM 保护或浏览器不支持）');
   }
-  let audioTracks: MediaStreamTrack[] = [];
-  const stopTracks = (recorder?: MediaRecorder): void => {
-    if (recorder && recorder.state !== 'inactive') recorder.stop();
-    audioTracks.forEach((t) => t.stop());
-  };
-  try {
-    let stream: MediaStream;
+  // After playback ends Chromium replaces its capture tracks on the next
+  // play. A stream obtained before that restart can remain live but silent.
+  const restarting = media.paused && media.played?.length > 0 && media.currentTime < media.played.end(media.played.length - 1);
+  let stream: MediaStream | undefined;
+  let recorder: MediaRecorder | undefined;
+  let released = false;
+  const release = (): void => {
+    if (released) return;
+    released = true;
     try {
-      stream = streamFn();
-    } catch (e) {
-      throw new Error(e instanceof Error ? e.message : 'captureStream 失败');
+      if (recorder && recorder.state !== 'inactive') recorder.stop();
+    } finally {
+      for (const track of stream?.getTracks() ?? []) track.stop();
     }
-    audioTracks = stream.getAudioTracks();
+  };
+  let cancel!: (reason: Error) => void;
+  const interrupted = new Promise<never>((_, reject) => { cancel = reject; });
+  const onAbort = (): void => {
+    cancel(abortError());
+    release();
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (restarting) {
+      await Promise.race([media.play(), interrupted]);
+      if (signal?.aborted) throw abortError();
+    }
+    stream = streamFn();
+    const audioTracks = stream.getAudioTracks();
     if (audioTracks.length === 0) throw new Error('媒体没有可采集的音轨');
     const audioOnly = new MediaStream(audioTracks);
     const mime = pickRecorderMime();
-    const recorder = mime ? new MediaRecorder(audioOnly, { mimeType: mime }) : new MediaRecorder(audioOnly);
+    recorder = mime ? new MediaRecorder(audioOnly, { mimeType: mime }) : new MediaRecorder(audioOnly);
     const chunks: Blob[] = [];
     recorder.ondataavailable = (ev) => {
       if (ev.data && ev.data.size > 0) chunks.push(ev.data);
     };
-    const stopped = new Promise<void>((resolve, reject) => {
-      recorder.onstop = () => resolve();
-      recorder.onerror = () => reject(new Error('MediaRecorder 失败'));
-    });
+    const stopped = new Promise<void>(resolve => { recorder!.onstop = () => resolve(); });
+    recorder.onerror = () => cancel(new Error('MediaRecorder 失败'));
     recorder.start(250);
-    if (media.paused) {
-      try {
-        await media.play();
-      } catch {
-        /* user gesture may be required; keep recording silence */
-      }
+    if (media.paused && !restarting) {
+      await Promise.race([media.play(), interrupted]);
     }
-    try {
-      await delay(Math.max(200, duration * 1000), signal);
-    } catch (e) {
-      stopTracks(recorder);
-      await stopped.catch(() => undefined);
-      throw e;
+    const elapsed = new Promise<void>(resolve => { timer = setTimeout(resolve, duration * 1000); });
+    await Promise.race([elapsed, stopped, interrupted]);
+    if (signal?.aborted) throw abortError();
+    if (recorder.state !== 'inactive') {
+      // Force a final dataavailable turn before stop on Chromium's headless
+      // MediaRecorder, where a short captured audio-only stream can otherwise
+      // deliver only the stop event.
+      recorder.requestData();
+      recorder.stop();
     }
-    if (recorder.state !== 'inactive') recorder.stop();
-    await stopped;
-    audioTracks.forEach((t) => t.stop());
+    await Promise.race([stopped, interrupted]);
     const blob = new Blob(chunks, { type: recorder.mimeType || mime || 'audio/webm' });
+    if (!blob.size) throw new Error('未录到音频，请确认播放器正在播放并重试');
     const bytes = new Uint8Array(await blob.arrayBuffer());
+    if (signal?.aborted) throw abortError();
     return { mime: blob.type || 'audio/webm', bytes, start, duration };
-  } catch (e) {
-    stopTracks();
-    throw e;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+    release();
   }
 }
 

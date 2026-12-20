@@ -75,6 +75,12 @@ describe('FrameDecoder', () => {
 });
 
 describe('JSON-RPC error code mapping', () => {
+  it('matches the v2 error numbers independently of the client constants', () => {
+    const expected = { network:-32001,timeout:-32002,auth:-32003,rate_limit:-32004,server:-32005,
+      invalid_response:-32006,config:-32007,aborted:-32008 };
+    expect(RPC_ERROR_CODES).toEqual(expected);
+    for (const [kind,code] of Object.entries(expected)) expect(rpcCodeToErrorKind(code)).toBe(kind);
+  });
   it('maps every documented code to an ErrorKind', () => {
     expect(rpcCodeToErrorKind(RPC_ERROR_CODES.network)).toBe('network');
     expect(rpcCodeToErrorKind(RPC_ERROR_CODES.timeout)).toBe('timeout');

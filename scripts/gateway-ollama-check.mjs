@@ -4,45 +4,14 @@
  * Recorded into docs/history/VALIDATION-2.0.md.
  */
 import { spawn } from 'node:child_process';
+import { gatewayEnv, ownChild } from './test-isolation.mjs';
+import { validStream } from './gateway-checks.mjs';
+import { encodeFrame, FrameDecoder } from '../src/shared/nativeFrames.ts';
+import { DEFAULT_GATEWAY_EXE as EXE } from './ensure-gateway-publish.mjs';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const EXE = path.join(
-  root,
-  'native-host/PolyPage.Gateway/bin/Release/net8.0/win-x64/publish/PolyPage.Gateway.exe',
-);
 const MODEL = process.argv[2] ?? 'qwen3-14b-64k:latest';
-const PORT = 8198;
-
-function encodeFrame(message) {
-  const payload = Buffer.from(JSON.stringify(message), 'utf8');
-  const frame = Buffer.alloc(4 + payload.length);
-  frame.writeUInt32LE(payload.length, 0);
-  payload.copy(frame, 4);
-  return frame;
-}
-
-class FrameDecoder {
-  constructor() {
-    this.buffer = Buffer.alloc(0);
-  }
-  push(chunk) {
-    this.buffer = Buffer.concat([this.buffer, chunk]);
-    const out = [];
-    for (;;) {
-      if (this.buffer.length < 4) break;
-      const length = this.buffer.readUInt32LE(0);
-      if (this.buffer.length < 4 + length) break;
-      const payload = this.buffer.subarray(4, 4 + length);
-      this.buffer = this.buffer.subarray(4 + length);
-      out.push(JSON.parse(payload.toString('utf8')));
-    }
-    return out;
-  }
-}
 
 const tempDir = await mkdtemp(path.join(tmpdir(), 'polypage-ollama-'));
 const configPath = path.join(tempDir, 'gateway.json');
@@ -66,17 +35,15 @@ await writeFile(
 
 const gateway = spawn(EXE, [], {
   stdio: ['pipe', 'pipe', 'pipe'],
-  env: { ...process.env, POLYPAGE_GATEWAY_CONFIG: configPath },
+  env: gatewayEnv(tempDir),
 });
 const decoder = new FrameDecoder();
+const owned = ownChild(gateway);
 const pending = new Map();
-const deltas = [];
+const frames = [];
 gateway.stdout.on('data', (chunk) => {
   for (const msg of decoder.push(chunk)) {
-    if (msg.method === 'translate.delta') {
-      deltas.push(msg.params?.delta ?? '');
-      continue;
-    }
+    frames.push(msg);
     const waiter = pending.get(msg.id);
     if (waiter) {
       pending.delete(msg.id);
@@ -110,8 +77,10 @@ try {
     backend: 'ollama',
   });
   const elapsed = Date.now() - started;
-  if (res.error) {
-    console.log('FAIL translate:', JSON.stringify(res.error));
+  const translations = res.result?.translations;
+  if (res.error || res.jsonrpc !== '2.0' || !Array.isArray(translations) || translations.length !== 2 ||
+      translations.some(t=>typeof t!=='string'||!t.trim())) {
+    console.log('FAIL translate:', res.error?.code ?? 'invalid translations');
     process.exitCode = 1;
   } else {
     console.log(`translate ok in ${elapsed}ms:`);
@@ -120,16 +89,18 @@ try {
 
   // Streaming single text.
   const started2 = Date.now();
+  frames.length = 0;
   const stream = await rpc(
     'translate.stream',
     { text: 'Good morning, my friend.', source: 'English', target: 'Chinese', backend: 'ollama' },
   );
-  if (stream.error) {
-    console.log('FAIL translate.stream:', JSON.stringify(stream.error));
+  await owned.close(() => gateway.stdin.end());
+  if (!validStream(frames, seq)) {
+    console.log('FAIL translate.stream:', stream.error?.code ?? 'invalid deltas or translation');
     process.exitCode = 1;
   } else {
     console.log(
-      `translate.stream ok in ${Date.now() - started2}ms, ${deltas.length} deltas:`,
+      `translate.stream ok in ${Date.now() - started2}ms, ${frames.length - 1} deltas:`,
       JSON.stringify(stream.result?.translation),
     );
   }
@@ -137,6 +108,6 @@ try {
   console.log('FAIL:', e.message);
   process.exitCode = 1;
 } finally {
-  gateway.kill();
+  await owned.close(() => gateway.stdin.end());
   await rm(tempDir, { recursive: true, force: true });
 }

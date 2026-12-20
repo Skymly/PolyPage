@@ -14,10 +14,11 @@
  *    string (single) or an array of strings / {translation|text|...} objects.
  */
 import type { ProviderConfig } from '../shared/types';
+import { GET_BODY_AUTH_ERROR, invalidGetAuth } from '../shared/providerValidation';
 import { escapeForJsonString, getByPath } from '../shared/utils';
 import {
   ProviderError,
-  httpApiBase,
+  assertHttpBaseUrl,
   providerHttpError,
   readApiErrorMessage,
   registerProviderFactory,
@@ -52,11 +53,12 @@ export class CustomHttpProvider implements TranslationProvider {
     return out;
   }
 
-  private buildUrl(): string {
-    let url = httpApiBase(this.config.baseUrl);
+  private buildUrl(): URL {
+    // A custom endpoint is a full URL. Keep its path and pre-encoded query intact.
+    const url = assertHttpBaseUrl(this.config.baseUrl);
     if (this.config.apiKeyPlacement === 'query' && this.config.apiKey !== '') {
       const name = this.config.apiKeyParamName || 'api_key';
-      url += `${url.includes('?') ? '&' : '?'}${encodeURIComponent(name)}=${encodeURIComponent(this.config.apiKey)}`;
+      url.search += `${url.search ? '&' : ''}${encodeURIComponent(name)}=${encodeURIComponent(this.config.apiKey)}`;
     }
     return url;
   }
@@ -118,17 +120,23 @@ export class CustomHttpProvider implements TranslationProvider {
 
   private async request(texts: string[], ctx: TranslationContext, signal: AbortSignal): Promise<unknown> {
     const method = this.config.method ?? 'POST';
+    if (invalidGetAuth(this.config)) throw new ProviderError('config', GET_BODY_AUTH_ERROR);
     const headers = this.buildHeaders();
     const body = method === 'GET' ? undefined : this.renderBody(texts, ctx);
-    let url = this.buildUrl();
+    const endpoint = this.buildUrl();
     if (method === 'GET') {
-      const parsed = new URL(url);
-      if (texts.length === 1) parsed.searchParams.set('text', texts[0]);
-      for (const text of texts) parsed.searchParams.append('q', text);
-      parsed.searchParams.set('source', ctx.sourceLanguage);
-      parsed.searchParams.set('target', ctx.targetLanguage);
-      url = parsed.toString();
+      const fields = new URLSearchParams();
+      if (texts.length === 1) fields.set('text', texts[0]);
+      for (const text of texts) fields.append('q', text);
+      fields.set('source', ctx.sourceLanguage);
+      fields.set('target', ctx.targetLanguage);
+      const existing = endpoint.search.slice(1).split('&').filter(part => {
+        const key = new URLSearchParams(part).keys().next().value;
+        return part && (!key || key === 'q' || !fields.has(key));
+      });
+      endpoint.search = [...existing, fields.toString()].join('&');
     }
+    const url = endpoint.toString();
 
     return withTimeoutAndRetry(
       async (innerSignal) => {

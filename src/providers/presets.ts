@@ -14,6 +14,7 @@ import {
 } from '../shared/constants';
 import type { ProviderConfig, ProviderType } from '../shared/types';
 import { defaultProvider } from '../shared/constants';
+import { hostnameOfUrl } from '../shared/sanitize';
 
 export interface ProviderPreset {
   id: string;
@@ -31,8 +32,13 @@ export interface ProviderPreset {
   apiKeyParamName?: string;
   maxBatchItems?: number;
   maxBatchChars?: number;
+  /** openai-compatible only: model for /audio/transcriptions. */
+  transcriptionModel?: string;
+  supportsAsr?: boolean;
   /** native-host only. */
   hostName?: string;
+  /** native-host only. */
+  backend?: string;
 }
 
 export const PROVIDER_PRESETS: ProviderPreset[] = [
@@ -44,14 +50,16 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     baseUrl: DEFAULT_BASE_URLS['openai-compatible'],
     model: 'gpt-4o-mini',
     needsApiKey: true,
+    transcriptionModel: 'whisper-1',
+    supportsAsr: true,
   },
   {
     id: 'preset-deepseek',
     name: 'DeepSeek',
-    description: 'DeepSeek 官方 API（deepseek-chat）',
+    description: 'DeepSeek 官方 API（deepseek-flash）',
     type: 'openai-compatible',
     baseUrl: 'https://api.deepseek.com/v1',
-    model: 'deepseek-chat',
+    model: 'deepseek-flash',
     needsApiKey: true,
   },
   {
@@ -66,10 +74,10 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
   {
     id: 'preset-moonshot',
     name: 'Moonshot (Kimi)',
-    description: '月之暗面 Moonshot API（moonshot-v1-8k）',
+    description: 'Kimi API（kimi-k3.1-pro；K3 使用兼容的推理参数）',
     type: 'openai-compatible',
     baseUrl: 'https://api.moonshot.cn/v1',
-    model: 'moonshot-v1-8k',
+    model: 'kimi-k3.1-pro',
     needsApiKey: true,
   },
   {
@@ -101,10 +109,19 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
   },
   {
     id: 'preset-deepl',
-    name: 'DeepL',
-    description: 'DeepL API Free/Pro（需 DeepL Auth Key）',
+    name: 'DeepL Free',
+    description: 'DeepL Free（密钥发送到 api-free.deepl.com）',
     type: 'deepl',
     baseUrl: DEFAULT_BASE_URLS.deepl,
+    model: '',
+    needsApiKey: true,
+  },
+  {
+    id: 'preset-deepl-pro',
+    name: 'DeepL Pro',
+    description: 'DeepL Pro（密钥发送到 api.deepl.com）',
+    type: 'deepl',
+    baseUrl: 'https://api.deepl.com',
     model: '',
     needsApiKey: true,
   },
@@ -129,12 +146,23 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
   {
     id: 'preset-native-host',
     name: '本地网关 (PolyPage Gateway)',
-    description: '经由本地 .NET 网关调用 Ollama/企业内网服务',
+    description: '经由本地 .NET 网关调用文本、视觉或转写后端',
     type: 'native-host',
     baseUrl: '',
     model: '',
     needsApiKey: false,
     hostName: DEFAULT_NATIVE_HOST_NAME,
+  },
+  {
+    id: 'preset-native-whisper',
+    name: '本地网关 Whisper 转写',
+    description: '网关 backend=whisper；转写后还需配置文本翻译服务作为回退',
+    type: 'native-host',
+    baseUrl: '',
+    model: '',
+    needsApiKey: false,
+    hostName: DEFAULT_NATIVE_HOST_NAME,
+    backend: 'whisper',
   },
   {
     id: 'preset-corp-http',
@@ -171,6 +199,8 @@ export function presetToProvider(preset: ProviderPreset, id: string, name?: stri
   if (preset.type === 'openai-compatible') {
     provider.systemPrompt = preset.systemPrompt ?? DEFAULT_SYSTEM_PROMPT;
     provider.userPromptTemplate = preset.userPromptTemplate ?? DEFAULT_USER_PROMPT;
+    provider.transcriptionModel = preset.transcriptionModel ?? provider.transcriptionModel ?? 'whisper-1';
+    if (preset.supportsAsr !== undefined) provider.supportsAsr = preset.supportsAsr;
   }
   if (preset.type === 'opencode-go') provider.autoRefreshQuota = true;
   if (preset.type === 'custom-http') {
@@ -184,6 +214,7 @@ export function presetToProvider(preset: ProviderPreset, id: string, name?: stri
   }
   if (preset.type === 'native-host') {
     provider.hostName = preset.hostName ?? DEFAULT_NATIVE_HOST_NAME;
+    provider.backend = preset.backend ?? '';
     provider.systemPrompt = '';
     provider.userPromptTemplate = '';
   }
@@ -198,4 +229,26 @@ export function presetToProvider(preset: ProviderPreset, id: string, name?: stri
 
 export function findPreset(presetId: string): ProviderPreset | undefined {
   return PROVIDER_PRESETS.find((p) => p.id === presetId);
+}
+/**
+ * Existing users may still have a retired official model in a saved provider.
+ * Keep that model untouched so custom endpoints and user choices remain valid,
+ * while giving the options page an actionable migration message.
+ */
+export function providerModelMigrationHint(
+  provider: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'>,
+): string | null {
+  if (provider.type !== 'openai-compatible') return null;
+  const host = hostnameOfUrl(provider.baseUrl);
+  const model = provider.model.trim();
+  if (host === 'api.deepseek.com' && model.toLowerCase() === 'deepseek-chat') {
+    return 'DeepSeek 官方已停止 deepseek-chat；请将模型改为 deepseek-flash。当前配置会保留，保存前不会静默替换。';
+  }
+  if (
+    (host === 'api.moonshot.cn' || host === 'platform.kimi.com') &&
+    /^moonshot-v1-/i.test(model)
+  ) {
+    return 'Moonshot 已下线该 moonshot-v1 模型；请从模型列表选择当前 Kimi 模型或手动填写 kimi-k3.1-pro。当前配置会保留。';
+  }
+  return null;
 }

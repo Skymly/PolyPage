@@ -93,6 +93,18 @@ describe('parseBatchTranslation', () => {
   it('parses a fenced JSON array', () => {
     expect(parseBatchTranslation('```json\n["一","二"]\n```', 2)).toEqual(['一', '二']);
   });
+  it('ignores a draft array inside a surrounding think block', () => {
+    expect(
+      parseBatchTranslation(
+        '<think>\n```json\n["草稿一","草稿二"]\n```\n</think>\n["正式一","正式二"]',
+        2,
+      ),
+    ).toEqual(['正式一', '正式二']);
+    expect(parseBatchTranslation('<think>["只有草稿"]', 1)).toBeNull();
+  });
+  it('keeps code fences inside a JSON string literal', () => {
+    expect(parseBatchTranslation('["a ```code```", "b"]', 2)).toEqual(['a ```code```', 'b']);
+  });
   it('parses a numbered list', () => {
     const reply = '1) 第一条\n2) 第二条';
     expect(parseBatchTranslation(reply, 2)).toEqual(['第一条', '第二条']);

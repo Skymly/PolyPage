@@ -37,6 +37,9 @@ export class DeepLProvider implements TranslationProvider {
       throw new ProviderError('config', 'DeepL 不支持自动检测目标语言，请设置目标语言');
     }
     const source = toDeepLLanguage(ctx.sourceLanguage);
+    // DeepL marks ZH-HANT as target-only. Traditional Chinese remains a valid
+    // target variant, while source input must use the base ZH code.
+    const sourceLanguage = source === 'ZH-HANT' ? 'ZH' : source;
 
     const baseUrl = httpApiBase(this.config.baseUrl.trim() || DEFAULT_BASE_URLS.deepl);
     const url = `${baseUrl}/v2/translate`;
@@ -44,7 +47,7 @@ export class DeepLProvider implements TranslationProvider {
       text: texts,
       target_lang: target,
     };
-    if (source) body.source_lang = source;
+    if (sourceLanguage) body.source_lang = sourceLanguage;
     const reference = [ctx.documentContext?.title, ctx.documentContext?.section, ctx.glossary].filter(Boolean);
     if (reference.length) body.context = reference.join('\n');
     const formality = this.config.formality ?? 'default';

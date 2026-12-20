@@ -20,6 +20,11 @@ describe('stripThinkTags', () => {
     expect(stripThinkTags('<think>I will reason forever', { holdUnclosed: true }).trim()).toBe('');
   });
 
+  it('drops an unclosed leading think block at the final hygiene gate', () => {
+    expect(stripThinkTags('<think>unfinished draft')).toBe('');
+    expect(stripThinkTags('title\n<think>unfinished draft')).toBe('title\n');
+  });
+
   it('does not swallow the rest of a translation after an unclosed think tag (M-79)', () => {
     expect(stripThinkTags('请加上 <think> 再试')).toBe('请加上  再试');
   });
@@ -118,6 +123,26 @@ describe('createThinkDeltaFilter (M-60)', () => {
     const filter = createThinkDeltaFilter(allowUnmarkedText);
     expect(['<', 'TH', 'INK id="a"', '>secret', '</th', 'ink>译'].map((chunk) => filter(chunk)))
       .toEqual(['', '', '', '', '', '译']);
+  });
+
+  it.each([false, true])('withholds every partial tag until the answer starts (unmarked: %s)', allowUnmarked => {
+    const hidden = '<think>secret</think>';
+    const answer = '正式译文';
+    for (let split = 1; split <= hidden.length; split++) {
+      const filter = createThinkDeltaFilter(allowUnmarked);
+      expect(filter(hidden.slice(0, split))).toBe('');
+      expect(filter(hidden.slice(split) + answer)).toBe(answer);
+    }
+    const filter = createThinkDeltaFilter(allowUnmarked);
+    for (const ch of hidden) expect(filter(ch)).toBe('');
+    const preview = [...answer].map(ch => filter(ch)).join('');
+    expect(sanitizeTranslation(hidden + answer)).toEqual({ok:true, text:preview});
+  });
+
+  it('releases a prefix as soon as it can no longer be a think tag', () => {
+    const filter = createThinkDeltaFilter(true);
+    expect(filter('Here is <thi')).toBe('Here is ');
+    expect(filter('s>')).toBe('<this>');
   });
 
   it('holds an unmarked prefix until the orphan closing tag is complete', () => {

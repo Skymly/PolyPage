@@ -25,18 +25,26 @@ export function persistSanitizedOutput(settings: { outputSanitize?: { enabled?: 
 
 const THINK_PAIR = /<think\b[^>]*>[\s\S]*?<\/think>/gi;
 const THINK_PAIR_HOLD = /<think\b[^>]*>[\s\S]*?(?:<\/think>|$)/gi;
+const THINK_OPEN = /<think\b[^>]*>/i;
 const THINK_TAG = /<\/?think\b[^>]*>/gi;
 const THINK_CLOSE = /<\/think>/i;
 
 /**
  * Strip thinking-chain tags. Closed `<think>…</think>` pairs are always
- * removed. Unclosed open tags: streaming holds through end-of-string;
- * final hygiene only drops the tag so a translation that mentions `<think>`
- * is not swallowed. A leftover `</think>` is a qwen3 prefix only when it
+ * removed. Streaming holds an unclosed block through end-of-string. Final
+ * cleanup discards a block starting on its own line but keeps the text around
+ * an inline mention of `<think>`. A leftover `</think>` is a qwen3 prefix when it
  * sits after a newline (or at the start); same-line mentions keep the body.
  */
 export function stripThinkTags(content: string, options?: { holdUnclosed?: boolean }): string {
   let text = content.replace(options?.holdUnclosed ? THINK_PAIR_HOLD : THINK_PAIR, '');
+  const open = THINK_OPEN.exec(text);
+  if (open) {
+    const prefix = text.slice(0, open.index);
+    if (prefix.trim() === '' || /\n\s*$/.test(prefix)) {
+      text = prefix;
+    }
+  }
   const close = text.search(THINK_CLOSE);
   if (close >= 0) {
     const prefix = text.slice(0, close);

@@ -13,8 +13,12 @@ import {
   assertHttpBaseUrl,
   ProviderError,
   RETRYABLE_HTTP,
+  classifyHttpStatus,
 } from '../src/providers/provider';
 import { toAzureLanguage, toDeepLLanguage, toGoogleLanguage } from '../src/providers/langCodes';
+import { findPreset, presetToProvider } from '../src/providers/presets';
+import { providerTestContext } from '../src/shared/providerTest';
+import { normalizeSettings } from '../src/storage/settings';
 import type { ProviderConfig } from '../src/shared/types';
 
 interface CapturedRequest {
@@ -29,6 +33,7 @@ function mockFetchOnce(responseJson: unknown, capture: CapturedRequest[]): void 
     'fetch',
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
+      expect(init?.method).toBe('POST');
       capture.push({
         url,
         method: init?.method,
@@ -73,7 +78,39 @@ function baseConfig(type: ProviderConfig['type'], extra: Partial<ProviderConfig>
 
 const ctx = { sourceLanguage: 'English', targetLanguage: '简体中文' };
 
+it.each([401, 403])('never exposes echoed credentials on HTTP %i', async status => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    error: { message: `Bearer sampleSecret1?token=sampleSecret2 ${'a'.repeat(290)} sampleSecret3` },
+  }, { status })));
+  const provider = createProvider(baseConfig('deepl', { baseUrl: 'https://api.deepl.com/' }));
+  const failure = await provider.translateTexts(['word'], ctx, new AbortController().signal).catch(e => e);
+  expect(failure).toMatchObject({ kind: 'auth', message: expect.stringContaining(`HTTP ${status}`) });
+  expect(failure.message).toMatch(/认证/);
+  expect(failure.message).not.toMatch(/sample|Bearer|token=|aaaaa/);
+});
+
 describe('DeepL provider', () => {
+  it.each([
+    ['preset-deepl', 'https://api-free.deepl.com'],
+    ['preset-deepl-pro', 'https://api.deepl.com'],
+  ])('preserves the displayed %s destination for testing, saving and translation', async (id, origin) => {
+    const preset = findPreset(id)!;
+    expect(preset.description).toContain(new URL(origin).hostname);
+    const draft = { ...presetToProvider(preset, 'deepl'), apiKey: 'fixture' };
+    const captured: CapturedRequest[] = [];
+    mockFetchOnce({ translations: [{ text: '你好' }] }, captured);
+    const { signal } = new AbortController();
+    await createProvider(draft).translateTexts(['Hello, world!'], providerTestContext(draft), signal);
+    const saved = normalizeSettings({ providers: [draft] }).providers[0];
+    await createProvider(saved).translateTexts(['Article'], ctx, signal);
+    const custom = normalizeSettings({ providers: [{ ...saved, baseUrl: 'https://example.org/proxy/' }] }).providers[0];
+    await createProvider(custom).translateTexts(['Third'], ctx, signal);
+    expect(captured.map(r => r.url)).toEqual([
+      `${origin}/v2/translate`, `${origin}/v2/translate`, 'https://example.org/proxy/v2/translate',
+    ]);
+    for (const req of captured) expect(req.headers.Authorization).toBe('DeepL-Auth-Key fixture');
+  });
+
   it('builds the documented request and parses translations', async () => {
     const captured: CapturedRequest[] = [];
     mockFetchOnce(
@@ -122,6 +159,38 @@ describe('DeepL provider', () => {
     await expect(
       provider.translateTexts(['a'], ctx, new AbortController().signal),
     ).rejects.toMatchObject({ kind: 'auth' });
+  });
+
+  it('classifies quota-style 403 as retryable while preserving permission 403 as auth', () => {
+    expect(classifyHttpStatus(403, 'User Rate Limit Exceeded')).toBe('rate_limit');
+    expect(classifyHttpStatus(403, 'Daily Limit Exceeded')).toBe('rate_limit');
+    expect(classifyHttpStatus(403, 'PERMISSION_DENIED')).toBe('auth');
+    expect(classifyHttpStatus(403, 'The caller does not have permission')).toBe('auth');
+    expect(classifyHttpStatus(429, 'quota')).toBe('rate_limit');
+  });
+
+  it('retries a quota-style Google 403 and does not retry a permission 403', async () => {
+    vi.useFakeTimers();
+    const quotaFetch = vi.fn(async () =>
+      new Response(JSON.stringify({ error: { message: 'User Rate Limit Exceeded' } }), { status: 403 }),
+    );
+    vi.stubGlobal('fetch', quotaFetch);
+    const quota = createProvider(baseConfig('google-translate'));
+    const quotaPending = quota.translateTexts(['a'], ctx, new AbortController().signal);
+    const quotaRejected = expect(quotaPending).rejects.toMatchObject({ kind: 'rate_limit' });
+    await vi.runAllTimersAsync();
+    await quotaRejected;
+    expect(quotaFetch).toHaveBeenCalledTimes(3);
+
+    vi.useRealTimers();
+    const permissionFetch = vi.fn(async () =>
+      new Response(JSON.stringify({ error: { message: 'PERMISSION_DENIED' } }), { status: 403 }),
+    );
+    vi.stubGlobal('fetch', permissionFetch);
+    const permission = createProvider(baseConfig('google-translate'));
+    await expect(permission.translateTexts(['a'], ctx, new AbortController().signal))
+      .rejects.toMatchObject({ kind: 'auth' });
+    expect(permissionFetch).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -232,6 +301,30 @@ describe('language code mapping', () => {
   });
 });
 
+describe('DeepL source and target variants', () => {
+  it('uses base ZH for a traditional-Chinese source and keeps the target variant', async () => {
+    const captured: CapturedRequest[] = [];
+    mockFetchOnce({ translations: [{ text: '译文' }] }, captured);
+    const provider = createProvider(baseConfig('deepl', { baseUrl: 'https://api.deepl.com' }));
+    await provider.translateTexts(['繁體'], {
+      sourceLanguage: '繁体中文',
+      targetLanguage: '繁体中文',
+    }, new AbortController().signal);
+    expect(captured[0].body).toMatchObject({ source_lang: 'ZH', target_lang: 'ZH-HANT' });
+  });
+
+  it('omits DeepL source_lang when source is auto', async () => {
+    const captured: CapturedRequest[] = [];
+    mockFetchOnce({ translations: [{ text: '译文' }] }, captured);
+    const provider = createProvider(baseConfig('deepl', { baseUrl: 'https://api.deepl.com' }));
+    await provider.translateTexts(['text'], {
+      sourceLanguage: 'auto',
+      targetLanguage: '简体中文',
+    }, new AbortController().signal);
+    expect(captured[0].body).not.toHaveProperty('source_lang');
+  });
+});
+
 describe('OpenAI-compatible local Ollama errors', () => {
   it('maps local HTTP 403 to a config hint about OLLAMA_ORIGINS', async () => {
     vi.stubGlobal(
@@ -309,6 +402,60 @@ describe('OpenAI-compatible transcribe', () => {
     );
     expect(result.text).toBe('just the words');
   });
+
+  it.each([
+    '{}',
+    '{"text":""}',
+    '{"error":{"message":"audio decode failed"}}',
+    '{"segments":[]}',
+    '{"error":{"message":"truncated"',
+    '{"segments":[{"text":"missing timestamp"}]}',
+    '{"segments":[{"start":2,"end":1,"text":"invalid range"}]}',
+    'not valid JSON',
+  ])('rejects structured transcription response without usable content: %s', async (raw) => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(raw, { status: 200, headers: { 'Content-Type': 'application/json' } })),
+    );
+    const provider = createProvider(
+      baseConfig('openai-compatible', {
+        baseUrl: 'http://127.0.0.1:9/v1',
+        transcriptionModel: 'whisper-1',
+        supportsAsr: true,
+      }),
+    );
+    await expect(
+      provider.transcribe!(
+        { mime: 'audio/webm', bytes: new Uint8Array([1]) },
+        ctx,
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ kind: 'invalid_response' });
+  });
+
+  it.each(['{"error":', '[{"text":'])('rejects truncated JSON even without a JSON header: %s', async body => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(body)));
+    const provider = createProvider(baseConfig('openai-compatible', { baseUrl: 'http://127.0.0.1:9/v1', supportsAsr: true }));
+    await expect(provider.transcribe!({ mime: 'audio/webm', bytes: new Uint8Array([1]) }, ctx, new AbortController().signal))
+      .rejects.toMatchObject({ kind: 'invalid_response' });
+  });
+
+  it('keeps only usable timed segments when a response mixes valid and malformed rows', async () => {
+    const valid = { start: 0, end: 1.5, text: 'Valid text' };
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      segments: [null, { text: 'untimed' }, valid, { start: 3, end: 1, text: 'bad' }],
+    })));
+    const provider = createProvider(baseConfig('openai-compatible', { baseUrl: 'http://127.0.0.1:9/v1', supportsAsr: true }));
+    await expect(provider.transcribe!({ mime: 'audio/webm', bytes: new Uint8Array([1]) }, ctx, new AbortController().signal))
+      .resolves.toEqual({ text: 'Valid text', segments: [valid] });
+  });
+
+  it.each(['[Music] is playing', 'a line of plain text'])('keeps compatible text responses: %s', async text => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(text, { headers: { 'Content-Type': 'text/plain' } })));
+    const provider = createProvider(baseConfig('openai-compatible', { baseUrl: 'http://127.0.0.1:9/v1', supportsAsr: true }));
+    await expect(provider.transcribe!({ mime: 'audio/webm', bytes: new Uint8Array([1]) }, ctx, new AbortController().signal))
+      .resolves.toEqual({ text });
+  });
 });
 
 describe('provider HTTP odds (M-77)', () => {
@@ -320,12 +467,19 @@ describe('provider HTTP odds (M-77)', () => {
   });
 
   it('parseRetryAfterMs reads delta-seconds and HTTP-date, capped at 30s', () => {
+    // HTTP dates have second precision. Pin the clock between constructing
+    // the header and reading it, even if the worker is descheduled.
+    vi.useFakeTimers({ now: Date.UTC(2026, 0, 1), toFake: ['Date'] });
     expect(parseRetryAfterMs(new Response('', { headers: { 'Retry-After': '2' } }))).toBe(2000);
     expect(parseRetryAfterMs(new Response('', { headers: { 'Retry-After': '120' } }))).toBe(30_000);
     const future = new Date(Date.now() + 5_000).toUTCString();
-    const fromDate = parseRetryAfterMs(new Response('', { headers: { 'Retry-After': future } }));
+    const response = new Response('', { headers: { 'Retry-After': future } });
+    const fromDate = parseRetryAfterMs(response);
     expect(fromDate).toBeGreaterThan(0);
     expect(fromDate).toBeLessThanOrEqual(30_000);
+    expect(fromDate).toBe(5_000);
+    vi.setSystemTime(Date.now() + 7_990);
+    expect(parseRetryAfterMs(response)).toBe(0);
     expect(parseRetryAfterMs(new Response('', { headers: { 'Retry-After': 'nope' } }))).toBeUndefined();
   });
 

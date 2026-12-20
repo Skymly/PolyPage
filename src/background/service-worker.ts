@@ -11,7 +11,8 @@
  *  - native-host gateway probing (host-status, spec 2.0 §5.5);
  *  - per-provider sliding-window stats (spec 2.0 §8.3, P1);
  *  - context menu commands (spec 2.0 P1);
- *  - streaming translation over a runtime Port (spec 2.0 §7.3);
+ *  - streaming translation over a runtime Port (spec 2.0 §7.3), with
+ *    page language and trusted sender frame identity;
  *  - glossary + domain injected into the translation context.
  *
  * 3.0 additions:
@@ -23,16 +24,33 @@
  *  - language detection helper + auto source-language fill-in (pillar H);
  *  - resume task table (IndexedDB) + SW-restart recovery (pillar H).
  */
-import { MEDIA_COMMAND_FRAME_ID, kindedFailure, protocolVersionOk, sendTabCommand, sendViewerResume, withProtocol } from '../messaging/messages';
-import { hostnameFromUrl } from '../shared/siteRules';
+import {
+  MEDIA_COMMAND_FRAME_ID,
+  TOP_FRAME_ID,
+  kindedFailure,
+  protocolVersionOk,
+  sendTabCommand,
+  sendViewerResume,
+  withProtocol,
+} from '../messaging/messages';
+import { hostBlacklisted, hostnameFromUrl } from '../shared/siteRules';
 import { ocrRequestAllowed } from '../shared/imageAccess';
-import { isExtensionViewerUrl, settleInflightAfterAttempt, tabIdForTranslate } from './recoverInflight';
+import {
+  isExtensionViewerUrl,
+  tabIdForTranslate,
+  translationIdentity,
+} from './recoverInflight';
 import { PRIVILEGED_SETTINGS_DENIED, extensionOriginOf, isExtensionPageSender } from './privilegedSender';
-import { deniedNativeHostMessage, isAllowedNativeHostName } from '../shared/nativeHostName';
-import { computeOcrAvailable, imageContextMenuState, tesseractRuntimeAvailable } from '../shared/tesseractRuntime';
-import type { AsrResponse, OcrResponse, RuntimeMessage, StreamPortInit, StreamPortMessage } from '../messaging/messages';
-import { STREAM_PORT_NAME } from '../messaging/messages';
-import { createProvider, toProviderError } from '../providers/provider';
+import { INVALID_NATIVE_HOST, invalidNativeHost } from '../shared/nativeHostName';
+import {
+  computeOcrAvailable,
+  imageContextMenuState,
+  ocrUnavailableReason,
+  tesseractRuntimeAvailable,
+} from '../shared/tesseractRuntime';
+import type { AsrResponse, OcrResponse, RuntimeMessage } from '../messaging/messages';
+import { bindStreamPort } from './streamPort';
+import { createProvider, ProviderError, toProviderError } from '../providers/provider';
 import { listProviderModels } from '../providers/modelCatalog';
 import { openCodeGoQuotaStatus, startOpenCodeGoQuotaMonitor } from './opencodeGoQuota';
 import { base64ToBytes } from '../shared/binaryChunk';
@@ -46,15 +64,24 @@ import '../providers/azure-translator';
 import '../providers/google-translate';
 import '../providers/native-host';
 import { pingNativeHost } from './nativePort';
+import { GatewayProbeRegistry } from './gatewayProbe';
+import { contextMenuFrameId } from './contextMenuRouting';
 import { cacheClear, cacheStats, ChromeTranslationCache } from '../storage/cache';
-import { applyFullSettingsSave, loadSettings, normalizeProvider, normalizeSettings, saveSettings } from '../storage/settings';
+import {
+  applyFullSettingsSave,
+  initializeSettings,
+  loadSettings,
+  mergeSettingsDraft,
+  normalizeProvider,
+  normalizeSettings,
+  updateSettings,
+  settingsWithOcrPack,
+} from '../storage/settings';
 import { IdbTmStore, TranslationMemory } from '../storage/tm';
 import {
   IdbOcrPackStore,
   OcrPackManager,
   knownPackId,
-  resolveTessLangs,
-  seedTesseractLangCache,
   ocrMissingPackMessage,
 } from '../ocr/packs';
 import {
@@ -64,12 +91,16 @@ import {
   loadFeedbackLog,
   sanitizeFeedbackPageUrl,
 } from '../storage/feedback';
-import { IdbTaskStore, resumePayloadForTab, TaskTable } from '../storage/taskTable';
+import {
+  IdbTaskStore,
+  resumePayloadForTab,
+  resumeRecordsByFrame,
+  TaskTable,
+} from '../storage/taskTable';
 import {
   DEFAULT_NATIVE_HOST_NAME,
   ERROR_LOG_KEY,
   ERROR_LOG_MAX,
-  defaultSettings,
 } from '../shared/constants';
 import { OcrRoundTrip } from '../ocr/roundtrip';
 import { AsrRoundTrip } from '../asr/roundtrip';
@@ -77,7 +108,8 @@ import { ChromeOcrCache, ocrCacheClear } from '../ocr/resultCache';
 import { TranslationPipeline } from '../translation/pipeline';
 import { buildFailoverChain, effectiveLanguages, isProviderConfigured } from '../translation/context';
 import { providerCapabilities } from '../providers/capabilities';
-import { renderGlossary } from '../shared/siteRules';
+import { providerTestContext } from '../shared/providerTest';
+import { GET_BODY_AUTH_ERROR, invalidGetAuth } from '../shared/providerValidation';
 import type {
   ContentSettings,
   ErrorKind,
@@ -96,9 +128,18 @@ import type {
 
 /* --------------------------------- settings --------------------------------- */
 
+// Keep credentials and history in trusted extension contexts. Firefox versions
+// without this API keep credentials in extension-origin IndexedDB.
+if (typeof chrome.storage.local.setAccessLevel === 'function') {
+  void chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
+    .catch(() => console.warn('无法限制本机存储访问，请检查浏览器版本'));
+}
+
 let settingsCache: Settings | null = null;
 const translationMemory = new TranslationMemory(new IdbTmStore());
-const ocrPacks = new OcrPackManager(new IdbOcrPackStore());
+const ocrPacks = new OcrPackManager(new IdbOcrPackStore(), undefined, undefined, async (id, enabled) => {
+  settingsCache = await updateSettings(current => settingsWithOcrPack(current, id, enabled));
+});
 let tmSessionHits = 0;
 
 function detectBrowser(): 'firefox' | 'chromium' {
@@ -116,47 +157,74 @@ function nativeFailureReason(error?: string): string {
   return error ?? '本地网关未安装或不可达';
 }
 
+async function senderIsBlacklisted(sender: chrome.runtime.MessageSender): Promise<boolean> {
+  const settings = await getSettings();
+  return hostBlacklisted(hostnameFromUrl(sender.tab?.url ?? sender.url), settings.blacklist);
+}
+
 async function getSettings(force = false): Promise<Settings> {
   if (!settingsCache || force) settingsCache = await loadSettings();
   return settingsCache;
 }
 
-/** Last probed gateway capabilities. null after a failed probe. */
-let lastGatewayCaps: GatewayCapabilities | null = null;
-let lastGatewayPing: { ok: boolean; version?: string; protocol?: number; error?: string } | null = null;
-let gatewayProbed = false;
-let gatewayProbeInflight: Promise<void> | null = null;
+/** Native gateway state is keyed by host so an old host cannot answer for a new one. */
+const gatewayProbes = new GatewayProbeRegistry();
 
-async function probeGatewayOnce(hostName = DEFAULT_NATIVE_HOST_NAME): Promise<void> {
-  try {
-    const ping = await pingNativeHost(hostName);
-    lastGatewayPing = ping;
-    if (ping.ok) {
-      try {
-        lastGatewayCaps = await nativeRequest<GatewayCapabilities>(
-          hostName,
-          'capabilities',
-          {},
-          { timeoutMs: 8000 },
-        );
-      } catch {
-        lastGatewayCaps = { protocol: typeof ping.protocol === 'number' ? ping.protocol : 1 };
-      }
-    } else {
-      lastGatewayCaps = null;
-    }
-  } catch (e) {
-    lastGatewayPing = { ok: false, error: e instanceof Error ? e.message : String(e) };
-    lastGatewayCaps = null;
-  } finally {
-    gatewayProbed = true;
-  }
+function activeGatewayHost(settings: Settings): string {
+  const provider = settings.providers.find((p) => p.id === settings.activeProviderId);
+  return provider?.type === 'native-host'
+    ? provider.hostName?.trim() || DEFAULT_NATIVE_HOST_NAME
+    : DEFAULT_NATIVE_HOST_NAME;
 }
 
-async function ensureGatewayProbed(): Promise<void> {
-  if (gatewayProbed) return;
-  if (!gatewayProbeInflight) gatewayProbeInflight = probeGatewayOnce();
-  await gatewayProbeInflight;
+function activeGatewayBackend(settings: Settings): string {
+  const provider = settings.providers.find((p) => p.id === settings.activeProviderId);
+  return provider?.type === 'native-host' ? provider.backend?.trim() ?? '' : '';
+}
+
+async function refreshGatewaySurfaces(hostName: string, backend: string): Promise<void> {
+  const settings = await getSettings();
+  if (
+    activeGatewayHost(settings) !== hostName ||
+    activeGatewayBackend(settings) !== backend
+  ) return;
+  await setupContextMenus(settings);
+  await broadcastSettingsChanged();
+}
+
+async function probeGatewayOnce(
+  hostName = DEFAULT_NATIVE_HOST_NAME,
+  backend = '',
+): Promise<void> {
+  await gatewayProbes.probe(hostName, backend, async () => {
+    const ping = await pingNativeHost(hostName);
+    if (!ping.ok) return { ping, caps: null };
+    try {
+      return {
+        ping,
+        caps: await nativeRequest<GatewayCapabilities>(
+          hostName,
+          'capabilities',
+          backend ? { backend } : {},
+          { timeoutMs: 8000 },
+        ),
+      };
+    } catch {
+      return {
+        ping,
+        caps: { protocol: typeof ping.protocol === 'number' ? ping.protocol : 1 },
+      };
+    }
+  });
+  await refreshGatewaySurfaces(hostName, backend);
+}
+
+async function ensureGatewayProbed(settings?: Settings): Promise<void> {
+  const current = settings ?? (await getSettings());
+  // Reading a direct provider's summary must not contact a native host or
+  // rebuild menus and broadcast settings to every page.
+  if (!current.providers.some(p => p.id === current.activeProviderId && p.type === 'native-host')) return;
+  await probeGatewayOnce(activeGatewayHost(current), activeGatewayBackend(current));
 }
 
 function activeProviderCapabilities(settings: Settings) {
@@ -167,7 +235,10 @@ function activeProviderCapabilities(settings: Settings) {
   } catch {
     instance = null;
   }
-  return providerCapabilities(provider, instance, lastGatewayCaps, gatewayProbed);
+  const gateway = provider?.type === 'native-host'
+    ? gatewayProbes.state(activeGatewayHost(settings), activeGatewayBackend(settings))
+    : null;
+  return providerCapabilities(provider, instance, gateway?.caps, gateway?.probed ?? true);
 }
 
 function imageRoute(settings: Settings): string {
@@ -195,7 +266,9 @@ function buildContentSettings(s: Settings, tabUrl?: string): ContentSettings {
     siteRules: s.siteRules,
     inlineBudget: s.inlineBudget,
     viewportBudget: s.viewportBudget,
-    defaultTargetLanguage: s.defaultTargetLanguage,
+    defaultTargetLanguage: provider
+      ? effectiveLanguages(s, provider).target
+      : s.defaultTargetLanguage,
     draftTargetLanguage: s.draftTargetLanguage,
     languageDetection: s.languageDetection,
     selectionSpeak: s.selectionSpeak,
@@ -239,6 +312,9 @@ async function broadcastSettingsChanged(): Promise<void> {
   }
   for (const tab of tabs) {
     if (tab.id == null) continue;
+    // Cue, selection and media work can outlive the page translator or run
+    // while it is idle. Revoke them even if there is no content listener.
+    if (hostBlacklisted(hostnameFromUrl(tab.url), s.blacklist)) cancelTabWork(tab.id);
     const cs = buildContentSettings(s, tab.url);
     try {
       chrome.tabs.sendMessage(tab.id, withProtocol({
@@ -305,18 +381,18 @@ async function logError(
 
 /* -------------------------------- task table --------------------------------- */
 
-/** Resume task table (spec 3.0 §8.4). Falls back to in-memory when IndexedDB
- *  is unavailable (never blocks translation). */
+/** Resume task persistence is best-effort and never blocks translation on failure. */
 const taskTable = new TaskTable(new IdbTaskStore());
 
 async function completeTasks(
   tabId: number | undefined,
   keys: string[],
-  frameId?: number,
+  frameId: number | undefined,
+  recordIds: string[],
 ): Promise<void> {
-  if (tabId === undefined || keys.length === 0) return;
+  if (tabId === undefined || !recordIds.length) return;
   try {
-    await taskTable.markDone(tabId, keys, frameId);
+    await taskTable.markDone(tabId, keys, frameId ?? 0, recordIds);
   } catch {
     /* persistence is best-effort */
   }
@@ -343,7 +419,7 @@ const pipeline = new TranslationPipeline({
       } catch {
         /* tab gone */
       }
-      await taskTable.markInflight(tabId, frameId ?? 0, items, pageUrl);
+      return await taskTable.markInflight(tabId, frameId ?? 0, items, pageUrl);
     } catch {
       /* persistence is best-effort */
     }
@@ -351,26 +427,49 @@ const pipeline = new TranslationPipeline({
   completeTasks,
 });
 
+function pipelineTextTranslationResult(
+  prefix: string,
+  texts: string[],
+  result: TranslateResults,
+): {
+  translations: string[];
+  errors: Array<{ index: number; kind: ErrorKind; message: string }>;
+  actualProviderId?: string;
+} {
+  const errors: Array<{ index: number; kind: ErrorKind; message: string }> = [];
+  const translations = texts.map((_, index) => {
+    const key = `${prefix}-${index}`;
+    const error = result.errors[key];
+    const value = result.results[key] ?? '';
+    if (error) {
+      errors.push({ index, kind: error.kind, message: error.message });
+    } else if (value.trim() === '') {
+      errors.push({ index, kind: 'invalid_response', message: '翻译返回空结果' });
+    }
+    return value;
+  });
+  return {
+    translations,
+    errors,
+    actualProviderId: result.actualProviderId,
+  };
+}
+
 const ocrRoundTrip = new OcrRoundTrip({
   getSettings,
   cache: new ChromeOcrCache(),
   createProvider,
-  translateTexts: async (texts) => {
+  translateTexts: async (texts, signal) => {
     const res = await pipeline.translate(
       texts.map((text, i) => ({ text, key: `ocr-${i}` })),
-      { immediate: true },
+      { immediate: true, signal },
     );
-    return texts.map((_, i) => res.results[`ocr-${i}`] ?? '');
+    return pipelineTextTranslationResult('ocr', texts, res);
   },
   prepareTesseractLangs: async (tessLangs, extraLangs) => {
-    const ready = await ocrPacks.readyIds();
-    const resolved = await resolveTessLangs(tessLangs, extraLangs, ready);
+    const resolved = await ocrPacks.prepare(tessLangs, extraLangs);
     const skipped = ocrMissingPackMessage(resolved.missing);
     if (skipped) await logError('ocr', 'config', skipped);
-    for (const id of resolved.langs) {
-      const pack = await ocrPacks.getReady(id);
-      if (pack) await seedTesseractLangCache(id, pack.data);
-    }
     return resolved.langs;
   },
   recordStat,
@@ -380,12 +479,12 @@ const ocrRoundTrip = new OcrRoundTrip({
 const asrRoundTrip = new AsrRoundTrip({
   getSettings,
   createProvider,
-  translateTexts: async (texts) => {
+  translateTexts: async (texts, signal) => {
     const res = await pipeline.translate(
       texts.map((text, i) => ({ text, key: `asr-${i}` })),
-      { immediate: true },
+      { immediate: true, signal },
     );
-    return texts.map((_, i) => res.results[`asr-${i}`] ?? '');
+    return pipelineTextTranslationResult('asr', texts, res);
   },
   recordStat,
 });
@@ -396,7 +495,16 @@ async function handleTranslate(
   tabId?: number,
   frameId?: number,
   pageLanguage?: string | null,
+  sender?: chrome.runtime.MessageSender,
 ): Promise<TranslateResults> {
+  if (sender && await senderIsBlacklisted(sender)) {
+    return {
+      results: {},
+      errors: Object.fromEntries(items.map((item) => [
+        item.key, { kind: 'config' as const, message: '当前网站已列入黑名单，翻译已停用' },
+      ])),
+    };
+  }
   return pipeline.translate(
     items.map((item) => ({
       text: item.text,
@@ -415,55 +523,21 @@ async function handleTranslateCue(
   text: string,
   domain?: string,
   tabId?: number,
+  sender?: chrome.runtime.MessageSender,
 ): Promise<{ translated?: string; error?: string; kind?: ErrorKind }> {
-  const res = await pipeline.translate([{ text, domain, tabId }], { immediate: true });
+  if (sender && await senderIsBlacklisted(sender)) {
+    return { error: '当前网站已列入黑名单，翻译已停用', kind: 'config' };
+  }
+  const settings = await getSettings();
+  if (!settings.subtitles.enabled) {
+    return { error: '字幕翻译已关闭', kind: 'config' };
+  }
+  const res = await pipeline.translate([{ text, domain, tabId, frameId: sender?.frameId }], { immediate: true });
   const translated = Object.values(res.results)[0];
   if (translated !== undefined) return { translated };
   const err = Object.values(res.errors)[0];
   return { error: err?.message ?? '翻译失败', kind: err?.kind ?? 'unknown' };
 }
-
-async function handleStreamRequest(port: chrome.runtime.Port, init: StreamPortInit): Promise<void> {
-  const post = (msg: StreamPortMessage): void => {
-    try {
-      port.postMessage(msg);
-    } catch {
-      /* receiver closed */
-    }
-  };
-  const controller = new AbortController();
-  port.onDisconnect.addListener(() => controller.abort());
-  const res = await pipeline.translate(
-    init.items.map((item) => ({
-      text: item.text,
-      key: item.key,
-      cacheScope: item.cacheScope,
-      documentContext: item.documentContext,
-      domain: init.domain,
-      pageLanguage: init.pageLanguage,
-    })),
-    {
-      immediate: true,
-      onDelta: (key, delta) => post({ type: 'delta', key, delta }),
-      signal: controller.signal,
-    },
-  );
-  for (const item of init.items) {
-    const text = res.results[item.key];
-    if (text !== undefined) post({ type: 'done', key: item.key, text });
-    else {
-      const err = res.errors[item.key];
-      post({
-        type: 'error',
-        key: item.key,
-        kind: err?.kind ?? 'unknown',
-        message: err?.message ?? '翻译失败',
-      });
-    }
-  }
-  post({ type: 'finished' });
-}
-
 
 async function handleAsrStart(
   requestId: string,
@@ -474,10 +548,21 @@ async function handleAsrStart(
   languageHint?: string,
   tabId?: number,
 ): Promise<AsrResponse> {
-  const settings = await getSettings(true);
   const controller = new AbortController();
-  asrControllers.set(requestId, controller);
+  asrControllers.set(requestId, { controller, tabId });
   try {
+    const settings = await getSettings(true);
+    if (tabId !== undefined) {
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        if (hostBlacklisted(hostnameFromUrl(tab.url), settings.blacklist)) {
+          return { ok: false, kind: 'config', error: '当前网站已列入黑名单，转写已停用' };
+        }
+      } catch {
+        return { ok: false, kind: 'config', error: '无法确认当前页面的授权状态' };
+      }
+    }
+    if (controller.signal.aborted) return { ok: false, kind: 'aborted', error: '请求已取消' };
     const bytes = base64ToBytes(base64);
     return await asrRoundTrip.transcribeAndTranslate({
       mime,
@@ -490,10 +575,11 @@ async function handleAsrStart(
       onPartial:
         tabId !== undefined
           ? async (cues) => {
+              if (controller.signal.aborted) return;
               try {
                 await sendTabCommand(
                   tabId,
-                  { type: 'wt:asr-partial', cues },
+                  { type: 'wt:asr-partial', requestId, cues },
                   { frameId: MEDIA_COMMAND_FRAME_ID },
                 );
               } catch {
@@ -503,7 +589,7 @@ async function handleAsrStart(
           : undefined,
     });
   } finally {
-    asrControllers.delete(requestId);
+    if (asrControllers.get(requestId)?.controller === controller) asrControllers.delete(requestId);
   }
 }
 
@@ -511,12 +597,10 @@ async function handleTestProvider(provider: ProviderConfig): Promise<{ ok: boole
   const started = Date.now();
   try {
     const instance = createProvider(provider);
-    const source = provider.sourceLanguage.trim() !== '' ? provider.sourceLanguage : 'English';
-    const target = provider.targetLanguage.trim() !== '' ? provider.targetLanguage : '简体中文';
     const controller = new AbortController();
     const translated = await instance.translateTexts(
       ['Hello, world!'],
-      { sourceLanguage: source, targetLanguage: target, glossary: renderGlossary((await getSettings()).glossary) },
+      providerTestContext(provider),
       controller.signal,
     );
     return { ok: true, result: translated[0], latencyMs: Date.now() - started };
@@ -541,16 +625,25 @@ function recordFrameState(tabId: number | undefined, frameId: number | undefined
   frames.set(frameId ?? 0, state);
 }
 
+function cancelTabWork(tabId: number): void {
+  pipeline.cancelTab(tabId);
+  for (const requests of [ocrControllers, asrControllers]) {
+    for (const request of requests.values()) {
+      if (request.tabId === tabId) request.controller.abort();
+    }
+  }
+}
+
 chrome.tabs.onRemoved.addListener((tabId) => {
   frameStates.delete(tabId);
-  pipeline.cancelTab(tabId);
+  cancelTabWork(tabId);
   void taskTable.removeTab(tabId).catch(() => undefined);
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status !== 'loading') return;
   frameStates.delete(tabId);
-  pipeline.cancelTab(tabId);
+  cancelTabWork(tabId);
   void taskTable.removeTab(tabId).catch(() => undefined);
 });
 
@@ -571,20 +664,17 @@ async function handleGetFrameStates(tabId?: number): Promise<{ frames: FrameStat
 }
 
 chrome.runtime.onConnect.addListener((port) => {
-  if (port.name !== STREAM_PORT_NAME) return;
-  port.onMessage.addListener((raw: unknown) => {
-    const init = raw as StreamPortInit;
-    if (!init || !Array.isArray(init.items)) return;
-    void handleStreamRequest(port, init).catch(() => {
-      /* port may already be gone */
-    });
-  });
+  bindStreamPort(port, pipeline, senderIsBlacklisted);
 });
 
 /* ------------------------------ OCR pipeline (3.0 F) ------------------------- */
 
-const ocrControllers = new Map<string, AbortController>();
-const asrControllers = new Map<string, AbortController>();
+interface MediaRequest {
+  tabId?: number;
+  controller: AbortController;
+}
+const ocrControllers = new Map<string, MediaRequest>();
+const asrControllers = new Map<string, MediaRequest>();
 
 async function handleOcrRequest(
   requestId: string,
@@ -606,8 +696,13 @@ async function handleOcrRequest(
     return { ok: false, kind: 'config', error: '图片地址与当前页面不同源，已拒绝抓取' };
   }
   const controller = new AbortController();
-  ocrControllers.set(requestId, controller);
+  ocrControllers.set(requestId, { controller, tabId: sender.tab?.id });
   try {
+    const settings = await getSettings(true);
+    if (controller.signal.aborted) return { ok: false, kind: 'aborted', error: '请求已取消' };
+    if (hostBlacklisted(hostnameFromUrl(sender.tab?.url ?? sender.url), settings.blacklist)) {
+      return { ok: false, kind: 'config', error: '当前网站已列入黑名单，OCR 已停用' };
+    }
     return await ocrRoundTrip.recognize({
       url,
       naturalWidth,
@@ -616,7 +711,7 @@ async function handleOcrRequest(
       signal: controller.signal,
     });
   } finally {
-    ocrControllers.delete(requestId);
+    if (ocrControllers.get(requestId)?.controller === controller) ocrControllers.delete(requestId);
   }
 }
 
@@ -639,6 +734,9 @@ const pdfProgressByTab = new Map<number, { url: string; done: number; total: num
 
 async function handlePdfOpen(url: string): Promise<{ ok: boolean; tabId?: number; error?: string }> {
   const settings = await getSettings();
+  if (hostBlacklisted(hostnameFromUrl(url), settings.blacklist)) {
+    return { ok: false, error: '当前网站已列入黑名单，PDF 阅读器已停用' };
+  }
   if (!settings.pdfViewer.enabled) {
     return { ok: false, error: 'PDF 双语阅读器已在设置中关闭' };
   }
@@ -664,7 +762,7 @@ async function handlePdfOpen(url: string): Promise<{ ok: boolean; tabId?: number
  */
 async function recoverInflightTasks(): Promise<void> {
   try {
-    const inflight = await taskTable.listInflight();
+    const inflight = await taskTable.listRecoverable();
     if (inflight.length === 0) return;
     const byTab = new Map<number, typeof inflight>();
     for (const rec of inflight) {
@@ -675,24 +773,43 @@ async function recoverInflightTasks(): Promise<void> {
     }
     for (const [tabId, records] of byTab) {
       let tabExists = false;
-      let delivered = false;
       try {
         const tab = await chrome.tabs.get(tabId); // throws when the tab is gone
         tabExists = true;
-        const tasks = resumePayloadForTab(records, tab.url);
-        if (tasks.length === 0) {
-          delivered = true;
-        } else if (isExtensionViewerUrl(tab.url)) {
-          await sendViewerResume(tabId, tasks);
-          delivered = true;
+        const currentRecords = records.filter(
+          (record) => !record.pageUrl || !tab.url || record.pageUrl === tab.url,
+        );
+        const staleRecords = records.filter((record) => !currentRecords.includes(record));
+        await taskTable.removeRecords(staleRecords);
+        if (isExtensionViewerUrl(tab.url)) {
+          const tasks = resumePayloadForTab(currentRecords, tab.url);
+          if (tasks.length > 0) {
+            const reply = await sendViewerResume(tabId, tasks);
+            await taskTable.acknowledge(currentRecords, reply);
+          }
         } else {
-          await sendTabCommand(tabId, { type: 'wt:resume-inflight', tasks });
-          delivered = true;
+          const recordsByFrame = resumeRecordsByFrame(currentRecords, tab.url);
+          for (const [frameId, frameRecords] of recordsByFrame) {
+            const tasks = frameRecords.map((record) => ({
+              key: record.taskKey,
+              textHash: record.textHash,
+            }));
+            try {
+              const response = await sendTabCommand(
+                tabId,
+                { type: 'wt:resume-inflight', tasks },
+                { frameId },
+              );
+              await taskTable.acknowledge(frameRecords, response);
+            } catch {
+              /* Keep this frame's snapshot for a later recovery attempt. */
+            }
+          }
         }
       } catch {
         // Tab closed or receiver absent — keep records when the tab still exists.
       }
-      await settleInflightAfterAttempt(tabExists, delivered, () => taskTable.removeTab(tabId));
+      if (!tabExists) await taskTable.removeTab(tabId);
     }
   } catch {
     /* IndexedDB unavailable; resume is best-effort */
@@ -707,76 +824,97 @@ const MENU_OPEN_PDF = 'wt-open-pdf';
 const MENU_TRANSLATE_IMAGE = 'wt-translate-image';
 const MENU_TRANSCRIBE_MEDIA = 'wt-transcribe-media';
 
-function setupContextMenus(settings?: Settings): void {
-  chrome.contextMenus.removeAll(() => {
-    chrome.contextMenus.create({
-      id: MENU_TRANSLATE_PAGE,
-      title: '翻译此页 (PolyPage)',
-      contexts: ['page'],
-    });
-    chrome.contextMenus.create({
-      id: MENU_TRANSLATE_SELECTION,
-      title: '翻译选中文字 (PolyPage)',
-      contexts: ['selection'],
-    });
-    const pdfEnabled = settings?.pdfViewer.enabled ?? true;
-    if (pdfEnabled) {
-      chrome.contextMenus.create({
-        id: MENU_OPEN_PDF,
-        title: '用 PolyPage 打开双语阅读器',
-        contexts: ['page', 'link'],
-      });
-    }
-    const imageEnabled = settings?.imageTranslate.enabled ?? true;
-    if (imageEnabled) {
-      if (!settings) {
-        chrome.contextMenus.create({
-          id: MENU_TRANSLATE_IMAGE,
-          title: '翻译图片文字 (PolyPage)',
-          contexts: ['image'],
-          enabled: true,
-        });
-      } else {
-        const vision = activeProviderCapabilities(settings).vision;
-        const menu = imageContextMenuState(
-          true,
-          settings.imageTranslate.engine,
-          vision,
-          tesseractRuntimeAvailable(),
-        );
-        if (menu.create) {
-          chrome.contextMenus.create({
-            id: MENU_TRANSLATE_IMAGE,
-            title: menu.enabled ? `翻译图片文字 · ${imageRoute(settings)}` : menu.title,
-            contexts: ['image'],
-            enabled: menu.enabled,
+let contextMenuUpdate: Promise<void> = Promise.resolve();
+
+function setupContextMenus(settings?: Settings): Promise<void> {
+  contextMenuUpdate = contextMenuUpdate
+    .then(
+      () =>
+        new Promise<void>((resolve) => {
+          chrome.contextMenus.removeAll(() => {
+            try {
+              chrome.contextMenus.create({
+                id: MENU_TRANSLATE_PAGE,
+                title: '翻译此页 (PolyPage)',
+                contexts: ['page'],
+              });
+              chrome.contextMenus.create({
+                id: MENU_TRANSLATE_SELECTION,
+                title: '翻译选中文字 (PolyPage)',
+                contexts: ['selection'],
+              });
+              const pdfEnabled = settings?.pdfViewer.enabled ?? true;
+              if (pdfEnabled) {
+                chrome.contextMenus.create({
+                  id: MENU_OPEN_PDF,
+                  title: '用 PolyPage 打开双语阅读器',
+                  contexts: ['page', 'link'],
+                });
+              }
+              const imageEnabled = (settings?.imageTranslate.enabled ?? true) &&
+                settings?.imageTranslate.trigger !== 'hoverButton';
+              if (imageEnabled) {
+                if (!settings) {
+                  chrome.contextMenus.create({
+                    id: MENU_TRANSLATE_IMAGE,
+                    title: '翻译图片文字 (PolyPage)',
+                    contexts: ['image'],
+                    enabled: true,
+                  });
+                } else {
+                  const vision = activeProviderCapabilities(settings).vision;
+                  const menu = imageContextMenuState(
+                    true,
+                    settings.imageTranslate.engine,
+                    vision,
+                    tesseractRuntimeAvailable(),
+                  );
+                  if (menu.create) {
+                    chrome.contextMenus.create({
+                      id: MENU_TRANSLATE_IMAGE,
+                      title: menu.enabled ? `翻译图片文字 · ${imageRoute(settings)}` : menu.title,
+                      contexts: ['image'],
+                      enabled: menu.enabled,
+                    });
+                  }
+                }
+              }
+              const asrEnabled = settings?.asr.enabled ?? true;
+              const asr = settings ? activeProviderCapabilities(settings).asr : false;
+              if (asrEnabled) {
+                chrome.contextMenus.create({
+                  id: MENU_TRANSCRIBE_MEDIA,
+                  title: asr ? '转写并翻译 (PolyPage)' : '转写并翻译（当前服务不支持）',
+                  contexts: ['video', 'audio'],
+                  enabled: asr,
+                });
+              }
+            } finally {
+              resolve();
+            }
           });
-        }
-      }
-    }
-    const asrEnabled = settings?.asr.enabled ?? true;
-    const asr = settings ? activeProviderCapabilities(settings).asr : false;
-    if (asrEnabled) {
-      chrome.contextMenus.create({
-        id: MENU_TRANSCRIBE_MEDIA,
-        title: asr ? '转写并翻译 (PolyPage)' : '转写并翻译（当前服务不支持）',
-        contexts: ['video', 'audio'],
-        enabled: asr,
-      });
-    }
-  });
+        }),
+    )
+    .catch(() => undefined);
+  return contextMenuUpdate;
 }
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (!tab?.id) return;
+  if (tab?.id === undefined) return;
   try {
     if (info.menuItemId === MENU_TRANSLATE_PAGE) {
       await sendTabCommand(tab.id, { type: 'wt:translate' });
     } else if (info.menuItemId === MENU_TRANSLATE_SELECTION) {
       await sendTabCommand(tab.id, { type: 'wt:translate-selection' });
     } else if (info.menuItemId === MENU_TRANSLATE_IMAGE) {
+      const { imageTranslate } = await getSettings();
+      if (!imageTranslate.enabled || imageTranslate.trigger === 'hoverButton') return;
       if (typeof info.srcUrl === 'string' && info.srcUrl !== '') {
-        await sendTabCommand(tab.id, { type: 'wt:translate-image', url: info.srcUrl });
+        await sendTabCommand(
+          tab.id,
+          { type: 'wt:translate-image', url: info.srcUrl },
+          { frameId: contextMenuFrameId(info.frameId) },
+        );
       }
     } else if (info.menuItemId === MENU_TRANSCRIBE_MEDIA) {
       await sendTabCommand(tab.id, { type: 'wt:transcribe-media' }, { frameId: MEDIA_COMMAND_FRAME_ID });
@@ -816,28 +954,41 @@ chrome.runtime.onMessage.addListener(
         }
         const extensionOrigin = extensionOriginOf(chrome.runtime.getURL('/'));
         switch (message.type) {
-          case 'translate':
+          case 'translate': {
+            const identity = translationIdentity(message.tabId, sender.tab?.id, sender.frameId);
             sendResponse(
               await handleTranslate(
                 message.items,
                 message.domain,
-                tabIdForTranslate(message.tabId, sender.tab?.id),
-                sender.frameId,
+                identity.tabId,
+                identity.frameId,
                 message.pageLanguage,
+                sender,
               ),
             );
             break;
+          }
           case 'cancel-translations':
-            if (sender.tab?.id !== undefined) pipeline.cancelTab(sender.tab.id);
+            if (sender.tab?.id !== undefined) {
+              pipeline.cancelFrame(sender.tab.id, sender.frameId);
+            }
             sendResponse({ ok: true });
             break;
           case 'translate-draft':
+            if (await senderIsBlacklisted(sender)) {
+              sendResponse(kindedFailure('config', '当前网站已列入黑名单，翻译已停用'));
+              break;
+            }
             sendResponse(await pipeline.translate(message.texts.map((text, index) => ({
               text, key: String(index), draft: true, domain: message.domain,
               tabId: sender.tab?.id, frameId: sender.frameId,
             })), { immediate: message.texts.length === 1 }));
             break;
           case 'translate-selection': {
+            if (await senderIsBlacklisted(sender)) {
+              sendResponse(kindedFailure('config', '当前网站已列入黑名单，翻译已停用'));
+              break;
+            }
             const settings = await getSettings();
             const outcome = await pipeline.translate(
               [
@@ -851,7 +1002,9 @@ chrome.runtime.onMessage.addListener(
               ],
             );
             if (outcome.results.selection !== undefined) {
-              const provider = settings.providers.find((p) => p.id === settings.activeProviderId);
+              const provider = settings.providers.find(
+                (p) => p.id === (outcome.actualProviderId ?? settings.activeProviderId),
+              );
               const target = provider
                 ? effectiveLanguages(settings, provider).target
                 : settings.defaultTargetLanguage;
@@ -865,7 +1018,7 @@ chrome.runtime.onMessage.addListener(
             break;
           }
           case 'translate-cue': {
-            const res = await handleTranslateCue(message.text, message.domain, sender.tab?.id);
+            const res = await handleTranslateCue(message.text, message.domain, sender.tab?.id, sender);
             if (res.translated !== undefined) sendResponse({ ok: true, translated: res.translated });
             else sendResponse(kindedFailure(res.kind ?? 'unknown', res.error ?? '翻译失败'));
             break;
@@ -916,16 +1069,24 @@ chrome.runtime.onMessage.addListener(
               sendResponse({ ok: false, error: PRIVILEGED_SETTINGS_DENIED });
               break;
             }
+            const providers = (message.settings as { providers?: unknown } | null)?.providers;
+            if (Array.isArray(providers) && providers.some(invalidNativeHost)) {
+              sendResponse(kindedFailure('config', INVALID_NATIVE_HOST));
+              break;
+            }
             const incoming = normalizeSettings(message.settings);
-            const current = await getSettings(true);
-            const next = applyFullSettingsSave(
-              incoming,
-              current,
-              message.replaceAll ? 'replace' : 'merge-packs',
-            );
-            await saveSettings(next);
+            const base =
+              !message.replaceAll && message.baseSettings !== undefined
+                ? normalizeSettings(message.baseSettings)
+                : null;
+            const next = await updateSettings(current => {
+              const candidate = base ? mergeSettingsDraft(incoming, base, current) : incoming;
+              if (candidate.providers.some(invalidGetAuth)) throw new ProviderError('config', GET_BODY_AUTH_ERROR);
+              return applyFullSettingsSave(candidate, current, message.replaceAll ? 'replace' : 'merge-packs');
+            });
             settingsCache = next;
-            setupContextMenus(next);
+            await setupContextMenus(next);
+            void ensureGatewayProbed(next);
             sendResponse({ ok: true, settings: next });
             void broadcastSettingsChanged();
             break;
@@ -935,12 +1096,10 @@ chrome.runtime.onMessage.addListener(
               sendResponse({ ok: false, error: PRIVILEGED_SETTINGS_DENIED });
               break;
             }
-            const current = await getSettings(true);
             const selectionTranslate: SelectionTranslateMode = message.enabled ? 'always' : 'off';
-            const next = { ...current, selectionTranslate };
-            await saveSettings(next);
+            const next = await updateSettings(current => ({ ...current, selectionTranslate }));
             settingsCache = next;
-            setupContextMenus(next);
+            await setupContextMenus(next);
             sendResponse({ ok: true });
             void broadcastSettingsChanged();
             break;
@@ -951,6 +1110,8 @@ chrome.runtime.onMessage.addListener(
               break;
             }
             const s = await getSettings();
+            const caps = activeProviderCapabilities(s);
+            const tessRuntime = tesseractRuntimeAvailable();
             sendResponse({
               pdfViewer: {
                 defaultMode: s.pdfViewer.defaultMode,
@@ -962,6 +1123,18 @@ chrome.runtime.onMessage.addListener(
               imageTranslate: {
                 maxEdgePx: s.imageTranslate.maxEdgePx,
                 engine: s.imageTranslate.engine,
+                ocrAvailable: computeOcrAvailable(
+                  s.imageTranslate.enabled,
+                  s.imageTranslate.engine,
+                  caps.vision,
+                  tessRuntime,
+                ),
+                ocrUnavailableReason: ocrUnavailableReason(
+                  s.imageTranslate.enabled,
+                  s.imageTranslate.engine,
+                  caps.vision,
+                  tessRuntime,
+                ),
               },
             });
             break;
@@ -969,6 +1142,10 @@ chrome.runtime.onMessage.addListener(
           case 'test-provider':
             if (!isExtensionPageSender(sender, extensionOrigin)) {
               sendResponse({ ok: false, error: PRIVILEGED_SETTINGS_DENIED });
+              break;
+            }
+            if (invalidNativeHost(message.provider)) {
+              sendResponse(kindedFailure('config', INVALID_NATIVE_HOST));
               break;
             }
             sendResponse(await handleTestProvider(normalizeProviderSafe(message.provider)));
@@ -1018,34 +1195,38 @@ chrome.runtime.onMessage.addListener(
             sendResponse(await handleGetFrameStates(message.tabId));
             break;
           case 'host-status': {
-            const hostName = message.hostName?.trim() || DEFAULT_NATIVE_HOST_NAME;
-            if (!isAllowedNativeHostName(hostName)) {
+            if (invalidNativeHost({ type: 'native-host', hostName: message.hostName })) {
               sendResponse({
                 installed: false,
-                error: deniedNativeHostMessage(hostName),
+                error: INVALID_NATIVE_HOST,
                 browser: detectBrowser(),
-                reason: deniedNativeHostMessage(hostName),
+                reason: INVALID_NATIVE_HOST,
                 probe: 'missing',
               });
               break;
             }
-            gatewayProbeInflight = probeGatewayOnce(hostName);
-            await gatewayProbeInflight;
-            const ping = lastGatewayPing ?? { ok: false };
-            const caps = activeProviderCapabilities(await getSettings());
-            const stale = caps.gatewayProbe === 'stale-protocol';
+            const currentSettings = await getSettings();
+            const selectedHost = activeGatewayHost(currentSettings);
+            const hostName = message.hostName?.trim() || selectedHost;
+            const backend = selectedHost === hostName
+              ? activeGatewayBackend(currentSettings)
+              : '';
+            await probeGatewayOnce(hostName, backend);
+            const state = gatewayProbes.state(hostName, backend);
+            const ping = state.ping ?? { ok: false };
+            const probe = gatewayProbes.kind(hostName, backend);
             sendResponse({
               installed: ping.ok,
               version: ping.version,
-              protocol: lastGatewayCaps?.protocol ?? ping.protocol,
+              protocol: state.caps?.protocol ?? ping.protocol,
               error: ping.error,
               browser: detectBrowser(),
               reason: ping.ok
-                ? stale
+                ? probe === 'stale-protocol'
                   ? '网关协议过旧，视觉/转写不可用'
                   : undefined
                 : nativeFailureReason(ping.error),
-              probe: caps.gatewayProbe,
+              probe,
             });
             break;
           }
@@ -1063,8 +1244,13 @@ chrome.runtime.onMessage.addListener(
               break;
             }
             try {
-              // Broadcast to all frames; the top frame is expected to answer.
-              const payload = await sendTabCommand(tabId, { type: 'wt:collect-export' });
+              // Export is defined for the main document. Target frame 0 so an
+              // iframe cannot win the browser's first-response race.
+              const payload = await sendTabCommand(
+                tabId,
+                { type: 'wt:collect-export' },
+                { frameId: TOP_FRAME_ID },
+              );
               sendResponse({ ok: true, ...payload });
             } catch (e) {
               sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) });
@@ -1090,8 +1276,7 @@ chrome.runtime.onMessage.addListener(
             );
             break;
           case 'ocr-cancel': {
-            const controller = ocrControllers.get(message.requestId);
-            controller?.abort();
+            ocrControllers.get(message.requestId)?.controller.abort();
             sendResponse({ ok: true });
             break;
           }
@@ -1173,17 +1358,7 @@ chrome.runtime.onMessage.addListener(
                 break;
               }
               await ocrPacks.download(message.lang);
-              const s = await getSettings(true);
-              if (!s.ocrPacks.extraLangs.includes(message.lang)) {
-                s.ocrPacks = { extraLangs: [...s.ocrPacks.extraLangs, message.lang] };
-                s.imageTranslate = {
-                  ...s.imageTranslate,
-                  tessLangs: [...new Set([...s.imageTranslate.tessLangs, message.lang])],
-                };
-                await saveSettings(s);
-                settingsCache = s;
-                void broadcastSettingsChanged();
-              }
+              void broadcastSettingsChanged();
               sendResponse({ ok: true });
             } catch (e) {
               sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) });
@@ -1196,14 +1371,6 @@ chrome.runtime.onMessage.addListener(
           case 'ocr-pack-remove': {
             try {
               await ocrPacks.remove(message.lang);
-              const s = await getSettings(true);
-              s.ocrPacks = { extraLangs: s.ocrPacks.extraLangs.filter((id) => id !== message.lang) };
-              s.imageTranslate = {
-                ...s.imageTranslate,
-                tessLangs: s.imageTranslate.tessLangs.filter((id) => id !== message.lang),
-              };
-              await saveSettings(s);
-              settingsCache = s;
               sendResponse({ ok: true });
               void broadcastSettingsChanged();
             } catch (e) {
@@ -1212,29 +1379,34 @@ chrome.runtime.onMessage.addListener(
             break;
           }
           case 'asr-cancel': {
-            asrControllers.get(message.requestId)?.abort();
+            asrControllers.get(message.requestId)?.controller.abort();
             sendResponse({ ok: true });
             break;
           }
+          case 'ack-inflight':
           case 'get-inflight': {
             const tabId = tabIdForTranslate(message.tabId, sender.tab?.id);
-            if (tabId === undefined) {
-              sendResponse({ tasks: [] });
+            const viewer = isExtensionPageSender(sender, extensionOrigin) &&
+              new URL(sender.url!).pathname === '/viewer/pdf-viewer.html';
+            if (tabId === undefined || !viewer) {
+              sendResponse(message.type === 'get-inflight' ? { tasks: [] } : { ok: false });
               break;
             }
-            const inflight = await taskTable.listInflight();
-            const mine = inflight.filter((r) => r.tabId === tabId);
             let url: string | undefined;
             try {
               url = (await chrome.tabs.get(tabId)).url;
             } catch {
-              await taskTable.removeTab(tabId);
-              sendResponse({ tasks: [] });
+              sendResponse(message.type === 'get-inflight' ? { tasks: [] } : { ok: false });
               break;
             }
-            const tasks = resumePayloadForTab(mine, url);
-            sendResponse({ tasks });
-            if (tasks.length > 0) await taskTable.removeTab(tabId);
+            const mine = (await taskTable.listRecoverable()).filter(r =>
+              r.tabId === tabId && r.frameId === 0 && (!r.pageUrl || r.pageUrl === url));
+            if (message.type === 'ack-inflight') {
+              await taskTable.acknowledge(mine, { ok: true, acceptedTasks: message.acceptedTasks }, true);
+              sendResponse({ ok: true });
+            } else {
+              sendResponse({ tasks: resumePayloadForTab(mine, url, true) });
+            }
             break;
           }
           default:
@@ -1264,6 +1436,7 @@ async function maybeAutoOpenPdf(details: { tabId: number; frameId: number; url: 
   if (details.url.startsWith('chrome-extension://')) return;
   try {
     const settings = await getSettings();
+    if (hostBlacklisted(hostnameFromUrl(details.url), settings.blacklist)) return;
     if (!settings.pdfViewer.enabled || !settings.pdfViewer.autoOpen) return;
     const granted = await chrome.permissions.contains({ permissions: ['webNavigation'] });
     if (!granted) return;
@@ -1282,13 +1455,8 @@ if (chrome.webNavigation?.onCompleted) {
 /* ------------------------------ install & commands --------------------------- */
 
 chrome.runtime.onInstalled.addListener(async (details) => {
-  if (details.reason === 'install') {
-    const existing = await chrome.storage.local.get('settings');
-    if (!existing.settings) {
-      await saveSettings(defaultSettings());
-    }
-  }
-  setupContextMenus(await getSettings(true).catch(() => undefined));
+  if (details.reason === 'install') await initializeSettings();
+  await setupContextMenus(await getSettings(true).catch(() => undefined));
 });
 
 // Service workers can restart; make sure context menus exist.

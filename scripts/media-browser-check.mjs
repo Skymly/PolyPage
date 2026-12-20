@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { openFixtureBrowser } from './chromium-fixture.mjs';
+import { openLiveOptions } from './live-settings.mjs';
 
 const downloads = await mkdtemp(path.join(os.tmpdir(), 'polypage-srt-'));
 const clipPath = path.join(downloads, 'fixture.webm');
@@ -14,11 +15,13 @@ execFileSync(process.env.FFMPEG_PATH || 'ffmpeg', ['-v', 'error', '-f', 'lavfi',
 const clip = await readFile(clipPath);
 const image = await readFile(new URL('./fixtures/hello-world.png', import.meta.url));
 let failTranslation = false;
+let calls = 0;
 const server = createServer(async (req, res) => {
   if (req.url === '/translate') {
     const parts = [];
     for await (const chunk of req) parts.push(chunk);
     const { q } = JSON.parse(Buffer.concat(parts));
+    calls += 1;
     res.writeHead(failTranslation ? 503 : 200, { 'content-type': 'application/json' });
     return res.end(JSON.stringify({ translations: q.map(s => /HELLO\s+WORLD/i.test(s) ? '你好，世界' : '译 ' + s) }));
   }
@@ -58,7 +61,10 @@ const server = createServer(async (req, res) => {
   const v=document.querySelector('video');
   ${native ? `const en=v.addTextTrack('subtitles','English','en');en.mode='showing';
   en.addCue(new VTTCue(1,3,'Hello\\nreader')); en.addCue(new VTTCue(4,7,'Second line'));
-  const fr=v.addTextTrack('subtitles','French','fr');fr.mode='disabled';fr.addCue(new VTTCue(1,3,'Bonjour')); ` : ''}
+  const fr=v.addTextTrack('subtitles','French','fr');fr.mode='disabled';fr.addCue(new VTTCue(1,3,'Bonjour'));
+  window.videoClicks=0; window.drags=0;
+  v.addEventListener('click',()=>{window.videoClicks++; if(v.paused) v.play(); else v.pause()});
+  v.addEventListener('pointermove',e=>{if(e.buttons===1) {window.drags++; v.currentTime=4.2}});` : ''}
   </script>`);
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -85,25 +91,36 @@ async function clickAx(page, name) {
 }
 const extBase = 'chrome-extension://' + browser.extensionId;
 try {
-  const opts = await browser.page(extBase + '/options/options.html');
-  await until('settings', () => opts.eval('document.readyState === "complete"'));
+  const opts = await openLiveOptions(browser);
   const settings = { schemaVersion: 4, activeProviderId: 'local', providers: [{
     id:'local',name:'Fixture Text',type:'custom-http',enabled:true,baseUrl:origin+'/translate',
     method:'POST',bodyTemplate:'{"q":{{texts}}}',responsePath:'translations',
     sourceLanguage:'auto',targetLanguage:'简体中文',timeoutMs:3000,maxBatchItems:10,maxBatchChars:4000,
   }], imageTranslate:{enabled:true,trigger:'both',engine:'tesseract-wasm',tessLangs:['eng']},
   imageOverlay:{enabled:true}, siteRules:[{id:'custom-fixture',match:['127.0.0.1'],subtitleSelectors:['.ytp-caption-segment']}],
-  autoTranslate:false,cacheEnabled:false };
+   autoTranslate:false,cacheEnabled:false,
+   subtitles:{enabled:true,bilingual:'both',fontSizePct:100,swapSrcDst:false,background:'rgba(0,0,0,.62)',position:'bottom'} };
   const saved = await opts.eval(`chrome.runtime.sendMessage({ type:'save-settings', settings:${JSON.stringify(settings)}})`);
   assert.equal(saved.ok,true);
+  assert.equal(await opts.eval(`chrome.runtime.sendMessage({type:'get-full-settings'}).then(r=>r.settings.activeProviderId)`), 'local');
   const popup = await browser.page('about:blank');
   async function popupFor(page) {
     await browser.send('Target.activateTarget', { targetId:page.targetId });
     await popup.send('Page.navigate', { url:extBase+'/popup/popup.html?test='+Date.now() });
-    await until('popup ready', () => popup.eval("document.querySelector('#info-progress')?.textContent.includes('个段落') && !document.querySelector('#btn-toggle-subtitles')?.classList.contains('hidden')"), 20000).catch(async error => {
-      console.log('Popup diagnostics', await popup.eval('document.body.innerText.slice(0,600)'), await page.eval('document.readyState'));
-      throw error;
-    });
+    let popupReady = false;
+    for (let attempt = 0; attempt < 300; attempt++) {
+      popupReady = await popup.eval(`(() => {
+      const btn = document.querySelector('#btn-toggle-subtitles');
+      return !!btn && !btn.classList.contains('hidden');
+      })()`);
+      if (popupReady) break;
+      await sleep(100);
+    }
+    if (!popupReady) {
+      const tabState = await opts.eval(`(async()=>{const t=(await chrome.tabs.query({})).find(t=>t.url===${JSON.stringify(await page.eval('location.href'))});return t ? chrome.tabs.sendMessage(t.id,{type:'wt:get-state'},{frameId:0}) : null})()`);
+      console.log('Popup diagnostics', await popup.eval('document.body.innerText.slice(0,600)'), await popup.eval('document.querySelector("#btn-toggle-subtitles")?.outerHTML'), await page.eval('document.readyState'), tabState);
+      throw new Error('Timed out: popup ready');
+    }
   }
   async function command(page, type) {
     return opts.eval(`(async()=>{ const t=(await chrome.tabs.query({})).find(t=>t.url===${JSON.stringify(await page.eval('location.href'))});return chrome.tabs.sendMessage(t.id,{type:${JSON.stringify(type)}},{frameId:0}) })()`);
@@ -118,12 +135,69 @@ try {
   const firstCue = performance.now();
   await native.eval('v.currentTime = 1.2');
   await until('first translation',()=>native.eval(box+' === "译 Hello reader"')).catch(async error => {
+    console.log('Cue HTTP calls:', calls, 'errors:', await opts.eval(`chrome.runtime.sendMessage({type:'get-error-log'})`));
     console.log('Native fixture diagnostics', await native.eval('({time:v.currentTime,duration:v.duration,ready:v.readyState,modes:Array.from(v.textTracks,t=>[t.mode,t.cues?.length]),box:document.querySelector(".wt-subtitle-host")?.shadowRoot?.textContent.slice(-110)})'));
     throw error;
   });
+  const subtitlePoint = await native.eval(`(() => {
+    const row = document.querySelector(".wt-subtitle-host")?.shadowRoot?.querySelector(".wt-sub-row");
+    if (!row) return null;
+    const r = row.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  assert.ok(subtitlePoint, 'subtitle row has a hit-test rectangle');
+  await native.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved', x: subtitlePoint.x, y: subtitlePoint.y,
+  });
+  await until('subtitle feedback button', () => native.eval(`(() => {
+    const root = document.querySelector(".wt-subtitle-host")?.shadowRoot;
+    const row = root?.querySelector(".wt-sub-row");
+    const mark = root?.querySelector(".wt-sub-mark");
+    return !!row && !!mark &&
+      getComputedStyle(row).pointerEvents === "auto" &&
+      getComputedStyle(mark).display !== "none" && getComputedStyle(mark).opacity === "1" &&
+      getComputedStyle(mark).pointerEvents === "auto";
+  })()`));
+  const mark = `document.querySelector(".wt-subtitle-host").shadowRoot.querySelector(".wt-sub-mark")`;
+  const center = await native.eval(`(()=>{const r=${mark}.getBoundingClientRect();
+    return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+  for (let y = subtitlePoint.y; y < center.y; y += 1) {
+    await native.send('Input.dispatchMouseEvent',{type:'mouseMoved', x:center.x, y});
+  }
+  assert.ok(await native.eval(`${mark}.offsetWidth > 0 && getComputedStyle(${mark}).opacity === '1'`),
+    'feedback stays visible across row gaps');
+  await clickAx(native, '标记坏句');
+  await until('subtitle feedback saved', () => native.eval(
+    'document.querySelector(".wt-subtitle-host")?.shadowRoot?.querySelector(".wt-sub-mark")?.textContent === "已标记"',
+  ));
   const cueMs = Math.round(performance.now() - firstCue);
-  await native.eval('v.currentTime = 4.2');
+  assert.equal(await native.eval('videoClicks'), 0);
+  await click(native, 55, 102);
+  await until('original play', () => native.eval('!v.paused && videoClicks === 1'));
+  await click(native, 55, 102);
+  assert.ok(await native.eval('v.paused && videoClicks === 2'));
+  await native.send('Input.dispatchMouseEvent', {type:'mousePressed',x:80,y:95,button:'left',clickCount:1});
+  await native.send('Input.dispatchMouseEvent', {type:'mouseMoved',x:183,y:95,button:'left',buttons:1});
+  await native.send('Input.dispatchMouseEvent', {type:'mouseReleased',x:183,y:95,button:'left',clickCount:1});
+  await native.eval('v.pause()');
+  assert.ok(await native.eval('drags === 1 && v.currentTime >= 4.2'));
   await until('seek translation',()=>native.eval(box+' === "译 Second line"'));
+  async function key(key, windowsVirtualKeyCode) {
+    for (const type of ['keyDown', 'keyUp']) {
+      await native.send('Input.dispatchKeyEvent',{type,key,code:key,windowsVirtualKeyCode,
+        ...(type === 'keyDown' && key === 'Enter' ? {text:'\r'} : {})});
+    }
+  }
+  await key('Tab',9);
+  assert.ok(await native.eval(`${mark}.matches(':focus-visible') && getComputedStyle(${mark}).opacity === '1'`),
+    'Tab must reveal and focus subtitle feedback without hovering');
+  await key('Enter',13);
+  await until('keyboard submission', () => native.eval(`${mark}.disabled && ${mark}.textContent === "已标记"`));
+  await key('Enter',13);
+  const feedback = await opts.eval(`chrome.runtime.sendMessage({type:'get-feedback-log'}).then(r=>r.entries
+    .filter(e=>e.where==='subtitle').map(e=>[e.source,e.translation]).sort())`);
+  assert.deepEqual(feedback,[['Hello reader','译 Hello reader'],['Second line','译 Second line']]);
+  console.log('Subtitle feedback: continuous hover, click, Tab/Enter, exactly two pairs, video play and drag passed.');
   await native.send('Runtime.evaluate',{expression:'player.requestFullscreen()',userGesture:true,awaitPromise:true});
   assert.ok(await until('player fullscreen',()=>native.eval('document.fullscreenElement === player && !!player.querySelector(".wt-subtitle-host")')));
   await native.eval('document.exitFullscreen()');
@@ -143,6 +217,12 @@ try {
   const dom = await browser.page(origin+'/dom');
   await until('caption fixture ready',()=>dom.eval('!!document.querySelector(".ytp-caption-segment")'));
   const cap = 'document.querySelector(".ytp-caption-segment")';
+  const dormantCalls = calls;
+  await sleep(800);
+  assert.equal(await dom.eval(cap+'.hasAttribute("data-wt-caption-translation")'), false);
+  assert.equal(calls, dormantCalls, 'site caption rules must not submit before explicit enable');
+  await popupFor(dom);
+  await popup.eval('document.querySelector("#btn-toggle-subtitles").click()');
   await until('self drawn translation',()=>dom.eval(cap+'.dataset.wtCaptionTranslation === "译 First caption"'));
   await dom.eval('v.play()');
   await sleep(600);
@@ -161,7 +241,20 @@ try {
   await popupFor(dom);
   await popup.eval('document.querySelector("#btn-toggle-subtitles").click()');
   await until('custom captions restored',()=>dom.eval(`!${cap}.hasAttribute("data-wt-caption-translation") && ${cap}.firstChild.tagName==="EM" && ${cap}.textContent==="Après le saut"`));
-  console.log('DOM captions: language change, reused element, seek, fullscreen, observed-time export and restoration passed.',JSON.stringify(domSrt));
+  const beforeDisabled = calls;
+  await dom.eval(`${cap}.firstChild.textContent="After disabled"`);
+  const disabled = { ...settings, subtitles: { ...settings.subtitles, enabled: false } };
+  assert.equal((await opts.eval(`chrome.runtime.sendMessage({type:'save-settings',settings:${JSON.stringify(disabled)}})`)).ok, true);
+  await until('subtitle setting disabled', async () => (await command(dom, 'wt:get-state'))?.subtitles === 'unavailable');
+  assert.equal((await command(dom, 'wt:toggle-subtitles')).ok, false);
+  await sleep(500);
+  assert.equal(calls, beforeDisabled, 'disabled subtitle setting must stop caption requests');
+  const reenabled = { ...settings, subtitles: { ...settings.subtitles, enabled: true } };
+  assert.equal((await opts.eval(`chrome.runtime.sendMessage({type:'save-settings',settings:${JSON.stringify(reenabled)}})`)).ok, true);
+  await popupFor(dom);
+  await popup.eval('document.querySelector("#btn-toggle-subtitles").click()');
+  await until('subtitle setting re-enabled', () => dom.eval(cap+'.dataset.wtCaptionTranslation === "译 After disabled"'));
+  console.log('DOM captions: dormant rules, explicit enable, language change, seek, fullscreen, export, disable/restore and re-enable passed.',JSON.stringify(domSrt));
 
   const embedded = await browser.page(origin + '/embed');
   const withinFrame = expression => embedded.eval(`(() => {
@@ -170,14 +263,20 @@ try {
     const video = doc?.querySelector('video');
     return ${expression};
   })()`);
-  await until('embedded subtitle translation', () => withinFrame('caption?.dataset.wtCaptionTranslation === "译 First caption"'));
-  await until('top-positioned video cue translation', () =>
-    withinFrame('doc.querySelector("#upper-cue").dataset.wtCaptionTranslation === "译 Caption above the speaker"'));
+  const embeddedDormantCalls = calls;
+  await sleep(700);
+  assert.equal(await withinFrame('!caption?.hasAttribute("data-wt-caption-translation")'), true);
+  assert.equal(calls, embeddedDormantCalls, 'embedded site caption rules must remain dormant');
   assert.equal(await withinFrame('doc.querySelector("#language-notice").hasAttribute("data-wt-caption-translation")'), false);
   await withinFrame('video.play()');
   await until('embedded subtitle has a playback interval', () => withinFrame('video.currentTime > 0.5'));
   await popupFor(embedded);
-  assert.equal(await popup.eval('document.querySelector("#btn-toggle-subtitles").textContent'), '关闭字幕翻译');
+  await popup.eval('document.querySelector("#btn-toggle-subtitles").click()');
+  await until('embedded subtitle translation', () => withinFrame('caption?.dataset.wtCaptionTranslation === "译 First caption"'));
+  await until('top-positioned video cue translation', () =>
+    withinFrame('doc.querySelector("#upper-cue").dataset.wtCaptionTranslation === "译 Caption above the speaker"'));
+  await until('embedded subtitle toggle state', () =>
+    popup.eval('document.querySelector("#btn-toggle-subtitles").textContent === "关闭字幕翻译"'));
   await popup.eval('document.querySelector("#btn-export-srt").click()');
   const embeddedSrt = await until('embedded subtitle download', () =>
     readFile(path.join(downloads, 'Embedded media.bilingual.srt'), 'utf8').catch(() => null));

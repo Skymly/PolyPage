@@ -11,9 +11,9 @@
  *
  * Tessdata language packs (eng + chi_sim) are data files, not remote code.
  * They are downloaded from tesseract-ocr/tessdata_fast when missing
- * (jsDelivr CDN is a fallback for the same GitHub files). If vendor-hashes.json
- * already pins the file, the bytes must match; a first-time download cannot
- * overwrite an existing pin (no TOFU when a pin exists):
+ * (jsDelivr CDN is a fallback for the same GitHub files). Review upstream
+ * digests independently in tessdata-targets.json before a deliberate upgrade.
+ * A missing pin in the generated inventory never grants trust in local bytes.
  *
  *   npm install --save-dev pdfjs-dist@<version>
  *   npm install --save-dev tesseract.js@<version>
@@ -21,13 +21,14 @@
  */
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cp, mkdir, readFile, writeFile, stat, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, writeFile, stat, rm } from 'node:fs/promises';
+import { trainingFiles, verifyVendor } from './vendor-integrity.mjs';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const vendor = path.join(root, 'vendor');
+const live = path.join(root, 'vendor');
 const pdfSrc = path.join(root, 'node_modules', 'pdfjs-dist');
 const tessSrc = path.join(root, 'node_modules', 'tesseract.js');
 const coreSrc = path.join(root, 'node_modules', 'tesseract.js-core');
@@ -37,7 +38,6 @@ const TESSDATA_URLS = (lang) => [
   `https://github.com/tesseract-ocr/tessdata_fast/raw/main/${lang}.traineddata`,
   `https://cdn.jsdelivr.net/gh/tesseract-ocr/tessdata_fast@main/${lang}.traineddata`,
 ];
-const TESSDATA_LANGS = ['eng', 'chi_sim'];
 const MIN_TRAINEDDATA_BYTES = 100_000;
 const CURL = process.platform === 'win32' ? 'curl.exe' : 'curl';
 
@@ -59,18 +59,18 @@ function pickTesseractCore() {
   throw new Error('tesseract.js-core WASM wrapper not found in node_modules');
 }
 
-async function copyToVendor(from, rel) {
+async function ensureDirectories(base, names) {
+  const dirs = new Set(names.map(name => path.dirname(path.join(base, name))));
+  for (const dir of dirs) await mkdir(dir, { recursive: true });
+}
+
+async function copyToVendor(vendor, from, rel) {
   const dest = path.join(vendor, rel);
-  await mkdir(path.dirname(dest), { recursive: true });
   if (/\.(js|mjs)$/.test(rel)) {
     const text = await readFile(from, 'utf8');
-    if (/\/\/[#@]\s*sourceMappingURL=\S+/.test(text)) {
-      const stripped = text.replace(/\n?\/\/[#@]\s*sourceMappingURL=\S+/g, '');
-      await writeFile(dest, stripped);
-      return;
-    }
+    return writeFile(dest, text.replace(/\n?\/\/[#@]\s*sourceMappingURL=\S+/g, ''));
   }
-  await cp(from, dest);
+  await copyFile(from, dest);
 }
 
 function curlDownload(url, dest, maxTimeSec = 600) {
@@ -100,8 +100,7 @@ function curlDownload(url, dest, maxTimeSec = 600) {
   });
 }
 
-async function download(urls, dest) {
-  await mkdir(path.dirname(dest), { recursive: true });
+async function download(urls, dest, expected) {
   let lastErr;
   for (const url of urls) {
     try {
@@ -111,16 +110,16 @@ async function download(urls, dest) {
       if (size < MIN_TRAINEDDATA_BYTES) {
         throw new Error(`${url} too small (${size} bytes); refusing to keep`);
       }
+      if (await sha256File(dest) !== expected) throw new Error(`tessdata hash mismatch for ${url}`);
       return size;
     } catch (e) {
       lastErr = e;
+      await rm(dest, { force: true });
       console.warn(`  download failed: ${e instanceof Error ? e.message : e}`);
     }
   }
   throw lastErr;
 }
-
-await mkdir(vendor, { recursive: true });
 
 const pdfPkg = JSON.parse(await readFile(path.join(pdfSrc, 'package.json'), 'utf8'));
 const tessPkg = JSON.parse(await readFile(path.join(tessSrc, 'package.json'), 'utf8'));
@@ -130,99 +129,98 @@ const tessFiles = [
   { from: path.join(tessSrc, 'dist', 'tesseract.esm.min.js'), to: 'tesseract.esm.min.js' },
   { from: path.join(tessSrc, 'dist', 'worker.min.js'), to: 'tesseract-worker.min.js' },
   { from: path.join(coreSrc, coreName), to: 'tesseract-core-simd-lstm.wasm.js' },
+  { from: path.join(coreSrc, 'LICENSE'), to: 'tesseract.LICENSE' },
+  { from: path.join(tessSrc, 'LICENSE.md'), to: 'tesseract.js.LICENSE.md' },
+  ...['worker.min.js.LICENSE.txt', 'tesseract.min.js.LICENSE.txt'].map(to => ({
+    from: path.join(tessSrc, 'dist', to), to,
+  })),
 ];
-
-const wasmSibling = path.join(coreSrc, coreName.replace(/\.wasm\.js$/, '.wasm'));
-if (existsSync(wasmSibling)) {
-  tessFiles.push({ from: wasmSibling, to: path.basename(wasmSibling) });
-}
-
-for (const { from, to } of [...pdfFiles, ...tessFiles]) {
-  if (!existsSync(from)) throw new Error(`vendor source missing: ${from}`);
-  await copyToVendor(from, to);
-  console.log(`  copied ${to}`);
-}
-
-try {
-  await cp(path.join(pdfSrc, 'LICENSE'), path.join(vendor, 'LICENSE'));
-} catch {
-  /* license file optional */
-}
-try {
-  await cp(path.join(coreSrc, 'LICENSE'), path.join(vendor, 'tesseract.LICENSE'));
-} catch {
-  /* license file optional */
+pdfFiles.push({ from: path.join(pdfSrc, 'LICENSE'), to: 'LICENSE' });
+for (const dir of ['cmaps', 'standard_fonts']) {
+  for (const file of await readdir(path.join(pdfSrc, dir))) {
+    pdfFiles.push({ from: path.join(pdfSrc, dir, file), to: `${dir}/${file}` });
+  }
 }
 
 const hashesPath = path.join(root, 'scripts', 'vendor-hashes.json');
-const existingPins = existsSync(hashesPath)
-  ? (JSON.parse(await readFile(hashesPath, 'utf8')).files ?? {})
-  : {};
+const targets = JSON.parse(await readFile(path.join(root, 'scripts/tessdata-targets.json'), 'utf8'));
 
 async function sha256File(file) {
   return createHash('sha256').update(await readFile(file)).digest('hex');
 }
 
-async function assertTessdataPin(rel, dest) {
-  const digest = await sha256File(dest);
-  const expected = existingPins[rel];
-  if (expected && expected !== digest) {
-    await rm(dest, { force: true });
-    throw new Error(
-      `tessdata hash mismatch for ${rel}: expected ${expected}, got ${digest}. ` +
-        'An existing pin is fail-closed; delete the pin only for a deliberate tessdata_fast upgrade.',
-    );
-  }
-  return digest;
-}
-
-const tessdataDir = path.join(vendor, 'tessdata');
-await mkdir(tessdataDir, { recursive: true });
-const tessdataFiles = [];
-for (const lang of TESSDATA_LANGS) {
-  const rel = `tessdata/${lang}.traineddata`;
-  const dest = path.join(vendor, rel);
-  if (existsSync(dest)) {
-    const size = (await stat(dest)).size;
-    if (size < MIN_TRAINEDDATA_BYTES) {
-      throw new Error(`${rel} exists but is too small (${size} bytes); delete it and re-run`);
+async function prepare(vendor) {
+  const files = [...pdfFiles, ...tessFiles];
+  const names = [...files.map(f => f.to), ...trainingFiles, 'tessdata.LICENSE'].sort();
+  await ensureDirectories(vendor, names);
+  for (const rel of trainingFiles) {
+    const expected = targets[rel];
+    if (!/^[a-f0-9]{64}$/.test(expected ?? '')) throw new Error(`Missing reviewed digest for ${rel}`);
+    const source = path.join(live, rel);
+    const staged = path.join(vendor, rel);
+    if (existsSync(source) && await sha256File(source) === expected) {
+      await copyToVendor(vendor, source, rel);
+    } else {
+      await download(TESSDATA_URLS(path.basename(rel, '.traineddata')), staged, expected);
     }
-    console.log(`  tessdata ${rel} already present (${size} bytes)`);
-  } else {
-    const size = await download(TESSDATA_URLS(lang), dest);
-    console.log(`  downloaded ${rel} (${size} bytes)`);
+    if (await sha256File(staged) !== expected) throw new Error(`tessdata hash mismatch for ${rel}`);
   }
-  await assertTessdataPin(rel, dest);
-  tessdataFiles.push(rel);
+  // Let independent copies overlap, but wait for all writes before cleanup
+  // if any source is missing. Publishing and rollback stay ordered.
+  const copies = await Promise.allSettled(files.map(({ from, to }) => copyToVendor(vendor, from, to)));
+  const failure = copies.find(copy => copy.status === 'rejected');
+  if (failure) throw failure.reason;
+  await writeFile(
+    path.join(vendor, 'tessdata.LICENSE'),
+    'These language data files (eng.traineddata, chi_sim.traineddata) come from\n'
+      + 'https://github.com/tesseract-ocr/tessdata_fast\n'
+      + 'and are licensed under the Apache License, Version 2.0.\n\n'
+      + 'The Apache License 2.0 text is also in vendor/LICENSE and vendor/tesseract.LICENSE.\n',
+  );
+  const pinned = {
+    _comment:
+      'SHA-256 hashes of the pdf.js + tesseract.js vendor distribution (including tessdata_fast language packs). Drift detection only (same-repo pins, not tamper-proof). scripts/build.mjs refuses to build when a file changes without a matching hash update. Hashes are of git blob bytes (vendor/** is -text in .gitattributes).',
+    pdfjsVersion: pdfPkg.version, tesseractJsVersion: tessPkg.version, files: {},
+  };
+  for (const name of names) {
+    pinned.files[name] = await sha256File(path.join(vendor, name));
+  }
+  await verifyVendor(vendor, pinned);
+  return pinned;
 }
 
-await writeFile(
-  path.join(vendor, 'tessdata.LICENSE'),
-  'These language data files (eng.traineddata, chi_sim.traineddata) come from\n'
-    + 'https://github.com/tesseract-ocr/tessdata_fast\n'
-    + 'and are licensed under the Apache License, Version 2.0.\n\n'
-    + 'The Apache License 2.0 text is also in vendor/LICENSE and vendor/tesseract.LICENSE.\n',
-);
-
-const hashed = [...pdfFiles.map((f) => f.to), ...tessFiles.map((f) => f.to), ...tessdataFiles];
-const pinned = {
-  _comment:
-    'SHA-256 hashes of the pdf.js + tesseract.js vendor distribution (including tessdata_fast language packs). Drift detection only (same-repo pins, not tamper-proof). scripts/build.mjs refuses to build when a file changes without a matching hash update. Hashes are of git blob bytes (vendor/** is -text in .gitattributes).',
-  pdfjsVersion: pdfPkg.version,
-  tesseractJsVersion: tessPkg.version,
-  files: {},
-};
-for (const name of hashed) {
-  const digest = createHash('sha256')
-    .update(await readFile(path.join(vendor, name)))
-    .digest('hex');
-  pinned.files[name] = digest;
-  console.log(`  ${name}: ${digest}`);
+// Keep the old files and pin inventory until all inputs have been verified.
+const staging = await mkdtemp(path.join(root, '.vendor-stage-'));
+const vendor = path.join(staging, 'vendor');
+let keepBackups = false;
+try {
+  const pinned = await prepare(vendor);
+  const inventory = path.join(staging, 'vendor-hashes.json');
+  await writeFile(inventory, JSON.stringify(pinned, null, 2) + '\n');
+  await ensureDirectories(live, Object.keys(pinned.files));
+  const changed = [];
+  try {
+    for (const [rel, digest] of Object.entries(pinned.files)) {
+      const dest = path.join(live, rel);
+      const exists = existsSync(dest);
+      if (exists && await sha256File(dest) === digest) continue;
+      const backup = exists ? path.join(staging, `old-${changed.length}`) : null;
+      if (backup) await copyFile(dest, backup);
+      await rename(path.join(vendor, rel), dest);
+      changed.push({ dest, backup });
+    }
+    await rename(inventory, hashesPath);
+  } catch (error) {
+    keepBackups = true;
+    for (const { dest, backup } of changed.reverse()) {
+      if (backup) await rename(backup, dest);
+      else await rm(dest, { force: true });
+    }
+    keepBackups = false;
+    throw error;
+  }
+  console.log(`vendor synced: pdfjs-dist ${pdfPkg.version}, tesseract.js ${tessPkg.version} (${Object.keys(pinned.files).length} files pinned)`);
+} finally {
+  if (!keepBackups) await rm(staging, { recursive: true, force: true });
+  else console.error(`Restore incomplete. Backups: ${staging}`);
 }
-await writeFile(
-  path.join(root, 'scripts', 'vendor-hashes.json'),
-  JSON.stringify(pinned, null, 2) + '\n',
-);
-console.log(
-  `vendor synced: pdfjs-dist ${pdfPkg.version}, tesseract.js ${tessPkg.version} (${hashed.length} files pinned)`,
-);

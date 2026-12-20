@@ -3,7 +3,7 @@
   "name": "PolyPage — Web Translator",
   "short_name": "PolyPage",
   "version": "4.2.0",
-  "description": "Translate web pages, PDFs, images and video subtitles with your own LLM / DeepL / Azure / Google / local gateway. Bilingual reading, inline mode, hover tooltips, selection translate.",
+  "description": "Translate web pages, PDFs, images and subtitles with your chosen service. Read bilingual text or translate a selection.",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",

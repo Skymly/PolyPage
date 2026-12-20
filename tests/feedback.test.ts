@@ -2,10 +2,10 @@
  * Quality feedback log tests (spec 3.0 §8.2, §12.1): ring limit and
  * CSV/JSON export formatting.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FEEDBACK_LOG_KEY, FEEDBACK_LOG_MAX } from '../src/shared/constants';
 import type { FeedbackEntry } from '../src/shared/types';
-import { appendFeedback, csvEscape, feedbackToCsv, sanitizeFeedbackPageUrl } from '../src/storage/feedback';
+import { appendFeedback, clearFeedbackLog, deleteFeedbackEntry, loadFeedbackLog, csvEscape, feedbackToCsv, sanitizeFeedbackPageUrl } from '../src/storage/feedback';
 
 function entry(i: number): FeedbackEntry {
   return {
@@ -19,12 +19,37 @@ function entry(i: number): FeedbackEntry {
 }
 
 describe('ring limit', () => {
-  it('caps the exported list at FEEDBACK_LOG_MAX (200)', () => {
-    // The storage-level cap lives in appendFeedback (needs chrome.storage);
-    // here we pin the contract constant + slice behavior used by the store.
-    const entries = Array.from({ length: FEEDBACK_LOG_MAX + 25 }, (_, i) => entry(i));
+  afterEach(() => { vi.unstubAllGlobals(); });
+  function fixture() {
+    let entries:FeedbackEntry[]=[];
+    const set=vi.fn(async (data:Record<string,FeedbackEntry[]>)=>{entries=structuredClone(data[FEEDBACK_LOG_KEY])});
+    vi.stubGlobal('chrome',{storage:{local:{
+      get:async()=>({[FEEDBACK_LOG_KEY]:structuredClone(entries)}),set,
+      remove:async()=>{entries=[]},
+    }}});
+    return set;
+  }
+  it('persists the newest 200 of 225 real appends', async () => {
+    fixture();
     expect(FEEDBACK_LOG_MAX).toBe(200);
-    expect(entries.slice(0, FEEDBACK_LOG_MAX)).toHaveLength(200);
+    await Promise.all(Array.from({length:225},(_,i)=>appendFeedback(entry(i))));
+    expect(await loadFeedbackLog()).toEqual(Array.from({length:200},(_,i)=>entry(224-i)));
+  });
+  it.each(['delete','clear'])('never resurrects a stale snapshot after %s', async action => {
+    const set=fixture();
+    await appendFeedback(entry(1));
+    let release!:()=>void;
+    const blocked=new Promise<void>(resolve=>{release=resolve});
+    const write=set.getMockImplementation()!;
+    set.mockImplementationOnce(async data=>{await blocked;await write(data)});
+    const inFlight=appendFeedback(entry(2));
+    await vi.waitFor(()=>expect(set).toHaveBeenCalledTimes(2));
+    const deletion=action==='clear'?clearFeedbackLog():deleteFeedbackEntry(entry(1).ts);
+    const next=appendFeedback(entry(3));
+    await Promise.resolve();
+    release();
+    await Promise.all([inFlight,deletion,next]);
+    expect(await loadFeedbackLog()).toEqual(action==='clear'?[entry(3)]:[entry(3),entry(2)]);
   });
 });
 

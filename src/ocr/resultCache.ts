@@ -5,6 +5,7 @@
 import { OCR_CACHE_INDEX_KEY, OCR_CACHE_KEY_PREFIX, OCR_CACHE_MAX_ENTRIES } from '../shared/constants';
 import { hashText } from '../shared/utils';
 import type { OcrSegment } from '../shared/types';
+import { LocalLru } from '../storage/localLru';
 
 export interface OcrCacheKeyParts {
   providerId: string;
@@ -13,18 +14,27 @@ export interface OcrCacheKeyParts {
   targetLanguage: string;
   glossaryVersion: number;
   identity: string;
+  /** Distinguishes local recognition from OCR followed by translation. */
+  translationMode?: 'ocr-only' | 'translated';
+  /** Provider model or an empty value for local OCR. */
+  model?: string;
+  /** Effective Tesseract language set after unavailable packs are removed. */
+  recognitionLanguages?: string[];
 }
 
 export function buildOcrCacheKey(parts: OcrCacheKeyParts): string {
   return hashText(
-    [
-      parts.providerId,
-      parts.engineId,
-      parts.sourceLanguage,
-      parts.targetLanguage,
-      `g${parts.glossaryVersion}`,
-      parts.identity,
-    ].join('|'),
+    JSON.stringify({
+      providerId: parts.providerId,
+      engineId: parts.engineId,
+      sourceLanguage: parts.sourceLanguage,
+      targetLanguage: parts.targetLanguage,
+      glossaryVersion: parts.glossaryVersion,
+      identity: parts.identity,
+      translationMode: parts.translationMode ?? 'translated',
+      model: parts.model ?? '',
+      recognitionLanguages: [...new Set(parts.recognitionLanguages ?? [])].sort(),
+    }),
   );
 }
 
@@ -51,52 +61,20 @@ interface Stored {
   ts: number;
 }
 
-interface Index {
-  order: string[];
-}
+const store = new LocalLru<Stored>(OCR_CACHE_INDEX_KEY, OCR_CACHE_KEY_PREFIX, OCR_CACHE_MAX_ENTRIES);
 
 export async function ocrCacheClear(): Promise<void> {
-  const all = (await chrome.storage.local.get(null)) as Record<string, unknown>;
-  const keys = Object.keys(all).filter(
-    (k) => k === OCR_CACHE_INDEX_KEY || k.startsWith(OCR_CACHE_KEY_PREFIX),
-  );
-  if (keys.length > 0) await chrome.storage.local.remove(keys);
+  await store.clear();
 }
 
 export class ChromeOcrCache implements OcrResultCache {
-  private lock: Promise<unknown> = Promise.resolve();
-
-  private withLock<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.lock.then(fn, fn);
-    this.lock = run.catch(() => undefined);
-    return run;
-  }
-
   async get(key: string): Promise<OcrSegment[] | undefined> {
-    const storageKey = OCR_CACHE_KEY_PREFIX + key;
-    const data = await chrome.storage.local.get(storageKey);
-    const entry = data[storageKey] as Stored | undefined;
+    const entry = (await store.get([key])).get(key);
     if (!entry || !Array.isArray(entry.segments)) return undefined;
     return entry.segments;
   }
 
   async put(key: string, segments: OcrSegment[]): Promise<void> {
-    const storageKey = OCR_CACHE_KEY_PREFIX + key;
-    const now = Date.now();
-    await chrome.storage.local.set({ [storageKey]: { segments, ts: now } as Stored });
-    await this.withLock(async () => {
-      const data = await chrome.storage.local.get(OCR_CACHE_INDEX_KEY);
-      const index = (data[OCR_CACHE_INDEX_KEY] as Index | undefined) ?? { order: [] };
-      if (!Array.isArray(index.order)) index.order = [];
-      index.order = index.order.filter((h) => h !== key);
-      index.order.push(key);
-      const evict: string[] = [];
-      while (index.order.length > OCR_CACHE_MAX_ENTRIES) {
-        const oldest = index.order.shift();
-        if (oldest) evict.push(OCR_CACHE_KEY_PREFIX + oldest);
-      }
-      if (evict.length > 0) await chrome.storage.local.remove(evict);
-      await chrome.storage.local.set({ [OCR_CACHE_INDEX_KEY]: index });
-    });
+    await store.put(new Map([[key, { segments, ts: Date.now() }]]));
   }
 }

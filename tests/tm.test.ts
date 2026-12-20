@@ -28,6 +28,15 @@ describe('normalizeTmSource', () => {
     const b = tmEntryHash(normalizeTmSource('Hello, world'), PAIR);
     expect(a).toBe(b);
   });
+
+  it('keeps currency and programming symbols that carry meaning', () => {
+    expect(normalizeTmSource('Price is $10')).toBe('Price is $10');
+    expect(normalizeTmSource('Price is €10')).toBe('Price is €10');
+    expect(tmEntryHash(normalizeTmSource('Price is $10'), PAIR)).not.toBe(
+      tmEntryHash(normalizeTmSource('Price is €10'), PAIR),
+    );
+    expect(normalizeTmSource('Compile using C')).not.toBe(normalizeTmSource('Compile using C++'));
+  });
 });
 
 describe('isTmEligible', () => {
@@ -41,6 +50,16 @@ describe('isTmEligible', () => {
 });
 
 describe('TranslationMemory', () => {
+  it('counts all three normalized hits and evicts the newer cold entry first', async () => {
+    const store = new MemoryTmStore();
+    const tm = new TranslationMemory(store, 2);
+    await tm.remember([{source:'Hot sentence',target:'热'}, {source:'Cold sentence',target:'冷'}],PAIR);
+    const hits=await tm.lookup(['Hot sentence',' Hot   sentence.','Hot sentence!'].map((text,i)=>({text,key:String(i)})),PAIR);
+    expect([...hits.values()]).toEqual(['热','热','热']);
+    expect(await new TranslationMemory(store,2).stats()).toEqual({entries:2,hits:3});
+    await tm.remember([{source:'New sentence',target:'新'}],PAIR);
+    expect((await store.getAll()).map(e=>[e.target,e.hits])).toEqual([['热',3],['新',0]]);
+  });
   it('preserves programming-language symbols and ignores ambiguous legacy normalized rows', async () => {
     const store = new MemoryTmStore();
     const tm = new TranslationMemory(store, 10);

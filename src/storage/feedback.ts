@@ -20,35 +20,32 @@ export async function loadFeedbackLog(): Promise<FeedbackEntry[]> {
   });
 }
 
-let appendChain: Promise<void> = Promise.resolve();
+let mutationChain: Promise<void> = Promise.resolve();
 
-/** Prepend one entry and enforce the ring limit. Serialized (M-62). */
-export async function appendFeedback(entry: FeedbackEntry): Promise<void> {
-  const run = appendChain.then(() => appendFeedbackUnlocked(entry));
-  appendChain = run.then(
-    () => undefined,
-    () => undefined,
-  );
+function mutate(operation: () => Promise<void>): Promise<void> {
+  const run = mutationChain.then(operation);
+  mutationChain = run.catch(() => undefined);
   return run;
 }
 
-async function appendFeedbackUnlocked(entry: FeedbackEntry): Promise<void> {
-  const entries = await loadFeedbackLog();
-  entries.unshift({ ...entry, pageUrl: sanitizeFeedbackPageUrl(entry.pageUrl) });
-  await chrome.storage.local.set({
-    [FEEDBACK_LOG_KEY]: entries.slice(0, FEEDBACK_LOG_MAX),
+/** Prepend one entry and enforce the ring limit. Serialized (M-62). */
+export async function appendFeedback(entry: FeedbackEntry): Promise<void> {
+  return mutate(async () => {
+    const entries = await loadFeedbackLog();
+    entries.unshift({ ...entry, pageUrl: sanitizeFeedbackPageUrl(entry.pageUrl) });
+    await chrome.storage.local.set({ [FEEDBACK_LOG_KEY]: entries.slice(0, FEEDBACK_LOG_MAX) });
   });
 }
 
 export async function deleteFeedbackEntry(ts: number): Promise<void> {
-  const entries = await loadFeedbackLog();
-  await chrome.storage.local.set({
-    [FEEDBACK_LOG_KEY]: entries.filter((e) => e.ts !== ts),
+  return mutate(async () => {
+    const entries = await loadFeedbackLog();
+    await chrome.storage.local.set({ [FEEDBACK_LOG_KEY]: entries.filter((e) => e.ts !== ts) });
   });
 }
 
 export async function clearFeedbackLog(): Promise<void> {
-  await chrome.storage.local.remove(FEEDBACK_LOG_KEY);
+  return mutate(() => chrome.storage.local.remove(FEEDBACK_LOG_KEY));
 }
 
 /** Drop query/hash so feedback logs do not store tokens (M-59). */

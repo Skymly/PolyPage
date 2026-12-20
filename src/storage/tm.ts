@@ -238,14 +238,16 @@ export class TranslationMemory {
       planned.push({ key: item.key, hash: tmEntryHash(normalized, langPair, glossaryVersion, contextScope) });
     }
     if (planned.length === 0) return hits;
-    const found = await this.store.getMany(planned.map((p) => p.hash));
+    const found = await this.store.getMany([...new Set(planned.map((p) => p.hash))]);
+    const updates = new Map<string, TmEntry>();
     const now = Date.now();
     for (const item of planned) {
-      const entry = found.get(item.hash);
+      const entry = updates.get(item.hash) ?? found.get(item.hash);
       if (!entry) continue;
       hits.set(item.key, entry.target);
-      await this.store.put({ ...entry, hits: entry.hits + 1, ts: now });
+      updates.set(item.hash, { ...entry, hits: entry.hits + 1, ts: now });
     }
+    for (const entry of updates.values()) await this.store.put(entry);
     return hits;
   }
 

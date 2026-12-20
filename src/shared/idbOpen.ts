@@ -8,9 +8,14 @@ export interface IdbOpenCache {
 
 /** Close and forget the cached connection when another context upgrades. */
 export function attachIdbLifecycle(db: IDBDatabase, cache: IdbOpenCache): void {
+  const owner = cache.promise;
+  const forget = () => {
+    if (cache.promise === owner) cache.promise = null;
+  };
+  db.onclose = forget;
   db.onversionchange = () => {
     db.close();
-    cache.promise = null;
+    forget();
   };
 }
 

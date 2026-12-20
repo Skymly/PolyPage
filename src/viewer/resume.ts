@@ -4,6 +4,7 @@
  */
 import { pdfScopedCacheText } from './pdf/fingerprint';
 import { hashText } from '../shared/utils';
+import type { ResumeTask } from '../shared/types';
 
 export function pdfParagraphKey(pageIndex: number, paraIndex: number): string {
   return `p${pageIndex}-${paraIndex}`;
@@ -31,11 +32,12 @@ export interface PdfResumeMatch<TPara extends PdfResumePara> {
   para: TPara;
   paraIndex: number;
   key: string;
+  task: ResumeTask;
 }
 
 export function matchPdfResumeTasks<TPara extends PdfResumePara>(
   pages: Array<PdfResumePage<TPara>>,
-  tasks: Array<{ key: string; textHash: string }>,
+  tasks: ResumeTask[],
   fingerprint: string,
 ): Array<PdfResumeMatch<TPara>> {
   const byPage = new Map(pages.map((page) => [page.index, page]));
@@ -50,7 +52,7 @@ export function matchPdfResumeTasks<TPara extends PdfResumePara>(
     if (para.status === 'done') continue;
     const scoped = pdfScopedCacheText(fingerprint, page.index, parsed.paraIndex, para.text);
     if (hashText(scoped) !== task.textHash) continue;
-    hits.push({ page, para, paraIndex: parsed.paraIndex, key: task.key });
+    hits.push({ page, para, paraIndex: parsed.paraIndex, key: task.key, task });
   }
   return hits;
 }

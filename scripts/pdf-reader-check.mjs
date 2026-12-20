@@ -112,10 +112,20 @@ try {
     const popup = await browser.page(base + '/popup/popup.html');
     const href = await until(() => popup.eval('document.querySelector("#open-local-pdf")?.href'), 'popup file entry');
     const page = await browser.page(href);
-    await until(() => page.eval('!!document.querySelector("#local-file")'), 'file input');
-    const { root } = await page.send('DOM.getDocument');
-    const { nodeId } = await page.send('DOM.querySelector', { nodeId: root.nodeId, selector: '#local-file' });
-    await page.send('DOM.setFileInputFiles', { nodeId, files: [pdfPath] });
+    // Wait for the viewer module to install its change listener. A DOM node id
+    // obtained during parsing can be invalidated by DOM.documentUpdated.
+    const objectId = await until(async () => {
+      const { result } = await page.send('Runtime.evaluate', { expression: `
+        location.href === ${JSON.stringify(href)} && document.readyState === 'complete' &&
+        document.querySelector('#document')?.getAttribute('aria-busy') === 'false' &&
+        document.querySelector('#local-file:enabled')` });
+      return result.objectId;
+    }, 'ready local PDF input');
+    try {
+      await page.send('DOM.setFileInputFiles', { objectId, files: [pdfPath] });
+    } finally {
+      await page.send('Runtime.releaseObject', { objectId });
+    }
     const translated = (n) => page.eval(`document.querySelector('[data-page="${n}"] .dst')?.textContent.includes('【译文】')`);
     const texts = (n) => page.eval(`Array.from(document.querySelectorAll('[data-page="${n}"] .src'), el => el.textContent)`);
     async function jump(n) {

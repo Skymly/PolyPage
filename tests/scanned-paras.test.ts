@@ -3,6 +3,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { keepExistingParas, scannedOcrParaFromSegment, pdfDstNeedsRetryClick, assignPdfDstRetryClick, pdfTranslateAborted } from '../src/viewer/parasDom';
+import { hasScannedOcrSegments } from '../src/viewer/pdf/scannedOcr';
 
 const existing = {} as Element;
 
@@ -57,5 +58,10 @@ describe('keepExistingParas (M-08)', () => {
     expect(pdfTranslateAborted(ac.signal)).toBe(false);
     ac.abort();
     expect(pdfTranslateAborted(ac.signal)).toBe(true);
+  });
+
+  it('keeps an empty OCR result in scanned state so the page can be retried', () => {
+    expect(hasScannedOcrSegments([])).toBe(false);
+    expect(hasScannedOcrSegments([{ text: 'found' }])).toBe(true);
   });
 });

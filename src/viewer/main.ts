@@ -7,16 +7,14 @@
  *
  * Display modes: bilingual (default) and translated_hover_original, plus a
  * read-only "original" fallback. Documents are identified by a fingerprint
- * that participates in cache keys, so reopening a translated document costs
- * zero API calls (spec 3.0 §11 M5 exit criteria).
+ * used for paragraph caching when both caching and output sanitization are on.
  */
-import { sendRuntime, VIEWER_RESUME_TYPE } from '../messaging/messages';
+import { protocolVersionOk, sendRuntime, VIEWER_RESUME_TYPE } from '../messaging/messages';
 import { PDF_FETCH_TIMEOUT_MS, PDF_MAX_BYTES } from '../shared/constants';
-import type { PdfViewerMode } from '../shared/types';
+import type { PdfViewerMode, ResumeTask } from '../shared/types';
 import { openPdfDocument } from './pdf/loader';
 import type { PdfDocumentLike, PdfPageLike } from './pdf/loader';
 import {
-  blankCanvas,
   cleanupPdfPage,
   extractPageTextThenCleanup,
   releaseOffscreenPage,
@@ -40,9 +38,11 @@ import {
 import {
   SCANNED_PAGE_OCR_BUDGET,
   canvasToOcrDataUrl,
+  hasScannedOcrSegments,
   imageHashFromDataUrl,
   scannedPageCacheText,
 } from './pdf/scannedOcr';
+import { PageTranslationQueue } from './pdf/pageTranslationQueue';
 
 /* --------------------------------- DOM handles -------------------------------- */
 
@@ -94,6 +94,7 @@ interface PageState {
   container: HTMLElement;
   canvas: HTMLCanvasElement;
   rendered: boolean;
+  rendering?: Promise<void>;
   workStarted: boolean;
   renderGen: number;
   busy: boolean;
@@ -114,14 +115,37 @@ let currentPage = 1;
 let maxConcurrentPages = 3;
 let skipHeadersFooters = true;
 const translateWork = new AbortController();
+const pendingOcr = new Set<string>();
 let scannedPageOcr = true;
 let layoutPreset: 'auto' | 'single' | 'columns' | 'table' = 'auto';
 let maxEdgePx = 4096;
 let ocrEngineId = 'llm-vision';
+let scannedOcrAvailable = true;
+let scannedOcrUnavailableReason: string | null = null;
 let scannedOcrCount = 0;
 let activeCount = 0;
 /** Set after chrome.tabs.getCurrent so resume broadcasts can filter this tab. */
 let viewerTabId: number | undefined;
+
+// Register before the first asynchronous operation, including the initial
+// fetch, page extraction and the optional in-flight table read.
+window.addEventListener('pagehide', () => {
+  translateWork.abort();
+  const doc = pdfDoc;
+  pdfDoc = null;
+  for (const p of pages) {
+    p.wanted = false;
+    releaseOffscreenPage(p);
+  }
+  candidates.clear();
+  if (doc) {
+    void sendRuntime({ type: 'cancel-translations' }).catch(() => undefined);
+    void doc.destroy().catch(() => undefined);
+  }
+  for (const requestId of pendingOcr) {
+    void sendRuntime({ type: 'ocr-cancel', requestId }).catch(() => undefined);
+  }
+}, { once: true });
 
 /* --------------------------------- bootstrap ---------------------------------- */
 
@@ -139,33 +163,46 @@ function sourceUrl(): string | null {
 async function fetchPdf(url: string): Promise<{ bytes: ArrayBuffer; etag: string | null; lastModified: string | null }> {
   const ac = new AbortController();
   const timer = window.setTimeout(() => ac.abort(), PDF_FETCH_TIMEOUT_MS);
-  let res: Response;
+  const cancel = () => ac.abort();
+  translateWork.signal.addEventListener('abort', cancel, { once: true });
   try {
-    res = await fetch(url, { credentials: 'omit', signal: ac.signal });
+    translateWork.signal.throwIfAborted();
+    const res = await fetch(url, { credentials: 'omit', signal: ac.signal });
+    if (!res.ok) throw new Error(`下载 PDF 失败（HTTP ${res.status}）`);
+    const type = res.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+    if (type && type !== 'application/pdf' && type !== 'application/octet-stream') {
+      throw new Error(`该地址返回的不是 PDF（Content-Type: ${type}）`);
+    }
+    const tooLarge = `PDF 超过大小上限（${PDF_MAX_BYTES} 字节）`;
+    if (Number(res.headers.get('content-length')) > PDF_MAX_BYTES) throw new Error(tooLarge);
+    if (!res.body) throw new Error('下载的 PDF 内容为空');
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > PDF_MAX_BYTES) throw new Error(tooLarge);
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (!size) throw new Error('下载的 PDF 内容为空');
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+    return { bytes: bytes.buffer, etag: res.headers.get('etag'), lastModified: res.headers.get('last-modified') };
+  } catch (error) {
+    if (ac.signal.aborted && !translateWork.signal.aborted) throw new Error('下载 PDF 超时');
+    throw error;
   } finally {
+    ac.abort();
     window.clearTimeout(timer);
+    translateWork.signal.removeEventListener('abort', cancel);
   }
-  if (!res.ok) {
-    throw new Error(`下载 PDF 失败（HTTP ${res.status}）`);
-  }
-  const contentType = res.headers.get('content-type') ?? '';
-  if (contentType !== '' && !contentType.includes('pdf') && !contentType.includes('octet-stream')) {
-    throw new Error(`该地址返回的不是 PDF（Content-Type: ${contentType}）`);
-  }
-  const declared = Number(res.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > PDF_MAX_BYTES) {
-    throw new Error(`PDF 超过大小上限（${PDF_MAX_BYTES} 字节）`);
-  }
-  const bytes = await res.arrayBuffer();
-  if (bytes.byteLength === 0) throw new Error('下载的 PDF 内容为空');
-  if (bytes.byteLength > PDF_MAX_BYTES) {
-    throw new Error(`PDF 超过大小上限（${PDF_MAX_BYTES} 字节）`);
-  }
-  return {
-    bytes,
-    etag: res.headers.get('etag'),
-    lastModified: res.headers.get('last-modified'),
-  };
 }
 
 /** Compute the header hash fallback fingerprint component. */
@@ -205,6 +242,8 @@ async function main(file?: File): Promise<void> {
   layoutPreset = settings.pdfViewer.layoutPreset ?? 'auto';
   maxEdgePx = settings.imageTranslate.maxEdgePx;
   ocrEngineId = settings.imageTranslate.engine;
+  scannedOcrAvailable = settings.imageTranslate.ocrAvailable;
+  scannedOcrUnavailableReason = settings.imageTranslate.ocrUnavailableReason ?? null;
   mode = settings.pdfViewer.defaultMode;
   modeSelect.value = mode;
 
@@ -225,6 +264,7 @@ async function main(file?: File): Promise<void> {
   // transfers (detaches) the ArrayBuffer into its worker.
   const hh = await headerHash(fetched.bytes);
   const byteLength = fetched.bytes.byteLength;
+  if (translateWork.signal.aborted) return;
   try {
     doc = await openPdfDocument(fetched.bytes);
   } catch (e) {
@@ -232,6 +272,10 @@ async function main(file?: File): Promise<void> {
     return;
   }
 
+  if (translateWork.signal.aborted) {
+    await doc.destroy();
+    return;
+  }
   fingerprint = chooseFingerprint(doc.fingerprints?.[0] ?? null, {
     etag: fetched.etag,
     lastModified: fetched.lastModified,
@@ -247,8 +291,6 @@ async function main(file?: File): Promise<void> {
   $<HTMLElement>('open-another').classList.remove('hidden');
   pageNumberEl.max = String(doc.numPages);
   $<HTMLElement>('page-total').textContent = `/ ${doc.numPages}`;
-  $<HTMLElement>('page-jump').classList.remove('hidden');
-  exportBtn.disabled = false;
 
   try {
     await buildPages(doc, metadata);
@@ -256,22 +298,20 @@ async function main(file?: File): Promise<void> {
     fatal(`读取 PDF 页面失败：${e instanceof Error ? e.message : String(e)}`);
     return;
   }
+  if (translateWork.signal.aborted) return;
+  // buildPages installs the submit handler after the first paint. Until then
+  // a native form submission would navigate away and discard the PDF URL.
+  $<HTMLFormElement>('page-jump').hidden = false;
+  exportBtn.disabled = false;
   docEl.setAttribute('aria-busy', 'false');
   updateProgress();
 
   try {
-    const pending = await sendRuntime({ type: 'get-inflight', tabId: viewerTabId });
-    if (pending.tasks.length > 0) void resumePdfInflight(pending.tasks);
+    await pullInflight();
   } catch {
     /* resume is best-effort */
   }
 
-  window.addEventListener('pagehide', () => {
-    translateWork.abort();
-    for (const p of pages) releaseOffscreenPage(p);
-    pdfDoc = null;
-    void doc.destroy().catch(() => undefined);
-  });
 }
 
 /* ------------------------------ extraction pass ------------------------------- */
@@ -280,13 +320,31 @@ let sample = new Map<number, Promise<ExtractedPage>>();
 let headerSignatures: Promise<Set<string>> = Promise.resolve(new Set());
 let bookmarks: ReturnType<typeof bookmarkSections> | undefined;
 const candidates = new Set<PageState>();
-const translating = new Set<PageState>();
+const translationQueue = new PageTranslationQueue<PageState, ParaState>(
+  () => maxConcurrentPages,
+  (request) => translatePage(request.page, request.includeOffscreen, request.subset),
+  () => scheduleVisible(),
+);
 
 async function extractPage(doc: PdfDocumentLike, index: number, layout = layoutPreset): Promise<ExtractedPage> {
   const pdfPage = await doc.getPage(index);
-  return extractPageTextThenCleanup(pdfPage, (items) =>
-    extractLines(items as TextItemLike[], clusterOptionsForPreset(layout)),
+  const viewport = pdfPage.getViewport({ scale: 1 });
+  const rotation = ((Math.round(pdfPage.rotate ?? viewport.rotation ?? 0) % 360) + 360) % 360;
+  // TextItem transforms use raw PDF units, before UserUnit and CropBox offsets.
+  const box = viewport.viewBox;
+  const pageWidth = box ? box[2] - box[0] : rotation % 180 === 0 ? viewport.width : viewport.height;
+  const pageHeight = box ? box[3] - box[1] : rotation % 180 === 0 ? viewport.height : viewport.width;
+  const extracted = await extractPageTextThenCleanup(pdfPage, (items) =>
+    extractLines(items as TextItemLike[], {
+      ...clusterOptionsForPreset(layout),
+      rotation,
+      pageWidth,
+      pageHeight,
+      pageLeft: box?.[0],
+      pageBottom: box?.[1],
+    }),
   );
+  return extracted;
 }
 
 async function loadParagraphs(page: PageState): Promise<void> {
@@ -296,7 +354,7 @@ async function loadParagraphs(page: PageState): Promise<void> {
     headerSignatures,
   ]);
   const cluster = clusterOptionsForPreset(page.layout ?? layoutPreset);
-  const { paragraphs, scanned } = pageParagraphs(raw, repeating, cluster);
+  const { paragraphs, scanned } = pageParagraphs(raw, repeating, cluster, skipHeadersFooters);
   page.lastLocalSection = paragraphs.at(-1)?.section;
   let inherited: string | undefined;
   if (paragraphs.length && !paragraphs[0].section) {
@@ -308,7 +366,7 @@ async function loadParagraphs(page: PageState): Promise<void> {
       else {
         try {
           const rawPrevious = await (sample.get(page.index - 1) ?? extractPage(pdfDoc, page.index - 1));
-          inherited = pageParagraphs(rawPrevious, repeating, cluster).paragraphs.at(-1)?.section;
+          inherited = pageParagraphs(rawPrevious, repeating, cluster, skipHeadersFooters).paragraphs.at(-1)?.section;
         } catch { /* a damaged previous page must not block this page */ }
       }
     }
@@ -334,6 +392,7 @@ async function buildPages(doc: PdfDocumentLike, metadata: Promise<void>): Promis
     }
     scheduleVisible();
   }, { rootMargin: '400px 0px' });
+  translateWork.signal.addEventListener('abort', () => io.disconnect(), { once: true });
 
   function appendShell(index: number, parent: HTMLElement): PageState {
     const container = document.createElement('section');
@@ -374,6 +433,7 @@ async function buildPages(doc: PdfDocumentLike, metadata: Promise<void>): Promis
   }
   try { await renderPage(first); } catch { /* extracted text can still be read */ }
   await metadata;
+  if (translateWork.signal.aborted) return;
   first.busy = false;
   candidates.add(first);
   scheduleVisible();
@@ -408,7 +468,7 @@ async function buildPages(doc: PdfDocumentLike, metadata: Promise<void>): Promis
   }
   let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(installGroups); });
   window.addEventListener('pagehide', () => {
-    cancelAnimationFrame(frame); io.disconnect(); groupObserver.disconnect();
+    cancelAnimationFrame(frame); groupObserver.disconnect();
   }, { once: true });
 
   $('page-jump').addEventListener('submit', (event) => {
@@ -469,23 +529,36 @@ function scheduleVisible(): void {
   }
   if (mode === 'original') return;
   const needingTranslation = [...candidates].filter((p) =>
-    p.wanted && p.workStarted && !translating.has(p) && p.paragraphs.some((para) => para.status === 'idle'));
+    p.wanted && p.workStarted && !translationQueue.isActive(p) && p.paragraphs.some((para) => para.status === 'idle'));
   needingTranslation.sort((a, b) => Math.abs(a.index - currentPage) - Math.abs(b.index - currentPage));
   for (const page of needingTranslation) {
-    if (translating.size >= maxConcurrentPages) break;
-    translating.add(page);
-    void translatePage(page).finally(() => { translating.delete(page); scheduleVisible(); });
+    enqueuePageTranslation(page, false, page.paragraphs.filter(p => p.status === 'idle'));
   }
+  drainTranslationQueue();
+}
+
+function enqueuePageTranslation(
+  page: PageState,
+  includeOffscreen = false,
+  subset?: ParaState[],
+): void {
+  translationQueue.enqueue(page, includeOffscreen, subset);
+}
+
+function drainTranslationQueue(): void {
+  translationQueue.drain();
 }
 
 async function workPage(page: PageState): Promise<void> {
+  if (!page.wanted || translateWork.signal.aborted) return;
+  const gen = page.renderGen;
   if (!page.rendered) {
     try { await renderPage(page); } catch {
       // Keep an extracted-text fallback and avoid repeated render attempts while visible.
-      page.rendered = true;
+      if (page.renderGen === gen) page.rendered = true;
     }
   }
-  if (!page.wanted || page.workStarted) return;
+  if (page.renderGen !== gen || !page.wanted || page.workStarted) return;
   await loadParagraphs(page);
   if (!page.wanted) return;
   page.workStarted = true;
@@ -494,12 +567,18 @@ async function workPage(page: PageState): Promise<void> {
   updateProgress();
 }
 
-async function renderPage(page: PageState): Promise<void> {
-  if (!pdfDoc) return;
-  const gen = page.renderGen;
+function renderPage(page: PageState): Promise<void> {
+  // The same canvas may also be requested by scanned-page OCR. A second
+  // pdf.js render must wait for the first task to settle, even after reentry.
+  return page.rendering ??= drawPage(page, page.renderGen).finally(() => { page.rendering = undefined; });
+}
+
+async function drawPage(page: PageState, gen: number): Promise<void> {
+  if (!pdfDoc || !page.wanted) return;
   const pdfPage = await pdfDoc.getPage(page.index);
-  page.pdfPage = pdfPage;
   try {
+    if (!page.wanted || gen !== page.renderGen) return;
+    page.pdfPage = pdfPage;
     const base = pdfPage.getViewport({ scale: 1 });
     const available = Math.max(docEl.clientWidth - 60, 320);
     const scale = Math.min(2.2, Math.max(0.6, available / base.width));
@@ -517,10 +596,7 @@ async function renderPage(page: PageState): Promise<void> {
     if (!ctx) throw new Error('无法初始化 PDF 画布');
     ctx.scale(dpr, dpr);
     await pdfPage.render({ canvasContext: ctx, viewport }).promise;
-    if (page.renderGen !== gen) {
-      blankCanvas(page.canvas);
-      return;
-    }
+    if (page.renderGen !== gen) return;
     page.rendered = true;
     if (page.loaded) placeSourceLinks(page);
   } finally {
@@ -534,12 +610,13 @@ async function renderPage(page: PageState): Promise<void> {
 const CHUNK = 8;
 
 async function translatePage(page: PageState, includeOffscreen = false, subset = page.paragraphs): Promise<void> {
+  if (translateWork.signal.aborted || (!includeOffscreen && (!page.wanted || mode === 'original'))) return;
   const paragraphs = page.paragraphs;
   if (page.scanned) {
     showScannedHint(page);
     return;
   }
-  const todo = subset.filter((p) => p.status === 'idle' || p.status === 'error');
+  const todo = subset.filter((p) => paragraphs.includes(p) && (p.status === 'idle' || p.status === 'error'));
   if (todo.length === 0) return;
   ensureParasDom(page);
   renderPageParas(page);
@@ -571,7 +648,7 @@ async function translatePage(page: PageState, includeOffscreen = false, subset =
         domain: 'pdf-viewer',
         tabId: viewerTabId,
       });
-      if (page.paragraphs !== paragraphs) return;
+      if (translateWork.signal.aborted || page.paragraphs !== paragraphs) return;
       ready.forEach((para, index) => {
         if (para.requestVersion !== versions[index]) return;
         const key = pdfParagraphKey(page.index, page.paragraphs.indexOf(para));
@@ -585,7 +662,7 @@ async function translatePage(page: PageState, includeOffscreen = false, subset =
         }
       });
     } catch (e) {
-      if (page.paragraphs !== paragraphs) return;
+      if (translateWork.signal.aborted || page.paragraphs !== paragraphs) return;
       const message = e instanceof Error ? e.message : String(e);
       ready.forEach((para, index) => {
         if (para.requestVersion !== versions[index]) return;
@@ -601,7 +678,9 @@ async function translatePage(page: PageState, includeOffscreen = false, subset =
           const missed = ready.filter((p, index) =>
             p.requestVersion === versions[index] && p.status === 'error' && !p.replayedAfterDisconnect);
           for (const p of missed) { p.replayedAfterDisconnect = true; p.status = 'idle'; }
-          if (missed.length) void translatePage(page, true, missed);
+          if (missed.length) {
+            scheduleVisible();
+          }
         }, 800);
       }
     }
@@ -610,21 +689,28 @@ async function translatePage(page: PageState, includeOffscreen = false, subset =
   }
 }
 
-async function resumePdfInflight(tasks: Array<{ key: string; textHash: string }>): Promise<boolean> {
-  if (tasks.length === 0 || pages.length === 0 || fingerprint === '') return false;
+function resumePdfInflight(tasks: ResumeTask[]): ResumeTask[] {
+  if (translateWork.signal.aborted || tasks.length === 0 || pages.length === 0 || fingerprint === '') return [];
   const hits = matchPdfResumeTasks(pages, tasks, fingerprint);
-  if (hits.length === 0) return false;
-  const pageSet = new Set<PageState>();
+  if (hits.length === 0) return [];
   for (const hit of hits) {
     hit.para.status = 'idle';
     hit.para.error = null;
-    pageSet.add(hit.page as PageState);
   }
-  for (const page of pageSet) {
-    page.workStarted = true;
-    void translatePage(page, true);
+  // Only the matches become idle. Leave unrelated errors for explicit retry;
+  // offscreen matches are picked up on the next visibility notification.
+  scheduleVisible();
+  return hits.map(hit => hit.task);
+}
+
+async function pullInflight(): Promise<boolean> {
+  const pending = await sendRuntime({ type: 'get-inflight', tabId: viewerTabId });
+  const accepted = resumePdfInflight(pending.tasks);
+  const acceptedTasks = accepted.filter(task => task.recordId);
+  if (acceptedTasks.length) {
+    await sendRuntime({ type: 'ack-inflight', tabId: viewerTabId, acceptedTasks });
   }
-  return true;
+  return accepted.length > 0;
 }
 
 let inflightPullScheduled = false;
@@ -635,12 +721,9 @@ function scheduleInflightPull(): void {
     try {
       for (let i = 0; i < 10; i++) {
         await new Promise((r) => setTimeout(r, 500));
+        if (translateWork.signal.aborted) return;
         try {
-          const pending = await sendRuntime({ type: 'get-inflight', tabId: viewerTabId });
-          if (pending.tasks.length > 0) {
-            await resumePdfInflight(pending.tasks);
-            return;
-          }
+          if (await pullInflight()) return;
         } catch {
           /* SW still down */
         }
@@ -653,12 +736,11 @@ function scheduleInflightPull(): void {
 
 chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
   if (!message || typeof message !== 'object') return;
-  const msg = message as { type?: string; tabId?: number; tasks?: Array<{ key: string; textHash: string }> };
-  if (msg.type !== VIEWER_RESUME_TYPE) return;
-  if (viewerTabId !== undefined && msg.tabId !== undefined && viewerTabId !== msg.tabId) {
-    return;
-  }
-  void resumePdfInflight(msg.tasks ?? []).then((accepted) => sendResponse({ ok: accepted }));
+  const msg = message as { type?: string; tabId?: number; tasks?: ResumeTask[] };
+  if (msg.type !== VIEWER_RESUME_TYPE || !protocolVersionOk(msg)) return;
+  if (msg.tabId !== undefined && viewerTabId !== msg.tabId) return;
+  const acceptedTasks = resumePdfInflight(msg.tasks ?? []);
+  sendResponse({ ok: acceptedTasks.length > 0, acceptedTasks });
   return true;
 });
 
@@ -757,10 +839,12 @@ function showScannedHint(page: PageState): void {
   const hint = document.createElement('div');
   hint.className = 'scanned-hint';
   const text = document.createElement('div');
-  text.textContent =
-    '此页没有文本层（可能是扫描图片）。点击「识别本页」将该页渲染为图片后走当前 OCR 引擎。';
+  const canRecognize = scannedPageOcr && scannedOcrAvailable;
+  text.textContent = canRecognize
+    ? '此页没有文本层（可能是扫描图片）。点击「识别本页」将该页渲染为图片后走当前 OCR 引擎。'
+    : `此页没有文本层（可能是扫描图片）。${scannedOcrUnavailableReason ?? '扫描页识别已在设置中关闭。'}`;
   hint.appendChild(text);
-  if (scannedPageOcr) {
+  if (canRecognize) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'ocr-page-btn';
@@ -786,20 +870,39 @@ async function recognizeScannedPage(
   }
   btn.disabled = true;
   btn.textContent = '识别中…';
+  const requestId = `pdfocr-${page.index}-${Date.now()}`;
   try {
     if (!page.rendered || page.canvas.width === 0) await renderPage(page);
+    if (translateWork.signal.aborted || !page.wanted || !page.rendered) throw new Error('页面已离开视口，请重试');
     const dataUrl = canvasToOcrDataUrl(page.canvas, maxEdgePx);
     const imageHash = imageHashFromDataUrl(dataUrl);
     const cacheIdentity = scannedPageCacheText(fingerprint, page.index, imageHash, ocrEngineId);
-    const requestId = `pdfocr-${page.index}-${Date.now()}`;
+    pendingOcr.add(requestId);
     const res = await sendRuntime({
       type: 'ocr-request',
       requestId,
       url: dataUrl,
       cacheIdentity,
     });
+    if (translateWork.signal.aborted) return;
     if (!res?.ok) {
       throw new Error(res && 'error' in res ? res.error : '识别失败');
+    }
+    if (!hasScannedOcrSegments(res.segments)) {
+      page.scanned = true;
+      page.paragraphs = [];
+      page.container.querySelector('.paras')?.remove();
+      let empty = hint.querySelector('.ocr-page-empty') as HTMLElement | null;
+      if (!empty) {
+        empty = document.createElement('div');
+        empty.className = 'ocr-page-empty';
+        hint.appendChild(empty);
+      }
+      empty.textContent = '未发现文字，仍可重试识别。';
+      btn.disabled = false;
+      btn.textContent = '重新识别';
+      updateProgress();
+      return;
     }
     scannedOcrCount += 1;
     page.paragraphs = res.segments.map((seg) => ({
@@ -824,6 +927,8 @@ async function recognizeScannedPage(
     errEl.textContent = `识别失败：${message}`;
     btn.disabled = false;
     btn.textContent = '识别本页';
+  } finally {
+    pendingOcr.delete(requestId);
   }
 }
 
@@ -863,7 +968,8 @@ function renderPageParas(page: PageState): void {
     }
     assignPdfDstRetryClick(dst, para.status, () => {
       para.status = 'idle';
-      void translatePage(page);
+      enqueuePageTranslation(page, false, [para]);
+      drainTranslationQueue();
     });
   }
 }
@@ -975,9 +1081,10 @@ modeSelect.addEventListener('change', () => {
 retryBtn.addEventListener('click', () => {
   for (const page of pages) {
     if (page.paragraphs.some((p) => p.status === 'error')) {
-      void translatePage(page, true);
+      enqueuePageTranslation(page, true);
     }
   }
+  drainTranslationQueue();
 });
 
 let scrollFrame = 0;

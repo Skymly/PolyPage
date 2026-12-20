@@ -8,11 +8,15 @@
  * long as workerSrc points at a readable file (spec 3.0 §13 mitigation).
  */
 
+import './compat.mjs';
+
 /** Structural typing keeps us independent of pdf.js's own d.ts. */
 export interface PdfPageLike {
   pageNumber: number;
+  /** Page rotation in degrees, as reported by pdf.js. */
+  rotate?: number;
   getViewport(params: { scale: number }): {
-    width: number; height: number;
+    width: number; height: number; rotation?: number; viewBox?: number[];
     convertToViewportRectangle(box: [number, number, number, number]): number[];
   };
   render(params: {
@@ -43,10 +47,31 @@ export interface PdfOutlineEntry {
 
 interface PdfJsModule {
   GlobalWorkerOptions: { workerSrc: string };
-  getDocument(params: { data: ArrayBuffer | Uint8Array }): { promise: Promise<PdfDocumentLike> };
+  getDocument(params: PdfDocumentOptions): { promise: Promise<PdfDocumentLike> };
+}
+
+export interface PdfDocumentOptions {
+  data: ArrayBuffer | Uint8Array;
+  cMapUrl: string;
+  cMapPacked: boolean;
+  standardFontDataUrl: string;
 }
 
 let pdfjsPromise: Promise<PdfJsModule> | null = null;
+
+/** Build offline font resources for the packaged pdf.js distribution. */
+export function pdfDocumentOptions(
+  data: ArrayBuffer | Uint8Array,
+  vendorUrl: string,
+): PdfDocumentOptions {
+  const base = vendorUrl.endsWith('/') ? vendorUrl : `${vendorUrl}/`;
+  return {
+    data,
+    cMapUrl: `${base}cmaps/`,
+    cMapPacked: true,
+    standardFontDataUrl: `${base}standard_fonts/`,
+  };
+}
 
 /** Lazily import the locally packaged pdf.js module. */
 export function loadPdfJs(): Promise<PdfJsModule> {
@@ -54,7 +79,7 @@ export function loadPdfJs(): Promise<PdfJsModule> {
     const url = chrome.runtime.getURL('vendor/pdf.min.mjs');
     pdfjsPromise = import(/* @vite-ignore */ url).then((mod) => {
       const pdfjs = mod as unknown as PdfJsModule;
-      pdfjs.GlobalWorkerOptions.workerSrc = chrome.runtime.getURL('vendor/pdf.worker.min.mjs');
+      pdfjs.GlobalWorkerOptions.workerSrc = chrome.runtime.getURL('viewer/pdf-worker.mjs');
       return pdfjs;
     });
   }
@@ -64,5 +89,5 @@ export function loadPdfJs(): Promise<PdfJsModule> {
 /** Open a document from raw bytes. */
 export async function openPdfDocument(data: ArrayBuffer): Promise<PdfDocumentLike> {
   const pdfjs = await loadPdfJs();
-  return pdfjs.getDocument({ data }).promise;
+  return pdfjs.getDocument(pdfDocumentOptions(data, chrome.runtime.getURL('vendor'))).promise;
 }

@@ -56,8 +56,7 @@ html, body { margin: 0; padding: 0; background: #525659; font-family: system-ui,
   background: #1f2430; color: #f3f4f6; font-size: 12.5px; line-height: 1.6;
   border-radius: 6px; box-shadow: 0 6px 18px rgba(0,0,0,.3);
   pointer-events: none; white-space: pre-wrap; word-break: break-word;
-}
-#toolbar { flex-wrap: wrap; gap: 6px 10px; }
+}#toolbar { flex-wrap: wrap; gap: 6px 10px; }
 #toolbar .title { max-width: 18em; }
 #toolbar a, .file-picker { color: #e7e9ee; text-decoration: underline; cursor: pointer; }
 .file-picker { position: relative; padding: 5px; }

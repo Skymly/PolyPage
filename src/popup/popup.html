@@ -54,6 +54,7 @@
           <button id="btn-export-srt" class="btn btn-small hidden" title="导出当前媒体已翻译的字幕。自绘字幕使用实际观看期间的播放时间。">导出已译字幕 (.srt)</button>
           <span id="srt-status" role="status"></span>
           <button id="btn-transcribe" class="btn btn-small hidden">转写并翻译</button>
+          <button id="btn-replay-asr" class="btn btn-small hidden">回放转写字幕</button>
         </div>
         <div id="media-hint" class="info-hints hidden"></div>
       </section>
@@ -66,7 +67,8 @@
         <div class="info-row hidden" id="row-frames"><span>页面框架</span><b id="info-frames">—</b></div>
         <div class="info-row hidden" id="row-actual"><span>实际提供方</span><b id="info-actual">—</b></div>
         <div id="info-hints" class="info-hints hidden"></div>
-        <div id="info-error" class="info-error hidden"></div>
+        <div id="info-error" role="status" class="info-error hidden"></div>
+        <button id="dismiss-notice" class="btn btn-small hidden">关闭操作提示</button>
       </section>
     </main>
 

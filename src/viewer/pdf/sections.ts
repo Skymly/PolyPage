@@ -10,7 +10,8 @@ export function sampleHeaders(count: number, load: (index: number) => Promise<Ex
     pages.set(index, load(index).catch((err: unknown) => { pages.delete(index); throw err; }));
   }
   const signatures = Promise.allSettled(pages.values()).then((results) =>
-    collectRepeatingLines(results.flatMap((r) => r.status === 'fulfilled' ? [r.value.lines] : [])));
+    collectRepeatingLines(results.flatMap((r) =>
+      r.status === 'fulfilled' ? [{ lines: r.value.lines, pageHeight: r.value.pageHeight }] : [])));
   return { pages, signatures };
 }
 
@@ -41,8 +42,9 @@ export async function bookmarkSections(doc: PdfDocumentLike): Promise<Array<{ pa
 
 export function pageParagraphs(
   { lines, pageHeight }: ExtractedPage, headerFooterSet: Set<string>, cluster: ClusterOptions,
+  skipHeadersFooters = true,
 ) {
-  const { paragraphs, scanned } = clusterPageFromLines(lines, { headerFooterSet, cluster, pageHeight });
+  const { paragraphs, scanned } = clusterPageFromLines(lines, { headerFooterSet, cluster, pageHeight, skipHeadersFooters });
   const sizes = lines.map((l) => l.fontSize).sort((a, b) => a - b);
   const bodySize = sizes[Math.floor(sizes.length / 2)] ?? 0;
   let section: string | undefined;

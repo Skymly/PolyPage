@@ -10,6 +10,11 @@ import { hashText } from '../../shared/utils';
 
 export const SCANNED_PAGE_OCR_BUDGET = 20;
 
+/** Empty OCR is a successful request with no discovered text, not a text page. */
+export function hasScannedOcrSegments(segments: readonly unknown[]): boolean {
+  return segments.length > 0;
+}
+
 export function scannedPageCacheText(
   fingerprint: string,
   page: number,

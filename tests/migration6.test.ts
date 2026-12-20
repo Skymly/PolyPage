@@ -1,80 +1,19 @@
 /**
  * Schema v6 migration tests (spec 4.2 §9.3, §12.1):
  *  - v5 -> v6 migration only adds defaults and never clears existing fields;
- *  - v6 settings remain readable by 4.1-style normalization (unknown fields
- *    ignored) — the same backwards-compat guarantee 4.1 gave 4.0.
+ *  - scripts/check-settings-41.mjs separately checks the original reader.
  */
 import { describe, expect, it } from 'vitest';
 import { normalizeSettings } from '../src/storage/settings';
+import historicalV5 from './fixtures/settings-v5.json';
 
 const v5Settings = {
-  schemaVersion: 5,
-  activeProviderId: 'my-openai',
-  providers: [
-    {
-      id: 'my-openai',
-      name: 'My LLM',
-      type: 'openai-compatible',
-      baseUrl: 'https://api.openai.com/v1',
-      apiKey: 'sk-test-420',
-      model: 'gpt-4o-mini',
-      sourceLanguage: 'auto',
-      targetLanguage: '简体中文',
-      timeoutMs: 45000,
-      maxBatchItems: 6,
-      maxBatchChars: 4000,
-      systemPrompt: 'translate',
-      userPromptTemplate: '{{text}}',
-      temperature: 0.4,
-      maxTokens: 2048,
-      headers: { 'X-Five': '5' },
-      enabled: true,
-    },
+  ...historicalV5,
+  siteRules: [
+    { id:'user-rule', match:['example.com','*.example.org'], minTextLength:9, enabled:true,
+      includeSelectors:['article','.copy'], excludeSelectors:['aside'], subtitleSelectors:['.captions'], viewportOnly:true },
+    { id:'off', match:['off.example.org'], enabled:false, minTextLength:17, excludeSelectors:['.banner'] },
   ],
-  defaultDisplayMode: 'inline',
-  autoTranslate: true,
-  blacklist: ['mail.example.com'],
-  defaultSourceLanguage: 'auto',
-  defaultTargetLanguage: '简体中文',
-  cacheEnabled: true,
-  minTextLength: 7,
-  glossary: [{ source: 'model', target: '模型' }],
-  glossaryVersion: 2,
-  siteRules: [{ id: 'user-rule', match: ['example.com'], minTextLength: 9, enabled: true }],
-  failoverChain: [],
-  selectionTranslate: 'alt',
-  inlineBudget: 250,
-  viewportBudget: 600,
-  pdfViewer: {
-    enabled: true,
-    defaultMode: 'translated_hover_original',
-    skipHeadersFooters: false,
-    maxConcurrentPages: 5,
-    autoOpen: true,
-    scannedPageOcr: false,
-    layoutPreset: 'columns',
-  },
-  imageTranslate: {
-    enabled: true,
-    trigger: 'contextMenu',
-    engine: 'tesseract-wasm',
-    maxEdgePx: 2048,
-    tessLangs: ['eng', 'chi_sim'],
-  },
-  subtitles: {
-    enabled: true,
-    bilingual: 'dst',
-    fontSizePct: 120,
-    swapSrcDst: true,
-    background: 'rgba(0,0,0,.85)',
-    position: 'top',
-  },
-  languageDetection: 'off',
-  selectionSpeak: false,
-  asr: { enabled: false, maxSeconds: 30, maxUploadMb: 8, confirmFull: false, streaming: true },
-  translationMemory: { enabled: true, maxEntries: 2000 },
-  ocrPacks: { extraLangs: ['fra'] },
-  imageOverlay: { enabled: true },
 };
 
 describe('v5 -> v6 migration', () => {
@@ -117,7 +56,12 @@ describe('v6 is additive over v5 (M-93)', () => {
     const v6 = normalizeSettings(v5Settings);
     const { schemaVersion: _ignored, siteRules, ...seed } = v5Settings;
     expect(v6).toMatchObject(seed);
-    expect(v6.siteRules.some((rule) => rule.id === 'user-rule')).toBe(true);
+    const users = v6.siteRules.filter(r => !r.id.startsWith('builtin-'));
+    expect(users).toEqual(siteRules);
+    for (const corruption of [{enabled:false},{minTextLength:12},{match:['other.test']},{includeSelectors:['p']},
+      {excludeSelectors:[]},{subtitleSelectors:[]},{viewportOnly:false}]) {
+      expect([{...users[0],...corruption},...users.slice(1)]).not.toEqual(siteRules);
+    }
     expect(v6.schemaVersion).toBe(6);
     expect(v6.outputSanitize).toEqual({
       enabled: true,

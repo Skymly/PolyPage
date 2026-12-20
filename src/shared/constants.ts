@@ -202,6 +202,7 @@ export function defaultProvider(): ProviderConfig {
     baseUrl: DEFAULT_BASE_URLS['openai-compatible'],
     apiKey: '',
     model: 'gpt-4o-mini',
+    transcriptionModel: 'whisper-1',
     sourceLanguage: '',
     targetLanguage: '',
     timeoutMs: 60000,

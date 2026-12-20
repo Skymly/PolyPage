@@ -3,7 +3,7 @@
  * Wraps the pure matching logic from shared/siteRules with hostname access.
  */
 import { matchRulesForHost, mergeEffectiveRules } from '../shared/siteRules';
-export { hostnameFromUrl, resolveBlacklistHost } from '../shared/siteRules';
+export { hostBlacklisted, hostnameFromUrl, resolveBlacklistHost } from '../shared/siteRules';
 import type { EffectiveRule, SiteRule } from '../shared/types';
 
 /** Resolve the effective rule for a hostname (enabled rules only). */
@@ -20,15 +20,6 @@ export function effectiveRuleForHost(hostname: string, rules: SiteRule[]): Effec
  * must use resolveBlacklistHost(topLevelHostname(), tabHostname) so an
  * empty top host still matches the tab URL (M-51).
  */
-export function hostBlacklisted(hostname: string, blacklist: string[]): boolean {
-  const host = hostname.toLowerCase();
-  return blacklist.some((entry) => {
-    const domain = entry.trim().toLowerCase();
-    if (domain === '') return false;
-    return host === domain || host.endsWith(`.${domain}`);
-  });
-}
-
 /** Best-effort top-level hostname for blacklist purposes inside frames. */
 export function topLevelHostname(): string {
   try {

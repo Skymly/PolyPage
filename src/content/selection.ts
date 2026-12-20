@@ -72,10 +72,10 @@ export class SelectionTranslator {
     null;
   private lastPanelPos: { x: number; y: number } | null = null;
   private speakEnabled = false;
-  private targetLanguage: string | null = null;
   private streamingTarget: string | null = null;
   private panelStatus: PanelStatus = 'pending';
   private request: AbortController | null = null;
+  private started = false;
 
   setMode(mode: SelectionTranslateMode): void {
     this.mode = mode;
@@ -93,6 +93,8 @@ export class SelectionTranslator {
   }
 
   start(): void {
+    if (this.started) return;
+    this.started = true;
     document.addEventListener('mouseup', this.onMouseUp, true);
     document.addEventListener('keyup', this.onKeyUp, true);
     document.addEventListener('mousedown', this.onMouseDown, true);
@@ -103,6 +105,7 @@ export class SelectionTranslator {
 
   destroy(): void {
     this.cancelTranslation();
+    this.started = false;
     document.removeEventListener('mouseup', this.onMouseUp, true);
     document.removeEventListener('keyup', this.onKeyUp, true);
     document.removeEventListener('mousedown', this.onMouseDown, true);
@@ -153,6 +156,7 @@ export class SelectionTranslator {
 
   /** Context menu / command entry: translate whatever is selected now. */
   translateCurrentSelection(): boolean {
+    if (this.mode === 'off') return false;
     const text = this.readSelection();
     if (!text) return false;
     this.currentSelectionText = text;
@@ -168,6 +172,7 @@ export class SelectionTranslator {
    * last result panel.
    */
   repeatLast(): boolean {
+    if (this.mode === 'off') return false;
     const text = this.readSelection();
     if (text) return this.translateCurrentSelection();
     if (!this.lastResult) return false;
@@ -179,7 +184,6 @@ export class SelectionTranslator {
       this.host!.style.transform = `translate(${Math.round(window.innerWidth / 2 - 160)}px, 90px)`;
     }
     this.currentSelectionText = this.lastResult.source;
-    this.targetLanguage = this.lastResult.language;
     this.showPanel(this.lastResult.translated, 'done');
     return true;
   }
@@ -262,24 +266,29 @@ export class SelectionTranslator {
       e.stopPropagation();
       // Alt+click speaks the original text (spec 3.0 §8.3 item 1).
       const useOriginal = e.altKey;
-      const text = useOriginal ? this.currentSelectionText : (textEl.textContent ?? '');
-      if (useOriginal || (!e.altKey && !textEl.classList.contains('error'))) {
-        this.speak(text, useOriginal ? null : this.targetLanguage);
-      }
+      const result = this.lastResult;
+      if (this.panelStatus !== 'done' || !result) return;
+      this.speak(useOriginal ? result.source : result.translated, useOriginal ? null : result.language);
     });
     markBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      const translated = textEl.textContent ?? '';
-      if (this.panelStatus !== 'done' || translated === '') return;
+      const result = this.lastResult;
+      if (this.panelStatus !== 'done' || !result || markBtn.disabled) return;
+      markBtn.disabled = true;
       void sendRuntime({
         type: 'mark-feedback',
-        source: this.currentSelectionText,
-        translation: translated,
+        source: result.source,
+        translation: result.translated,
         pageUrl: location.href,
         where: 'selection',
-      }).then(() => {
+      }).then(res => {
+        if (!res?.ok) throw new Error('保存失败');
+        if (this.lastResult !== result || this.panelStatus !== 'done') return;
         markBtn.textContent = '已标记 ✓';
-        window.setTimeout(() => (markBtn.textContent = '标记坏句'), 1200);
+      }).catch(() => {
+        if (this.lastResult !== result || this.panelStatus !== 'done') return;
+        markBtn.textContent = '保存失败，重试';
+        markBtn.disabled = false;
       });
     });
 
@@ -323,6 +332,7 @@ export class SelectionTranslator {
     this.textEl.textContent = text;
     this.textEl.classList.toggle('error', status === 'error');
     if (this.markBtn) {
+      this.markBtn.textContent = '标记坏句';
       this.markBtn.style.display = status === 'error' ? 'none' : '';
       this.markBtn.disabled = status !== 'done';
     }
@@ -378,7 +388,6 @@ export class SelectionTranslator {
     try {
       const result = await this.requestTranslation(text, request.signal);
       if (request.signal.aborted) return;
-      this.targetLanguage = result.language;
       this.lastResult = { source: text, ...result };
       this.showPanel(result.translated, 'done');
     } catch (e) {
@@ -401,7 +410,7 @@ export class SelectionTranslator {
       const { results, errors } = await defaultRuntimeTranslateItems([{ key, text }], {
         signal,
         onDelta: (deltaKey, delta) => {
-          if (deltaKey !== key || !this.textEl) return;
+          if (signal.aborted || deltaKey !== key || !this.textEl) return;
           partial += delta;
           this.textEl.textContent = partial;
         },

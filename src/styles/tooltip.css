@@ -7,8 +7,9 @@
   border-radius: 10px;
   padding: 10px 14px;
   max-width: min(420px, calc(100vw - 24px));
-  max-height: 260px;
+  max-height: min(260px, calc(100vh - 44px));
   overflow-y: auto;
+  overscroll-behavior: contain;
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
   white-space: pre-wrap;
   word-break: break-word;

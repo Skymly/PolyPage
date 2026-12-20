@@ -56,7 +56,7 @@ function climb(node: Node): Element | null {
   return null;
 }
 
-function isSkippedSubtreeRoot(el: Element): boolean {
+export function isSkippedSubtreeRoot(el: Element): boolean {
   if (SKIP_TAGS.has(el.tagName)) return true;
   if (el instanceof HTMLElement && el.isContentEditable) return true;
   if (el.classList?.contains(BILINGUAL_CLASS)) return true;
@@ -70,7 +70,28 @@ function isSkippedSubtreeRoot(el: Element): boolean {
   return false;
 }
 
-function insideSkippedSubtree(el: Element): boolean {
+/** Hidden attributes and CSS that suppress a whole source subtree. */
+export function isExplicitlyHiddenSubtreeRoot(el: Element): boolean {
+  if (el.getAttribute('aria-hidden') === 'true') return true;
+  if (el instanceof HTMLElement && el.hidden) return true;
+  try {
+    const style = getComputedStyle(el);
+    return style.display === 'none' || style.visibility === 'hidden';
+  } catch {
+    return false;
+  }
+}
+
+/** Rules that remove an element and all of its descendants from source text. */
+export function isExcludedSubtree(el: Element, excludeSelectors: string[] = []): boolean {
+  return (
+    isSkippedSubtreeRoot(el) ||
+    isExplicitlyHiddenSubtreeRoot(el) ||
+    excludeSelectors.some((selector) => elementMatchesWithin(el, selector))
+  );
+}
+
+export function insideSkippedSubtree(el: Element): boolean {
   let node: Element | null = el;
   while (node) {
     if (isSkippedSubtreeRoot(node)) return true;
@@ -146,11 +167,14 @@ export function isInsertedOwnElement(el: Element): boolean {
 }
 
 /** Original label text, ignoring inserted translation chrome and skip-tag subtrees. */
-export function sourceTextOf(el: HTMLElement): string {
+export function sourceTextOf(el: HTMLElement, excludeSelectors: string[] = []): string {
   const parts: string[] = [];
   const walk = (node: Node): void => {
     if (node instanceof Element) {
-      if (isTranslationTextChrome(node) || isSkippedSubtreeRoot(node)) return;
+      if (
+        isTranslationTextChrome(node) ||
+        isExcludedSubtree(node, excludeSelectors)
+      ) return;
     }
     if (node.nodeType === Node.TEXT_NODE) {
       parts.push(node.textContent ?? '');
@@ -165,15 +189,15 @@ export function sourceTextOf(el: HTMLElement): string {
 /** A container (div/article/section...) is skipped when it has candidate
  *  descendants carrying their own text — those descendants are translated
  *  instead, which avoids duplicated or nested translations. */
-function hasCandidateDescendantWithText(el: Element): boolean {
+function hasCandidateDescendantWithText(el: Element, excludeSelectors: string[]): boolean {
   const descendants = deepQuerySelectorAll(el, CANDIDATE_SELECTOR);
   for (const d of descendants) {
-    if (sourceTextOf(d as HTMLElement).length > 0) return true;
+    if (sourceTextOf(d as HTMLElement, excludeSelectors).length > 0) return true;
   }
   return false;
 }
 
-const CONTAINER_TAGS = new Set(['DIV', 'ARTICLE', 'SECTION', 'LI']);
+const CONTAINER_TAGS = new Set(['DIV', 'ARTICLE', 'SECTION', 'LI', 'BLOCKQUOTE', 'TD', 'TH']);
 
 export interface ScanOptions {
   minTextLength: number;
@@ -202,8 +226,8 @@ export function scanTranslatableNodesWithRule(root: ParentNode, options: ScanOpt
   for (const node of candidates) {
     const el = node as HTMLElement;
     if (!isReadableRegion(el, rule)) continue;
-    if (CONTAINER_TAGS.has(el.tagName) && hasCandidateDescendantWithText(el)) continue;
-    const text = sourceTextOf(el);
+    if (CONTAINER_TAGS.has(el.tagName) && hasCandidateDescendantWithText(el, rule?.excludeSelectors ?? [])) continue;
+    const text = sourceTextOf(el, rule?.excludeSelectors ?? []);
     const minLen = isMenuChrome(el) ? Math.min(options.minTextLength, NAV_MIN_TEXT_LENGTH) : options.minTextLength;
     if (filterText(text, minLen).skip) continue;
     found.push(el);

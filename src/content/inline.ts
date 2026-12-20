@@ -9,6 +9,7 @@
  * saved originalNodes.
  */
 import { BILINGUAL_CLASS, INLINE_DST_CLASS, INLINE_SRC_CLASS, NAV_TRANSLATION_CLASS } from '../shared/constants';
+import { isExcludedSubtree, isHidden } from './scanner';
 
 export interface InlineSegment {
   /** Translation task key (entryId:sN). */
@@ -37,13 +38,15 @@ function nearestBlockAncestor(node: Node): Element | null {
 const SKIP_INLINE_SUBTREE = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA']);
 
 /** Collect all text nodes under a root (manual descent; shadow-safe). */
-function collectTextNodes(root: Node, out: Text[]): void {
+function collectTextNodes(root: Node, out: Text[], excludeSelectors: string[]): void {
   for (const child of Array.from(root.childNodes)) {
     if (child.nodeType === Node.TEXT_NODE) {
       out.push(child as Text);
     } else if (child.nodeType === Node.ELEMENT_NODE) {
       const el = child as Element;
       if (SKIP_INLINE_SUBTREE.has(el.tagName)) continue;
+      if (isExcludedSubtree(el, excludeSelectors)) continue;
+      if (el instanceof HTMLElement && isHidden(el)) continue;
       // Skip our own rendered spans and bilingual/nav chrome on rescans.
       if (
         el.classList?.contains(INLINE_SRC_CLASS) ||
@@ -53,7 +56,7 @@ function collectTextNodes(root: Node, out: Text[]): void {
       ) {
         continue;
       }
-      collectTextNodes(el, out);
+      collectTextNodes(el, out, excludeSelectors);
     }
   }
 }
@@ -65,10 +68,15 @@ function collectTextNodes(root: Node, out: Text[]): void {
  * spec 2.0 §7.2 item 3). Text nodes inside nested block elements form
  * their own segments.
  */
-export function collectInlineSegments(root: HTMLElement, entryId: string): InlineSegment[] {
+export function collectInlineSegments(
+  root: HTMLElement,
+  entryId: string,
+  excludeSelectors: string[] = [],
+): InlineSegment[] {
+  if (isExcludedSubtree(root, excludeSelectors)) return [];
   const segments: InlineSegment[] = [];
   const all: Text[] = [];
-  collectTextNodes(root, all);
+  collectTextNodes(root, all, excludeSelectors);
   const textNodes = all.filter((node) => {
     if ((node.nodeValue ?? '').trim() === '') return false;
     if (!node.parentElement) return false;
@@ -140,8 +148,12 @@ export interface InlineBudgetPlan {
  * not fit the remaining budget degrades to paragraph-level bilingual. Zero
  * segment entries always degrade (without counting as "over budget").
  */
-export function allocateInlineBudget(segmentCounts: number[], budget: number): InlineBudgetPlan {
-  let remaining = budget;
+export function allocateInlineBudget(
+  segmentCounts: number[],
+  budget: number,
+  alreadyUsed = 0,
+): InlineBudgetPlan {
+  let remaining = Math.max(0, budget - alreadyUsed);
   let downgraded = false;
   const accepted = segmentCounts.map((count) => {
     if (count > 0 && count <= remaining) {

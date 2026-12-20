@@ -3,7 +3,7 @@
  *
  * - Rendered inside a Shadow DOM host appended to <html>, so page CSS never
  *   touches it and its content never enters the page DOM (spec §7.4.3/13).
- * - pointer-events: none — it can never block or steal the mouse.
+ * - Only overflowing content accepts pointer input for scrolling.
  * - Hides on scroll/resize, delayed hide on mouse-out to avoid flicker.
  */
 import tooltipCss from '../styles/tooltip.css?raw';
@@ -35,6 +35,8 @@ export class Tooltip {
     style.textContent = tooltipCss;
     const box = document.createElement('div');
     box.className = 'wt-tooltip';
+    box.addEventListener('mouseenter', () => this.cancelHide());
+    box.addEventListener('mouseleave', () => this.hide());
     shadow.appendChild(style);
     shadow.appendChild(box);
     document.documentElement.appendChild(host);
@@ -44,20 +46,19 @@ export class Tooltip {
     window.addEventListener('resize', this.onViewportChange);
   }
 
-  private onViewportChange = (): void => {
+  private onViewportChange = (event: Event): void => {
+    if (event.target === this.box || event.target === this.host) return;
     this.hideNow();
   };
 
   show(target: Element, text: string, state: TooltipState): void {
     this.ensureHost();
     const box = this.box!;
-    if (this.hideTimer !== null) {
-      clearTimeout(this.hideTimer);
-      this.hideTimer = null;
-    }
+    this.cancelHide();
+    if (this.current !== target) box.scrollTop = 0;
     box.classList.remove('wt-tooltip--loading', 'wt-tooltip--error');
     if (state === 'loading') {
-      box.textContent = LOADING_TEXT;
+      box.textContent = text || LOADING_TEXT;
       box.classList.add('wt-tooltip--loading');
     } else if (state === 'error') {
       box.textContent = `翻译失败：${text}`;
@@ -66,6 +67,7 @@ export class Tooltip {
       box.textContent = text;
     }
     this.position(target, box);
+    box.style.pointerEvents = box.scrollHeight > box.clientHeight ? 'auto' : 'none';
     this.current = target;
   }
 
@@ -94,24 +96,29 @@ export class Tooltip {
       this.hideNow();
       return;
     }
-    if (this.hideTimer !== null) return;
+    if (this.hideTimer !== null || this.box?.matches(':hover')) return;
     this.hideTimer = window.setTimeout(() => {
       this.hideTimer = null;
       this.hideNow();
     }, HIDE_DELAY_MS);
   }
 
-  hideNow(): void {
+  private cancelHide(): void {
     if (this.hideTimer !== null) {
-      clearTimeout(this.hideTimer);
+      window.clearTimeout(this.hideTimer);
       this.hideTimer = null;
     }
+  }
+
+  hideNow(): void {
+    this.cancelHide();
     if (this.box) this.box.textContent = '';
     if (this.host) this.host.style.transform = 'translate(-10000px, -10000px)';
     this.current = null;
   }
 
   destroy(): void {
+    this.cancelHide();
     window.removeEventListener('scroll', this.onViewportChange, true);
     window.removeEventListener('resize', this.onViewportChange);
     this.host?.remove();

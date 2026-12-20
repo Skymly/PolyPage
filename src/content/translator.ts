@@ -27,7 +27,13 @@ import { hashText } from '../shared/utils';
 import type { ExportEntry } from '../messaging/messages';
 import { allocateInlineBudget, collectInlineSegments, renderInlineSegment } from './inline';
 import type { InlineSegmentState, NodeEntry } from './nodeEntry';
-import { ensureStylesFor, renderEntry, removeBilingualBlock, removeInjectedShadowStyles } from './renderer';
+import {
+  ensureStylesFor,
+  renderEntry,
+  removeBilingualBlock,
+  removeInjectedShadowStyles,
+  restoreOriginal,
+} from './renderer';
 import { defaultRuntimeTranslateItems } from './runtimeTranslate';
 import type { TranslateItemsFn } from './runtimeTranslate';
 import { isMenuChrome, scanTranslatableNodesWithRule, sourceTextOf } from './scanner';
@@ -37,23 +43,11 @@ import { pageContextReader } from './documentContext';
 /** Items per runtime message: small enough for progressive updates. */
 const CHUNK_SIZE = 8;
 
-function textOfChildNodes(nodes: ChildNode[]): string {
-  const parts: string[] = [];
-  const walk = (node: Node): void => {
-    if (node.nodeType === Node.TEXT_NODE) {
-      parts.push(node.textContent ?? '');
-      return;
-    }
-    node.childNodes.forEach(walk);
-  };
-  nodes.forEach(walk);
-  return parts.join('').trim();
-}
-
-function detachedOriginalText(entry: NodeEntry): string | null {
-  if (!entry.originalNodes || entry.originalNodes.length === 0) return null;
-  if (entry.originalNodes.some((node) => node.isConnected)) return null;
-  return textOfChildNodes(entry.originalNodes);
+interface ResumeTarget {
+  entry: NodeEntry;
+  segment?: InlineSegmentState;
+  key: string;
+  textHash: string;
 }
 
 export interface TranslatorConfig {
@@ -80,7 +74,9 @@ export class PageTranslator {
   private tooltip = new Tooltip();
   private io: IntersectionObserver | null = null;
   private readonly elIndex = new WeakMap<Element, NodeEntry>();
+  private readonly changedOriginals = new WeakSet<NodeEntry>();
   private _viewportActive = false;
+  private _ioGeneration = 0;
   private _inlineDowngraded = false;
   /** Bumped on translate / setMode / restore so in-flight chunk loops stop. */
   private _modeEpoch = 0;
@@ -132,23 +128,56 @@ export class PageTranslator {
   scan(): number {
     if (this.blacklisted) return 0;
     if (!document.body) return 0;
+    const excludeSelectors = this.config.rule?.excludeSelectors ?? [];
     const elements = scanTranslatableNodesWithRule(document.body, {
       minTextLength: this.config.minTextLength,
       rule: this.config.rule,
     });
+    const candidates = new Set(elements);
+    for (const existing of this.entries.values()) {
+      if (!existing.el.isConnected) {
+        this.removeEntry(existing);
+        continue;
+      }
+      if (
+        !candidates.has(existing.el) &&
+        existing.status === 'idle' &&
+        existing.translated === null &&
+        existing.originalNodes === null &&
+        existing.inlineSegments === null
+      ) {
+        this.removeEntry(existing);
+      }
+    }
     let added = 0;
     for (const el of elements) {
       const existingId = el.getAttribute(DATA_ATTR);
       const existing = existingId ? this.entries.get(existingId) : undefined;
-      if (existing && existing.el === el) continue;
+      if (existing && existing.el === el) {
+        const currentText = sourceTextOf(el, excludeSelectors);
+        if (
+          currentText !== existing.originalText &&
+          existing.status === 'idle' &&
+          existing.translated === null &&
+          existing.originalNodes === null &&
+          existing.inlineSegments === null
+        ) {
+          existing.originalText = currentText;
+          existing.textHash = hashText(currentText);
+          existing.revision += 1;
+          existing.error = null;
+        }
+        continue;
+      }
       const id = `wt-${++this.counter}`;
       el.setAttribute(DATA_ATTR, id);
-      const text = sourceTextOf(el);
+      const text = sourceTextOf(el, excludeSelectors);
       this.entries.set(id, {
         id,
         el,
         originalText: text,
         textHash: hashText(text),
+        revision: 0,
         originalNodes: null,
         originalWatcher: null,
         translated: null,
@@ -162,9 +191,27 @@ export class PageTranslator {
       this.elIndex.set(el, this.entries.get(id)!);
       added++;
     }
-    if (this._viewportActive && added > 0) this.observeNewEntries();
+    if (this._viewportActive) this.observeNewEntries();
     this.applyViewportBudget();
     return added;
+  }
+
+  private removeEntry(entry: NodeEntry): void {
+    // The site may have replaced a row before our debounced scan or while
+    // detached. Only replace the DOM if it still contains our rendering.
+    if (entry.originalNodes) {
+      const ours = entry.inlineSegments
+        ? entry.inlineSegments.some(segment => segment.dstEl && entry.el.contains(segment.dstEl))
+        : entry.el.childNodes.length === 1 && entry.el.firstChild?.nodeType === Node.TEXT_NODE &&
+          entry.el.textContent === this.expectedText(entry);
+      if (!ours) entry.originalNodes = null;
+    }
+    restoreOriginal(entry);
+    this.io?.unobserve(entry.el);
+    removeBilingualBlock(entry);
+    entry.el.removeAttribute(DATA_ATTR);
+    this.elIndex.delete(entry.el);
+    this.entries.delete(entry.id);
   }
 
   /** Auto-degrade to viewport-only when pending items exceed the budget. */
@@ -183,8 +230,10 @@ export class PageTranslator {
   private observeNewEntries(): void {
     if (!this._viewportActive) return;
     if (!this.io) {
+      const generation = this._ioGeneration;
       this.io = new IntersectionObserver(
         (records) => {
+          if (!this._viewportActive || generation !== this._ioGeneration) return;
           const newlyVisible: NodeEntry[] = [];
           for (const rec of records) {
             const entry = this.findEntryByEl(rec.target);
@@ -196,8 +245,12 @@ export class PageTranslator {
             }
           }
           if (newlyVisible.length > 0 && this._active) {
-            const work = newlyVisible.filter((e) => e.status === 'idle' || e.status === 'error');
-            if (work.length > 0) void this.fetchTranslations(work);
+            if (this._mode === 'inline') {
+              void this.fetchVisibleInlineTranslations(newlyVisible);
+            } else {
+              const work = newlyVisible.filter((e) => e.status === 'idle' || e.status === 'error');
+              if (work.length > 0) void this.fetchTranslations(work);
+            }
           }
         },
         { rootMargin: '300px' },
@@ -213,13 +266,27 @@ export class PageTranslator {
   }
 
   private readPageContext() {
-    return pageContextReader(this.config.rule, (heading) => this.elIndex.get(heading)?.originalText ?? sourceTextOf(heading));
+    return pageContextReader(
+      this.config.rule,
+      (heading) =>
+        this.elIndex.get(heading)?.originalText ??
+        sourceTextOf(heading, this.config.rule?.excludeSelectors ?? []),
+    );
   }
 
   /* ------------------------------ public actions ----------------------------- */
 
   async translate(mode: DisplayMode): Promise<void> {
     if (this.blacklisted) return;
+    if (mode === 'original') {
+      this.restore();
+      return;
+    }
+    if (this._active) {
+      this.cancelInflight();
+      this.resetPendingWork();
+    }
+    if (mode !== 'inline' && this._mode === 'inline') this.leaveInlineMode();
     this._active = true;
     this._mode = mode;
     this._modeEpoch += 1;
@@ -253,17 +320,7 @@ export class PageTranslator {
     // Mode switches abort unfinished batches (spec 2.0 §5.3 item 5); pending
     // entries become idle again and are re-fetched below.
     this.cancelInflight();
-    for (const entry of this.entries.values()) {
-      if (entry.status === 'pending') {
-        entry.status = 'idle';
-        entry.error = null;
-      }
-      if (entry.inlineSegments) {
-        for (const seg of entry.inlineSegments) {
-          if (seg.status === 'pending') seg.status = 'idle';
-        }
-      }
-    }
+    this.resetPendingWork();
     this._mode = mode;
     if (mode === 'inline') {
       await this.translateInline();
@@ -271,12 +328,7 @@ export class PageTranslator {
     }
     // Leaving inline mode: restore entry bodies first.
     if (previous === 'inline') {
-      for (const entry of this.entries.values()) {
-        if (entry.inlineSegments) {
-          entry.inlineSegments = null;
-          entry.inlineDegraded = false;
-        }
-      }
+      this.leaveInlineMode();
       this._inlineDowngraded = false;
     }
     this.renderAll();
@@ -286,26 +338,19 @@ export class PageTranslator {
   }
 
   restore(): void {
+    this.cancelInflight();
+    this._modeEpoch += 1;
+    this.tooltip.hideNow();
+    this._ioGeneration += 1;
+    this.io?.disconnect();
+    this.io = null;
+    this._viewportActive = false;
+    // Compare the displayed text before resetting the mode.
+    for (const entry of this.entries.values()) this.removeEntry(entry);
     this._active = false;
     this._mode = null;
-    this._modeEpoch += 1;
     this._inlineDowngraded = false;
-    this.tooltip.hideNow();
-    this.cancelInflight();
-    for (const entry of this.entries.values()) {
-      entry.inlineSegments = null;
-      entry.inlineDegraded = false;
-      if (entry.status === 'pending') {
-        entry.status = 'idle';
-        entry.error = null;
-      }
-    }
-    this.renderAll();
-    for (const entry of this.entries.values()) {
-      entry.el.removeAttribute(DATA_ATTR);
-    }
     removeInjectedShadowStyles(document);
-    this.entries.clear();
     this.counter = 0;
     this.report();
   }
@@ -327,7 +372,30 @@ export class PageTranslator {
     });
   }
 
+  private resetPendingWork(): void {
+    for (const entry of this.entries.values()) {
+      if (entry.status === 'pending') {
+        entry.status = 'idle';
+        entry.error = null;
+      }
+      if (entry.inlineSegments) {
+        for (const seg of entry.inlineSegments) {
+          if (seg.status === 'pending') {
+            seg.status = 'idle';
+            seg.error = null;
+          }
+        }
+        this.syncInlineState(entry);
+      }
+    }
+  }
+
   async retryFailed(): Promise<void> {
+    if (this._mode === 'inline') {
+      await this.fetchVisibleInlineTranslations([...this.entries.values()], false);
+      this.report();
+      return;
+    }
     const failed = this.entriesWithStatus(['error']);
     if (failed.length > 0) {
       this.lastError = null;
@@ -341,28 +409,75 @@ export class PageTranslator {
    * in-flight before a service-worker restart. Re-submit them; completed
    * items are skipped by the cache (idempotent).
    */
-  async resumeInflight(tasks: Array<{ key: string; textHash: string }>): Promise<void> {
-    const wanted = new Map(tasks.map((t) => [t.key, t.textHash]));
-    const targets: NodeEntry[] = [];
+  private prepareResume(tasks: Array<{ key: string; textHash: string }>): ResumeTarget[] {
+    const wanted = new Set(tasks.map(t => `${t.key}\0${t.textHash}`));
+    const targets: ResumeTarget[] = [];
     for (const entry of this.entries.values()) {
-      const expectedHash = wanted.get(entry.id);
-      if (expectedHash === undefined) continue;
-      if (entry.textHash !== expectedHash) continue;
-      if (entry.status === 'done') continue; // cache idempotency
-      entry.status = 'idle';
-      entry.error = null;
-      targets.push(entry);
+      if (!entry.inlineSegments && wanted.has(`${entry.id}\0${entry.textHash}`)) {
+        if (entry.status === 'done') continue;
+        entry.status = 'idle';
+        entry.error = null;
+        targets.push({ entry, key: entry.id, textHash: entry.textHash });
+      }
+      for (const segment of entry.inlineSegments ?? []) {
+        const segmentHash = hashText(segment.text);
+        if (!wanted.has(`${segment.key}\0${segmentHash}`) || segment.status === 'done') continue;
+        segment.status = 'idle';
+        segment.error = null;
+        targets.push({ entry, segment, key: segment.key, textHash: segmentHash });
+      }
     }
-    if (targets.length === 0) return;
-    if (!this._active) {
+    if (targets.length > 0 && !this._active) {
       this._active = true;
-      this._mode = this._mode ?? 'bilingual';
+      this._mode = this._mode ?? (targets.some((target) => target.segment) ? 'inline' : 'bilingual');
     }
-    await this.fetchTranslations(targets);
+    return targets;
+  }
+
+  private acceptedResumeTasks(targets: ResumeTarget[]): Array<{ key: string; textHash: string }> {
+    return targets.map((target) => ({ key: target.key, textHash: target.textHash }));
+  }
+
+  private async fetchResumeTargets(targets: ResumeTarget[]): Promise<void> {
+    const paragraphs = targets.filter((target): target is ResumeTarget & { segment: undefined } => !target.segment);
+    const segments = targets.filter(
+      (target): target is ResumeTarget & { segment: InlineSegmentState } => !!target.segment,
+    );
+    for (const target of segments) target.segment.status = 'pending';
+    this.renderEntries([...new Set(targets.map((target) => target.entry))]);
+    await Promise.all([
+      paragraphs.length > 0 ? this.fetchTranslations(paragraphs.map((target) => target.entry)) : Promise.resolve(),
+      segments.length > 0
+        ? this.fetchSegmentTranslations(segments.map((target) => ({ entry: target.entry, segment: target.segment })))
+        : Promise.resolve(),
+    ]);
+  }
+
+  /**
+   * Start a recovery without waiting for the provider. The returned snapshot
+   * is safe for the service worker to acknowledge immediately.
+   */
+  startResumeInflight(tasks: Array<{ key: string; textHash: string }>): Array<{ key: string; textHash: string }> {
+    const targets = this.prepareResume(tasks);
+    const accepted = this.acceptedResumeTasks(targets);
+    if (targets.length === 0) return accepted;
+    void this.fetchResumeTargets(targets)
+      .then(() => this.report())
+      .catch(() => this.report());
+    return accepted;
+  }
+
+  async resumeInflight(tasks: Array<{ key: string; textHash: string }>): Promise<Array<{ key: string; textHash: string }>> {
+    const targets = this.prepareResume(tasks);
+    const accepted = this.acceptedResumeTasks(targets);
+    if (targets.length === 0) return accepted;
+    await this.fetchResumeTargets(targets);
     this.report();
+    return accepted;
   }
 
   rescan(): void {
+    if (this._active) this.detectRecycledNodes();
     this.scan();
     if (this._active) {
       if (this._mode === 'inline') {
@@ -408,6 +523,7 @@ export class PageTranslator {
   collectExport(): { entries: ExportEntry[]; title: string } {
     const entries: ExportEntry[] = [];
     for (const entry of this.entries.values()) {
+      if (entry.inlineSegments) this.syncInlineState(entry);
       entries.push({
         original: entry.originalText,
         translated: entry.status === 'done' ? entry.translated : null,
@@ -416,6 +532,15 @@ export class PageTranslator {
       });
     }
     return { entries, title: document.title };
+  }
+
+  private leaveInlineMode(): void {
+    for (const entry of this.entries.values()) {
+      if (!entry.inlineSegments) continue;
+      this.syncInlineState(entry);
+      entry.inlineSegments = null;
+      entry.inlineDegraded = false;
+    }
   }
 
   /* ------------------------------- inline mode -------------------------------- */
@@ -433,18 +558,31 @@ export class PageTranslator {
     // Phase 1: compute segments for entries not yet segmented.
     const pendingEntries: { entry: NodeEntry; segments: ReturnType<typeof collectInlineSegments> }[] = [];
     for (const entry of this.entries.values()) {
-      if (entry.inlineSegments || entry.inlineDegraded) continue;
+      if (entry.inlineSegments) continue;
       if (isMenuChrome(entry.el)) {
         entry.inlineDegraded = true;
         continue;
       }
-      pendingEntries.push({ entry, segments: collectInlineSegments(entry.el, entry.id) });
+      entry.inlineDegraded = false;
+      pendingEntries.push({
+        entry,
+        segments: collectInlineSegments(
+          entry.el,
+          entry.id,
+          this.config.rule?.excludeSelectors ?? [],
+        ),
+      });
     }
 
     // Phase 2: allocate the page inline budget (spec 2.0 §7.2 item 3).
+    const existingInlineSegments = [...this.entries.values()].reduce(
+      (total, entry) => total + (entry.inlineSegments?.length ?? 0),
+      0,
+    );
     const plan = allocateInlineBudget(
       pendingEntries.map((p) => p.segments.length),
       this.config.inlineBudget,
+      existingInlineSegments,
     );
     if (plan.downgraded) this._inlineDowngraded = true;
 
@@ -453,6 +591,10 @@ export class PageTranslator {
         entry.inlineDegraded = true;
         return;
       }
+      entry.inlineDegraded = false;
+      entry.translated = null;
+      entry.status = 'idle';
+      entry.error = null;
       // Deep clone: inline rendering mutates text nodes INSIDE nested inline
       // elements (strong/a/...), so shallow node references would restore
       // mutated content. Clones keep the pristine original tree.
@@ -476,17 +618,30 @@ export class PageTranslator {
 
     this.renderAll();
 
-    // Tasks: idle segments + degraded entries (paragraph-level).
+    await this.fetchVisibleInlineTranslations([...this.entries.values()]);
+  }
+
+  private async fetchVisibleInlineTranslations(
+    entries: NodeEntry[],
+    includeIdle = true,
+  ): Promise<void> {
+    const epoch = this._modeEpoch;
+    // Tasks: idle segments + degraded entries (paragraph-level). Viewport
+    // mode gates both kinds of work on the same entry visibility bit.
     const segmentTasks: { entry: NodeEntry; segment: InlineSegmentState }[] = [];
     const degraded: NodeEntry[] = [];
-    for (const entry of this.entries.values()) {
+    for (const entry of entries) {
+      if (this._viewportActive && !entry.visible) continue;
       if (entry.inlineSegments) {
         for (const seg of entry.inlineSegments) {
-          if (seg.status === 'idle' || seg.status === 'error') {
+          if (seg.status === 'error' || (includeIdle && seg.status === 'idle')) {
             segmentTasks.push({ entry, segment: seg });
           }
         }
-      } else if (entry.inlineDegraded && (entry.status === 'idle' || entry.status === 'error')) {
+      } else if (
+        entry.inlineDegraded &&
+        (entry.status === 'error' || (includeIdle && entry.status === 'idle'))
+      ) {
         degraded.push(entry);
       }
     }
@@ -499,6 +654,7 @@ export class PageTranslator {
     this.renderAll();
 
     if (degraded.length > 0) await this.fetchTranslations(degraded);
+    if (!this._active || epoch !== this._modeEpoch) return;
     if (segmentTasks.length > 0) await this.fetchSegmentTranslations(segmentTasks);
     this.report();
   }
@@ -507,9 +663,14 @@ export class PageTranslator {
     tasks: { entry: NodeEntry; segment: InlineSegmentState }[],
   ): Promise<void> {
     const epoch = this._modeEpoch;
+    if (!this._active || tasks.length === 0) return;
+    const revisions = new Map(tasks.map((task) => [task.entry, task.entry.revision]));
     const contextFor = this.readPageContext();
     for (let i = 0; i < tasks.length; i += CHUNK_SIZE) {
-      const chunk = tasks.slice(i, i + CHUNK_SIZE);
+      const chunk = tasks.slice(i, i + CHUNK_SIZE)
+        .filter(({ entry, segment }) => entry.inlineSegments?.includes(segment) &&
+          this.matchesSource(entry, revisions.get(entry)));
+      if (!chunk.length) continue;
       const items: TranslationItem[] = chunk.map(({ entry, segment }) => ({
         key: segment.key, text: segment.text, documentContext: contextFor(entry.el),
       }));
@@ -521,6 +682,7 @@ export class PageTranslator {
         if (!this._active || epoch !== this._modeEpoch) return;
         if (response.actualProviderName) this.actualProvider = response.actualProviderName;
         for (const task of chunk) {
+          if (!this.matchesSource(task.entry, revisions.get(task.entry))) continue;
           const text = response.results[task.segment.key];
           if (text !== undefined) {
             task.segment.translated = text;
@@ -536,6 +698,7 @@ export class PageTranslator {
         if (!this._active || epoch !== this._modeEpoch) return;
         const message = e instanceof Error ? e.message : String(e);
         for (const task of chunk) {
+          if (!this.matchesSource(task.entry, revisions.get(task.entry))) continue;
           task.segment.status = 'error';
           task.segment.error = message;
         }
@@ -546,6 +709,7 @@ export class PageTranslator {
       const seen = new Set<NodeEntry>();
       for (const task of chunk) {
         if (seen.has(task.entry)) continue;
+        if (!this.matchesSource(task.entry, revisions.get(task.entry))) continue;
         seen.add(task.entry);
         unique.push(task.entry);
       }
@@ -576,13 +740,51 @@ export class PageTranslator {
     return done > 0 ? 'done' : 'idle';
   }
 
+  private inlineAggregate(entry: NodeEntry): string | null {
+    if (!entry.inlineSegments || entry.inlineSegments.length === 0) return null;
+    if (!entry.inlineSegments.every((segment) => segment.status === 'done' && segment.translated !== null)) {
+      return null;
+    }
+    return entry.inlineSegments
+      .map((segment) => segment.translated ?? '')
+      .join(' ')
+      .trim();
+  }
+
+  private syncInlineState(entry: NodeEntry): NodeStatus {
+    const status = this.effectiveStatus(entry);
+    entry.status = status;
+    if (status === 'done') {
+      entry.translated = this.inlineAggregate(entry);
+      entry.error = null;
+    } else if (status === 'error') {
+      entry.translated = null;
+      entry.error =
+        entry.inlineSegments?.find((segment) => segment.status === 'error')?.error ??
+        entry.error ??
+        '翻译失败';
+    } else {
+      entry.translated = null;
+    }
+    return status;
+  }
+
   private gateViewport(entries: NodeEntry[]): NodeEntry[] {
     if (!this._viewportActive) return entries;
     return entries.filter((e) => e.visible);
   }
 
+  /** The DOM can change before the debounced scan bumps the revision.
+   * Compare the filtered source while the request is still pending. */
+  private matchesSource(entry: NodeEntry, revision: number | undefined): boolean {
+    return revision === entry.revision && entry.el.isConnected && this.entries.get(entry.id) === entry &&
+      sourceTextOf(entry.el, this.config.rule?.excludeSelectors ?? []) === entry.originalText;
+  }
+
   private async fetchTranslations(targets: NodeEntry[]): Promise<void> {
     const epoch = this._modeEpoch;
+    if (!this._active || targets.length === 0) return;
+    const revisions = new Map(targets.map((entry) => [entry, entry.revision]));
     const contextFor = this.readPageContext();
     for (const entry of targets) {
       entry.status = 'pending';
@@ -591,7 +793,8 @@ export class PageTranslator {
     this.renderEntries(targets);
 
     for (let i = 0; i < targets.length; i += CHUNK_SIZE) {
-      const chunk = targets.slice(i, i + CHUNK_SIZE);
+      const chunk = targets.slice(i, i + CHUNK_SIZE).filter(entry => this.matchesSource(entry, revisions.get(entry)));
+      if (!chunk.length) continue;
       const items: TranslationItem[] = chunk.map((entry) => ({
         key: entry.id, text: entry.originalText, documentContext: contextFor(entry.el),
       }));
@@ -603,6 +806,7 @@ export class PageTranslator {
         if (!this._active || epoch !== this._modeEpoch) return;
         if (response.actualProviderName) this.actualProvider = response.actualProviderName;
         for (const entry of chunk) {
+          if (!this.matchesSource(entry, revisions.get(entry))) continue;
           const text = response.results[entry.id];
           if (text !== undefined) {
             entry.translated = text;
@@ -618,6 +822,7 @@ export class PageTranslator {
         if (!this._active || epoch !== this._modeEpoch) return;
         const message = e instanceof Error ? e.message : String(e);
         for (const entry of chunk) {
+          if (!this.matchesSource(entry, revisions.get(entry))) continue;
           entry.status = 'error';
           entry.error = message;
         }
@@ -626,8 +831,9 @@ export class PageTranslator {
       // The page may have been restored or the display mode switched while
       // awaiting; never apply stale results to a newer epoch.
       if (!this._active || epoch !== this._modeEpoch) return;
-      this.renderEntries(chunk);
-      this.refreshTooltipForChunk(chunk);
+      const currentChunk = chunk.filter((entry) => revisions.get(entry) === entry.revision && entry.status !== 'pending');
+      this.renderEntries(currentChunk);
+      this.refreshTooltipForChunk(currentChunk);
       this.report();
     }
   }
@@ -635,6 +841,7 @@ export class PageTranslator {
   /** Streaming single-entry translation (spec 2.0 §7.3, on-demand hover). */
   private translateEntryStreaming(entry: NodeEntry): void {
     const epoch = this._modeEpoch;
+    const revision = entry.revision;
     entry.status = 'pending';
     entry.error = null;
     this.renderEntries([entry]);
@@ -644,15 +851,20 @@ export class PageTranslator {
       domain: typeof location !== 'undefined' ? location.hostname : undefined,
       pageLanguage: this.config.pageLanguage,
       onDelta: (_key, delta) => {
+        if (!this._active || epoch !== this._modeEpoch || !this.matchesSource(entry, revision)) return;
         accumulated += delta;
         if (this.tooltip.currentTarget === entry.el) {
-          this.tooltip.show(entry.el, accumulated, 'loading');
+          if (this._mode === 'original_hover_translated') {
+            this.tooltip.show(entry.el, accumulated, 'loading');
+          } else if (this._mode === 'translated_hover_original') {
+            this.tooltip.show(entry.el, entry.originalText, 'ready');
+          }
         }
       },
     })
       .then((response) => {
-        if (!this._active || epoch !== this._modeEpoch) return;
-        if (response.actualProviderName) this.actualProvider = response.actualProviderName;
+        if (!this._active || epoch !== this._modeEpoch || !this.matchesSource(entry, revision)) return;
+        this.actualProvider = response.actualProviderName ?? null;
         const text = response.results[entry.id];
         if (text !== undefined) {
           entry.translated = text;
@@ -668,7 +880,7 @@ export class PageTranslator {
         this.report();
       })
       .catch((e: unknown) => {
-        if (!this._active || epoch !== this._modeEpoch) return;
+        if (!this._active || epoch !== this._modeEpoch || !this.matchesSource(entry, revision)) return;
         entry.status = 'error';
         entry.error = e instanceof Error ? e.message : String(e);
         this.lastError = entry.error;
@@ -682,8 +894,18 @@ export class PageTranslator {
     if (!current) return;
     const entry = chunk.find((e) => e.el === current);
     if (!entry) return;
+    if (!this.hoverModeActive()) {
+      this.tooltip.hideNow();
+      return;
+    }
+    if (this._mode === 'translated_hover_original') {
+      this.tooltip.show(entry.el, entry.originalText, 'ready');
+      return;
+    }
     if (entry.status === 'done' && entry.translated !== null) {
       this.tooltip.show(entry.el, entry.translated, 'ready');
+    } else if (entry.status === 'pending') {
+      this.tooltip.show(entry.el, '', 'loading');
     } else if (entry.status === 'error') {
       this.tooltip.show(entry.el, entry.error ?? '翻译失败', 'error');
     }
@@ -714,17 +936,26 @@ export class PageTranslator {
     try {
       for (const entry of this.entries.values()) {
         if (!entry.el.isConnected) continue;
-        const detached = detachedOriginalText(entry);
-        const originalMutated = detached !== null && detached !== '' && detached !== entry.originalText;
-        const live = sourceTextOf(entry.el);
-        const liveChanged = live !== '' && live !== this.expectedText(entry);
-        if (!originalMutated && !liveChanged) continue;
+        const originalsChanged = this.changedOriginals.delete(entry) || !!entry.originalWatcher?.takeRecords().length;
+        const exclude = this.config.rule?.excludeSelectors ?? [];
+        let current = sourceTextOf(entry.el, exclude);
+        if (current === this.expectedText(entry)) {
+          if (!originalsChanged || !entry.originalNodes) continue;
+          // Ancestor selectors and computed CSS require the live subtree.
+          restoreOriginal(entry);
+          current = sourceTextOf(entry.el, exclude);
+          if (current === entry.originalText) {
+            this.renderEntries([entry]);
+            continue;
+          }
+        }
+        if (!current) {
+          this.removeEntry(entry);
+          changed = true;
+          continue;
+        }
         entry.originalWatcher?.disconnect();
         entry.originalWatcher = null;
-        if (originalMutated && entry.originalNodes) {
-          entry.el.replaceChildren(...entry.originalNodes);
-        }
-        const current = originalMutated ? detached! : live;
         entry.originalNodes = null;
         entry.inlineSegments = null;
         entry.inlineDegraded = false;
@@ -732,6 +963,7 @@ export class PageTranslator {
         entry.translated = null;
         entry.error = null;
         entry.status = 'idle';
+        entry.revision += 1;
         entry.originalText = current;
         entry.textHash = hashText(current);
         changed = true;
@@ -768,18 +1000,13 @@ export class PageTranslator {
 
   /* --------------------------------- rendering -------------------------------- */
 
-  private dropEntry(id: string, entry: NodeEntry): void {
-    entry.originalWatcher?.disconnect();
-    entry.originalWatcher = null;
-    this.io?.unobserve(entry.el);
-    removeBilingualBlock(entry);
-    this.entries.delete(id);
-  }
-
   private renderEntries(list: Iterable<NodeEntry>): void {
     for (const entry of list) {
       if (!entry.el.isConnected) {
-        this.dropEntry(entry.id, entry);
+        // Keep detached entries until restore or re-mount. Their detached
+        // originals let recycle detection distinguish a host rewrite from
+        // stale translated text.
+        removeBilingualBlock(entry);
         continue;
       }
       if (this._mode === 'inline' && entry.inlineSegments) {
@@ -796,10 +1023,12 @@ export class PageTranslator {
   }
 
   private watchDetachedOriginal(entry: NodeEntry): void {
-    if (entry.originalWatcher) return;
-    if (detachedOriginalText(entry) === null) return;
+    if (entry.originalWatcher || entry.inlineSegments || !entry.originalNodes?.length) return;
+    if (entry.originalNodes.some(node => node.isConnected)) return;
     if (typeof MutationObserver === 'undefined') return;
     const mo = new MutationObserver(() => {
+      if (entry.originalWatcher !== mo) return;
+      this.changedOriginals.add(entry);
       this.detectRecycledNodes();
     });
     for (const node of entry.originalNodes!) {
@@ -810,6 +1039,7 @@ export class PageTranslator {
 
   private renderInlineEntry(entry: NodeEntry): void {
     if (!entry.inlineSegments) return;
+    this.syncInlineState(entry);
     ensureStylesFor(entry.el);
     for (const seg of entry.inlineSegments) {
       if (!seg.dstEl) continue;
@@ -826,8 +1056,6 @@ export class PageTranslator {
         seg.dstEl.textContent = '…';
       }
     }
-    // Keep entry-level aggregate in sync for state().
-    entry.status = this.effectiveStatus(entry);
   }
 
   private report(): void {

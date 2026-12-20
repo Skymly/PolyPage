@@ -7,8 +7,7 @@
 const DEBOUNCE_MS = 800;
 
 export class DomObserver {
-  private observers: MutationObserver[] = [];
-  private roots = new Set<Node>();
+  private observerByRoot = new Map<Node, MutationObserver>();
   private timer: number | null = null;
 
   constructor(
@@ -22,27 +21,43 @@ export class DomObserver {
 
   /** Observe a root (document.body or a shadow root) exactly once. */
   observeRoot(root: Node): void {
-    if (this.roots.has(root)) return;
-    this.roots.add(root);
+    if (this.observerByRoot.has(root)) return;
     const mo = new MutationObserver((mutations) => {
       let meaningful = false;
+      let removedHost = false;
       for (const m of mutations) {
+        // Removed Text nodes have already lost their parent. The mutation
+        // target still tells us whether a translation block was repainted.
+        if (this.isOwnNode(m.target)) continue;
         if (m.type === 'childList') {
           for (const n of Array.from(m.addedNodes)) {
-            if (n.nodeType === Node.ELEMENT_NODE && !this.isOwnNode(n)) {
-              meaningful = true;
-              this.scanForShadowRoots(n);
-            }
+            if (this.isOwnNode(n)) continue;
+            meaningful = true;
+            if (n instanceof Element && n.isConnected) this.scanForShadowRoots(n);
+          }
+          for (const n of Array.from(m.removedNodes)) {
+            if (this.isOwnNode(n)) continue;
+            meaningful = true;
+            if (n instanceof Element) removedHost = true;
           }
         } else if (m.type === 'characterData') {
-          if (m.target && !this.isOwnNode(m.target)) meaningful = true;
+          meaningful = true;
         }
-        if (meaningful) break;
+      }
+      // One pass also covers nested roots and keeps hosts reparented during
+      // the same mutation batch under observation.
+      if (removedHost) {
+        for (const [observed, watcher] of this.observerByRoot) {
+          if (observed instanceof ShadowRoot && !observed.host.isConnected) {
+            watcher.disconnect();
+            this.observerByRoot.delete(observed);
+          }
+        }
       }
       if (meaningful) this.schedule();
     });
     mo.observe(root, { childList: true, subtree: true, characterData: true });
-    this.observers.push(mo);
+    this.observerByRoot.set(root, mo);
     // Pick up shadow roots that already exist under this root.
     this.scanForShadowRoots(root);
   }
@@ -50,7 +65,7 @@ export class DomObserver {
   /** Attach observers to any open shadow roots beneath a node. */
   scanForShadowRoots(node: Node): void {
     if (node instanceof Element && node.shadowRoot) this.observeRoot(node.shadowRoot);
-    if (!(node instanceof Element) && !(node instanceof Document)) return;
+    if (!(node instanceof Element) && !(node instanceof Document) && !(node instanceof ShadowRoot)) return;
     let elements: ArrayLike<Element> = [];
     try {
       elements = (node as Element | Document).querySelectorAll?.('*') ?? [];
@@ -65,7 +80,7 @@ export class DomObserver {
 
   /** Whether this root is already observed (test seam). */
   isObserving(node: Node): boolean {
-    return this.roots.has(node);
+    return this.observerByRoot.has(node);
   }
 
   private schedule(): void {
@@ -77,9 +92,8 @@ export class DomObserver {
   }
 
   stop(): void {
-    for (const mo of this.observers) mo.disconnect();
-    this.observers = [];
-    this.roots.clear();
+    for (const mo of this.observerByRoot.values()) mo.disconnect();
+    this.observerByRoot.clear();
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;

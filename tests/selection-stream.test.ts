@@ -56,7 +56,11 @@ describe('划词流式翻译', () => {
     expect(selection.translateCurrentSelection()).toBe(true);
     const { panel, text } = selectionPanel();
     expect(connect).toHaveBeenCalledWith({ name: 'wt-stream' });
-    expect(port.postMessage).toHaveBeenCalledWith({ items: [{ key: 'selection', text: source }], domain: location.hostname });
+    expect(port.postMessage).toHaveBeenCalledWith({
+      items: [{ key: 'selection', text: source }],
+      domain: location.hostname,
+      pageLanguage: undefined,
+    });
     expect(panel.getAttribute('aria-busy')).toBe('true');
     port.receive({ type: 'delta', key: 'selection', delta: '蓝狐狸' });
     expect(text.textContent).toBe('蓝狐狸');

@@ -133,6 +133,27 @@ describe('scanTranslatableNodes nav chrome', () => {
     expect(sourceTextOf(p)).toBe('Visible paragraph text here.');
   });
 
+  it('prunes excluded descendants while keeping adjacent source text', () => {
+    mount(
+      `<p id="p1">Before visible text.
+        <span class="skip">excluded child text</span>
+        <strong>After visible text.</strong>
+      </p>`,
+    );
+    const p = document.getElementById('p1') as HTMLElement;
+    expect(sourceTextOf(p, ['.skip']).replace(/\s+/g, ' ')).toBe('Before visible text. After visible text.');
+  });
+
+  it('selects nested paragraphs once inside blockquotes and table cells', () => {
+    mount(`
+      <blockquote><p id="quote">Quoted paragraph text is long enough.</p></blockquote>
+      <table><tbody><tr><td><p id="cell">Cell paragraph text is long enough.</p></td></tr></tbody></table>
+      <p id="alone">Independent paragraph text is long enough.</p>
+    `);
+    const found = scanTranslatableNodes(document.body, 8);
+    expect(found.map((el) => el.id)).toEqual(['quote', 'cell', 'alone']);
+  });
+
   it('does not treat OCR overlay hosts as translation candidates (M-49)', () => {
     mount(
       `<div class="wt-ocr-overlay-host"><div>旧译文盖在新图上的覆盖层文字足够长</div></div>

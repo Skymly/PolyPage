@@ -17,6 +17,8 @@ export interface NodeEntry {
   el: HTMLElement;
   originalText: string;
   textHash: string;
+  /** Incremented whenever the live source is recycled to a new text version. */
+  revision: number;
   originalNodes: ChildNode[] | null;
   /** Watcher on detached original nodes (translated mode, M-28). */
   originalWatcher: MutationObserver | null;

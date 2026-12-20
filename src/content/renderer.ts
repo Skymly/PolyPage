@@ -81,6 +81,10 @@ function stopOriginalWatcher(entry: NodeEntry): void {
   entry.originalWatcher = null;
 }
 
+// Avoid leaving a class="" attribute on elements without one, while preserving
+// empty class attributes supplied by the page.
+const addedClassAttribute = new WeakSet<HTMLElement>();
+
 /** Restore the element's original content. */
 export function restoreOriginal(entry: NodeEntry): void {
   stopOriginalWatcher(entry);
@@ -88,14 +92,24 @@ export function restoreOriginal(entry: NodeEntry): void {
     entry.el.replaceChildren(...entry.originalNodes);
     entry.originalNodes = null;
   }
-  entry.el.classList.remove(PENDING_CLASS, ERROR_CLASS);
+  if (entry.el.classList.contains(PENDING_CLASS) || entry.el.classList.contains(ERROR_CLASS)) {
+    entry.el.classList.remove(PENDING_CLASS, ERROR_CLASS);
+  }
+  if (addedClassAttribute.delete(entry.el) && entry.el.getAttribute('class') === '') {
+    entry.el.removeAttribute('class');
+  }
 }
 
 /** Replace element content with the translation (or original while pending). */
 export function showTranslated(entry: NodeEntry): void {
   saveOriginal(entry);
   const useTranslation = entry.status === 'done' && entry.translated !== null;
-  entry.el.textContent = useTranslation ? entry.translated : entry.originalText;
+  const text = useTranslation ? entry.translated : entry.originalText;
+  if (entry.el.childNodes.length !== 1 || entry.el.firstChild?.nodeType !== Node.TEXT_NODE ||
+      entry.el.textContent !== text) {
+    entry.el.textContent = text;
+  }
+  if (!entry.el.hasAttribute('class')) addedClassAttribute.add(entry.el);
   entry.el.classList.toggle(PENDING_CLASS, entry.status === 'pending');
   entry.el.classList.toggle(ERROR_CLASS, entry.status === 'error');
 }
@@ -149,6 +163,13 @@ export function removeMenuSuffix(entry: NodeEntry): void {
   }
 }
 
+// Keep the exact filtered pair outside page markup. List/table translations
+// live inside their source node and cannot be read back with textContent.
+const pairs = new WeakMap<HTMLElement, { source: string; translation: string }>();
+export function bilingualPair(block: HTMLElement) {
+  return pairs.get(block);
+}
+
 /** Create/update the bilingual block for an entry (spec §7.5). */
 export function updateBilingualBlock(entry: NodeEntry): void {
   let block = entry.bilingualEl;
@@ -161,11 +182,19 @@ export function updateBilingualBlock(entry: NodeEntry): void {
     ensureStylesFor(block);
   }
   block.classList.remove('wt-bilingual-pending', 'wt-bilingual-error');
+  pairs.delete(block);
+  block.removeAttribute('tabindex');
+  block.removeAttribute('aria-keyshortcuts');
+  block.removeAttribute('title');
   if (entry.status === 'pending') {
     block.textContent = '翻译中…';
     block.classList.add('wt-bilingual-pending');
   } else if (entry.status === 'done' && entry.translated !== null) {
     block.textContent = entry.translated;
+    pairs.set(block, { source: entry.originalText, translation: entry.translated });
+    block.tabIndex = 0;
+    block.setAttribute('aria-keyshortcuts', 'Enter');
+    block.title = '按 Enter 标记坏句';
   } else if (entry.status === 'error') {
     block.textContent = `翻译失败：${entry.error ?? '未知错误'}（点击重试）`;
     block.classList.add('wt-bilingual-error');

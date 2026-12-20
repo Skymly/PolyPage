@@ -4,6 +4,7 @@
  */
 export interface PageRestoreTargets {
   abortAsr(): string | null;
+  cancelImage?(): void;
   restoreTranslator(): void;
   restoreSubtitles(): void;
   removeOverlay(): void;
@@ -14,6 +15,7 @@ export interface PageRestoreTargets {
 /** Run ASR cancel + translator/subtitle/overlay restore in a fixed order. */
 export function restorePage(targets: PageRestoreTargets): string | null {
   const asrRequestId = targets.abortAsr();
+  targets.cancelImage?.();
   targets.restoreTranslator();
   targets.restoreSubtitles();
   targets.removeOverlay();

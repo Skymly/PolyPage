@@ -4,7 +4,12 @@
  * cache-idempotent completion.
  */
 import { describe, expect, it } from 'vitest';
-import { MemoryTaskStore, resumePayloadForTab, TaskTable } from '../src/storage/taskTable';
+import {
+  MemoryTaskStore,
+  resumePayloadForTab,
+  resumePayloadsByFrame,
+  TaskTable,
+} from '../src/storage/taskTable';
 import { hashText } from '../src/shared/utils';
 
 function makeTable(max = 5000): { table: TaskTable; store: MemoryTaskStore } {
@@ -28,12 +33,19 @@ describe('TaskTable persistence', () => {
   });
 
   it('lists only in-flight records, oldest first', async () => {
-    const { table } = makeTable();
-    await table.markInflight(1, 0, [{ key: 'a', text: 'x' }]);
-    await new Promise((r) => setTimeout(r, 2));
-    await table.markInflight(2, 0, [{ key: 'b', text: 'y' }]);
+    const { table, store } = makeTable();
+    const url = 'https://example.test/current';
+    for (const [taskKey, ts, state, pageUrl] of [
+      ['late',90,'inflight',url], ['done',60,'done',url],
+      ['other',20,'inflight',url+'/other'], ['early',30,'inflight',url],
+    ] as const) {
+      await store.add({taskKey,ts,state,pageUrl,tabId:1,frameId:0,textHash:'h-'+taskKey});
+    }
     const inflight = await table.listInflight();
-    expect(inflight.map((r) => r.taskKey)).toEqual(['a', 'b']);
+    expect(inflight.map((r) => r.taskKey)).toEqual(['other','early','late']);
+    expect(resumePayloadsByFrame(inflight,url).get(0)).toEqual([
+      {key:'early',textHash:'h-early'}, {key:'late',textHash:'h-late'},
+    ]);
   });
 });
 
@@ -67,6 +79,67 @@ describe('resume idempotency (缓存幂等跳过已完成条目)', () => {
     const inflight = await table.listInflight();
     expect(inflight).toHaveLength(1);
     expect(inflight[0]).toMatchObject({ tabId: 1, frameId: 3, taskKey: 'wt-1' });
+  });
+
+  it('removes only the accepted snapshot when a new matching task is added', async () => {
+    const { table, store } = makeTable();
+    await table.markInflight(1, 0, [{ key: 'same', text: 'same text' }]);
+    const snapshot = (await store.getAll())[0];
+    await table.markInflight(1, 0, [{ key: 'same', text: 'same text' }]);
+    await table.removeRecords([snapshot]);
+    const left = await table.listInflight();
+    expect(left).toHaveLength(1);
+    expect(left[0].recordId).not.toBe(snapshot.recordId);
+  });
+
+  it('keeps unconfirmed rows, wrong hashes and later writes on partial or repeated resume replies', async () => {
+    const { table } = makeTable();
+    const same = { key: 'p1-0', text: 'first version' };
+    await table.markInflight(1, 0, [same, { ...same, text: 'changed' }, { key: 'p1-1', text: 'second' }]);
+    const snapshot = await table.listInflight();
+    await table.markInflight(1, 0, [same]);
+    const all = await table.listInflight();
+    const acceptedTasks = [{ key: same.key, textHash: hashText(same.text) }];
+    for (const reply of [undefined, { ok: false, acceptedTasks }, { ok: true }, { ok: true, acceptedTasks: [] }]) {
+      await table.acknowledge(snapshot, reply);
+      expect(await table.listInflight()).toEqual(all);
+    }
+    for (let i = 0; i < 2; i++) {
+      await table.acknowledge(snapshot, { ok: true, acceptedTasks });
+      expect(await table.listInflight()).toEqual(all.slice(1));
+    }
+  });
+
+  it('never offers a request from the current worker, including during persistence', async () => {
+    const { table, store } = makeTable();
+    const previous = new TaskTable(store);
+    await previous.markInflight(2, 0, [{key:'prior',text:'persisted'}]);
+    const add = store.add.bind(store);
+    const snapshots: string[][] = [];
+    store.add = async item => {
+      await add(item);
+      snapshots.push((await table.listRecoverable()).map(r => r.taskKey));
+    };
+    await table.markInflight(2, 0, [{key:'new',text:'live'}, {key:'new2',text:'also live'}]);
+    expect(snapshots).toEqual([['prior'], ['prior']]);
+    expect((await new TaskTable(store).listRecoverable()).map(r => r.taskKey)).toEqual(['prior','new','new2']);
+  });
+
+  it('requires matching row ID, key and hash on a viewer pull, including pre-recordId duplicates', async () => {
+    const { table, store } = makeTable();
+    const row = {tabId:5, frameId:0, taskKey:'p1-0', textHash:'abc', ts:123, state:'inflight' as const};
+    await store.add({id:1,...row});
+    await store.add({id:2,...row});
+    const rows = await table.listInflight();
+    const [chosen, other] = resumePayloadForTab(rows, undefined, true);
+    expect(chosen.recordId).toBeTruthy();
+    expect(chosen.recordId).not.toBe(other.recordId);
+    for (const patch of [{recordId:undefined},{recordId:'unknown'},{key:'p1-1'},{textHash:'bad'}]) {
+      await table.acknowledge(rows, {ok:true,acceptedTasks:[{...chosen,...patch}]}, true);
+      expect(await table.listInflight()).toEqual(rows);
+    }
+    await table.acknowledge(rows, {ok:true,acceptedTasks:[chosen]}, true);
+    expect(await table.listInflight()).toEqual([rows[1]]);
   });
 });
 
@@ -119,5 +192,14 @@ describe('resume payload URL filter (M-16)', () => {
     await table.markInflight(1, 0, [{ key: 'legacy', text: 'hello' }]);
     const tasks = resumePayloadForTab(await table.listInflight(), 'https://example.com/now');
     expect(tasks.map((t) => t.key)).toEqual(['legacy']);
+  });
+
+  it('keeps equal task keys and hashes separate for each frame after restart', async () => {
+    const { table } = makeTable();
+    await table.markInflight(1, 0, [{ key: 'same', text: 'top document' }], 'https://example.com');
+    await table.markInflight(1, 3, [{ key: 'same', text: 'iframe document' }], 'https://example.com');
+    const payloads = resumePayloadsByFrame(await table.listInflight(), 'https://example.com');
+    expect(payloads.get(0)).toEqual([{ key: 'same', textHash: hashText('top document') }]);
+    expect(payloads.get(3)).toEqual([{ key: 'same', textHash: hashText('iframe document') }]);
   });
 });

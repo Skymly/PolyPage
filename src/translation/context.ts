@@ -57,16 +57,12 @@ export function failoverEligible(kind: ErrorKind, providerType: string): boolean
 
 /** Ordered list of provider ids to try after providerId fails. */
 export function buildFailoverChain(settings: Settings, providerId: string): string[] {
-  const chain: string[] = [];
-  const configured = settings.failoverChain ?? [];
-  const index = configured.indexOf(providerId);
-  if (index >= 0) chain.push(...configured.slice(index + 1));
-  else chain.push(...configured.filter((id) => id !== providerId));
+  const chain = [...(settings.failoverChain ?? [])];
   const provider = settings.providers.find((p) => p.id === providerId);
   if (provider?.type === 'native-host' && provider.fallbackProviderId) {
     if (!chain.includes(provider.fallbackProviderId)) chain.push(provider.fallbackProviderId);
   }
-  const seen = new Set<string>();
+  const seen = new Set([providerId]);
   return chain.filter((id) => {
     if (seen.has(id)) return false;
     seen.add(id);

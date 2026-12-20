@@ -21,6 +21,7 @@ import {
   BUILTIN_SITE_RULES,
   DEFAULT_ASR_MAX_SECONDS,
   DEFAULT_ASR_MAX_UPLOAD_MB,
+  DEFAULT_BASE_URLS,
   DEFAULT_IMAGE_MAX_EDGE_PX,
   DEFAULT_INLINE_BUDGET,
   DEFAULT_NATIVE_HOST_NAME,
@@ -34,7 +35,8 @@ import {
   defaultSettings,
   defaultProvider,
 } from '../shared/constants';
-import { parseDisplayMode } from '../shared/types';
+import { parseThinkingLevel } from '../shared/modelThinking';
+import { parseDisplayMode, supportsProviderModelList } from '../shared/types';
 import type {
   AsrSettings,
   DisplayMode,
@@ -93,6 +95,7 @@ export function applyFullSettingsSave(
 
 const PROVIDER_TYPES: ProviderType[] = [
   'openai-compatible',
+  'opencode-go',
   'custom-http',
   'deepl',
   'azure-translator',
@@ -141,8 +144,12 @@ export function normalizeSettings(raw: unknown): Settings {
     : [];
   const siteRules = [...userRules];
   for (const builtin of BUILTIN_SITE_RULES) {
-    if (!siteRules.some((s) => s.id === builtin.id)) {
+    const saved = siteRules.find(rule => rule.id === builtin.id);
+    if (!saved) {
       siteRules.push({ ...builtin });
+    } else if (saved.id === 'builtin-youtube' && saved.match.length === 1 && saved.match[0] === '*.youtube.com') {
+      // Upgrade the old default host list while keeping disabled rules and custom selectors.
+      saved.match = [...builtin.match];
     }
   }
 
@@ -179,6 +186,10 @@ export function normalizeSettings(raw: unknown): Settings {
       typeof r.defaultTargetLanguage === 'string' && r.defaultTargetLanguage.trim() !== ''
         ? r.defaultTargetLanguage
         : defaults.defaultTargetLanguage,
+    draftTargetLanguage:
+      typeof r.draftTargetLanguage === 'string' && r.draftTargetLanguage.trim()
+        ? r.draftTargetLanguage.trim()
+        : defaults.draftTargetLanguage,
     cacheEnabled: r.cacheEnabled !== false,
     minTextLength:
       typeof r.minTextLength === 'number' && Number.isFinite(r.minTextLength)
@@ -399,6 +410,9 @@ export function normalizeProvider(raw: unknown): ProviderConfig | null {
     enabled: r.enabled !== false,
   };
 
+  const thinkingLevel = parseThinkingLevel(r.thinkingLevel);
+  if (thinkingLevel && supportsProviderModelList(type)) provider.thinkingLevel = thinkingLevel;
+
   if (type === 'custom-http') {
     provider.method =
       r.method === 'GET' || r.method === 'PUT' || r.method === 'PATCH' ? r.method : 'POST';
@@ -425,6 +439,14 @@ export function normalizeProvider(raw: unknown): ProviderConfig | null {
     provider.supportsVision = r.supportsVision === true;
     provider.supportsAsr = r.supportsAsr === true;
     provider.supportsStreaming = r.supportsStreaming !== false;
+  }
+  if (type === 'opencode-go') {
+    provider.baseUrl = DEFAULT_BASE_URLS['opencode-go'];
+    provider.apiKey = provider.apiKey.trim();
+    provider.model = provider.model.trim().replace(/^opencode-go\//, '');
+    provider.headers = {};
+    provider.supportsStreaming = r.supportsStreaming !== false;
+    provider.autoRefreshQuota = r.autoRefreshQuota !== false;
   }
   return provider;
 }

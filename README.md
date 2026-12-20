@@ -100,19 +100,22 @@
 
 ## 开发
 
+推荐 Node.js 24（支持范围见 `package.json` 的 `engines`）。运行完整网关验证需要 Windows、
+.NET 10 SDK 与 .NET 8 运行时（网关测试目标为 `net8.0`）。
+
 ```bash
-npm install
+npm ci
 npm run build        # 产出 dist/ 与 dist-firefox/
 npm run typecheck    # tsc --noEmit（strict）
 npm run test         # vitest（见命令输出）
 npm run smoke        # 无头 Edge 端到端冒烟（需已构建；含网关安装/卸载）
-npm run verify       # typecheck + test + build
-npm run verify:all   # verify + 网关 xunit + stdio 契约 + smoke
+npm run verify       # typecheck + test + build + 网关 xUnit
+npm run test:contract # 当前提交的网关 stdio 契约
+npm run verify:all   # verify + stdio 契约 + Edge smoke（不含 Firefox）
 
 # 网关
 dotnet build native-host/PolyPage.slnx
 dotnet test  native-host/PolyPage.slnx                     # 见命令输出
-node scripts/gateway-contract-test.mjs                     # 真实进程 stdio 协议测试
 ```
 
 加载扩展：
@@ -128,12 +131,14 @@ node scripts/gateway-contract-test.mjs                     # 真实进程 stdio 
 
 ## 配置翻译服务
 
-设置页 → 「翻译服务」。**从预设创建**后通常只需填 API Key。多个 Provider 可共存，
-单选当前生效；另可配置**故障转移链**。
+设置页 → 「翻译服务」→ 「添加服务」，选择预设会自动填入服务地址。支持模型列表的服务可填入 API Key 后点「获取模型列表」，再选模型并保存。也可手动输入模型 ID，或添加自定义 OpenAI 兼容接口。多个 Provider 可共存，可选择当前服务并配置**故障转移链**。
+
+OpenCode Go 和 OpenAI 兼容服务的「模型」下方可设置「思考级别」。模型列表提供档位时，设置页会按模型显示选项。手动填写模型时，可按接口支持的档位选择，或保留「默认」。保存后，连接测试和翻译请求都会使用所选档位。
 
 - **openai-compatible**：`POST {baseUrl}/chat/completions`，支持 SSE 流式、MiniMax Token Plan（`api.minimax.chat` / MiniMax-M3 视觉）、
 
   **视觉翻译（image_url）** 与 **`/audio/transcriptions` 转写**；本地端点免 API Key。
+- **OpenCode Go** 使用已订阅工作区的个人 API Key。订阅额度显示 5 小时、每周和每月的剩余百分比及重置时间，可立即查询，也可在浏览器运行期间每 15 分钟自动刷新。OpenCode Go 官方主要面向编程客户端，翻译请求的可用性以连接测试为准。[OpenCode Go 官方说明](https://opencode.ai/docs/console/go/#where-can-i-use-it)
 - **deepl / azure-translator / google-translate**：各自官方端点与鉴权。
 - **custom-http**：Body 模板 + 响应路径。
 - **native-host**：经本地 .NET 网关路由到 Ollama / HTTP / Whisper。协议 1 旧网关
@@ -141,16 +146,15 @@ node scripts/gateway-contract-test.mjs                     # 真实进程 stdio 
 
 不支持某项可选能力的 Provider，对应入口置灰并给出原因，不另开旁路。
 
-Prompt 模板变量：`{{sourceLanguage}} {{targetLanguage}} {{text}} {{texts}} {{domain}} {{glossary}}`。
+Prompt 模板变量：`{{sourceLanguage}} {{targetLanguage}} {{text}} {{texts}} {{domain}} {{documentTitle}} {{section}} {{glossary}}`。
 
 ## 使用入口
 
-- **PDF**：Popup「打开双语阅读器」（检测到 PDF 时出现）/ 右键「用 PolyPage 打开双语阅读器」/
-  链接右键；设置可开「访问 PDF 链接自动打开」（需授予 webNavigation）。扫描页提示旁可
-  「识别本页」（走当前 OCR 引擎）。
-- **图片**：图片右键「翻译图片文字」或悬停大图右上角「译图」按钮。`llm-vision` 需要
-  视觉 Provider；`tesseract-wasm` 可在纯文本模型上先识别再翻译。
-- **字幕**：带 `<track>` 的视频页，Popup「字幕翻译」开关；再按一次还原原字幕。
+- **网页术语**。在设置的「翻译服务」选择当前服务，再到「术语表」查看该服务如何使用术语并录入译名。翻译技术文档时，段落所属章节和匹配的术语会按服务能力进入请求。编辑术语后，恢复原文并再次翻译即可使用新译名。
+- **回复草稿**。在设置中选择输入目标语言。聚焦输入框或回复编辑器，选中一段中文或保留整份草稿，点击「预览翻译」或按 Alt+Shift+Enter，再选择替换。可在面板撤销。
+- **PDF**。从扩展弹窗打开本地 PDF，或在 PDF 网页打开双语阅读器。可跳到指定页、从段落定位原页区域、对扫描页点击「识别本页」。双语 HTML 导出会按所选页范围记录已有结果和未完成页。
+- **图片**。悬停图片或打开图片右键菜单，可先看到识别地点和服务名。使用本机 Tesseract 时，仅识别出的文字交给所配置的文本服务。面板支持复制、重试和收起原图覆盖层。
+- **字幕**。打开扩展弹窗，点击「字幕翻译」，在播放器里切换原字幕语言。点击「导出已译字幕 (.srt)」保存当前媒体已有译文。标准字幕沿用轨道时间，自绘字幕记录实际观看区间。再次点击字幕开关可恢复原字幕。
 - **无字幕媒体**：Popup / 右键「转写并翻译」；默认从当前播放位置起有限窗口，整段需二次确认。
   关闭即丢弃内存 cue。不申请麦克风。
 - **划词**：选中文字出悬浮按钮；面板支持朗读（Alt+点击读原文）、标记坏句、复制；
@@ -171,20 +175,33 @@ Prompt 模板变量：`{{sourceLanguage}} {{targetLanguage}} {{text}} {{texts}} 
 
 ## 验证
 
-- `npm run typecheck`：strict TypeScript 零错误；
-- `npm run test`：见 `npm run test` 输出；
-- `npm run smoke`：见 `npm run smoke` 输出；
-- `dotnet test` + `gateway-contract-test.mjs`：见命令输出；
-- 手动联调清单记录于 `docs/VALIDATION-4.2.md`。
+- 网页术语、回复草稿、本地 PDF、字幕和图片的试用入口、实测及复核命令见[四条翻译流程验证记录](docs/validation/reading-workflows.md)。
+- 常规 CI 在 Windows 跑 `npm ci`、`npm run verify` 和 `npm run test:contract`。
+- 发布前在 GitHub Actions 手动运行 [Browser validation](.github/workflows/browser-validation.yml)。
+  核对两个任务都运行在待发布提交：Edge 跑完整冒烟，Firefox 临时加载扩展，并通过同一提交编译的网关完成一次本地桩翻译。
+  两个任务各用独立托管 runner，不需要真实 Provider、密钥或 Whisper 权重。
+- 本机 `npm run smoke` 会临时注册和卸载测试网关；完整 Windows 浏览器验证优先放在上述托管 runner。
+- 历史发布验证与已知缺口见 [4.2 收口记录](docs/VALIDATION-4.2.md)。
 
 ## 已知限制
 
 - PDF 双栏 / 表格聚类仍为启发式，不承诺完美版面；
-- ASR 仅当后端声明 `transcribeStream` 且设置开启时边转写边出 cue；否则一次转写结束后再出。关闭即丢内存 cue，不导出 SRT/VTT；
+- 目前没有 Provider 实现 `transcribeStream`，ASR 在转写结束后一次性注入字幕；如需保留已译字幕，可在关闭前导出双语 SRT；
 - DRM / 无法 `captureStream` 时报错并拒绝下载整段文件；不按 DRM 预先置灰入口，也不申请 tabCapture 或麦克风；
 - `subtitleSelectors` 为规则驱动，站点改版即失效（内置 YouTube 规则随版本更新）；
 - tesseract 默认只打包 `eng` + `chi_sim`；附加语言包可在 Options 下载；
 - 「译文模式」段落整体替换为纯文本（双语/段内模式保留标记结构）；
 - closed Shadow DOM 无法进入（浏览器限制）；
-- Firefox 可临时加载：网页六模式 + 划词必须可用；Native Host 4.1 做真联调，失败则降级。
-  Safari / 移动端 / AMO 上架不在 4.0 范围。
+- Firefox 可临时加载，Native Host 不可用时降级。Safari、移动端和 AMO 上架不在 4.2 范围。
+
+## 4.3 候选路线
+
+先通过 4.2 发布验证，再按下列顺序推进。以下均为待实施事项，不是 4.2 的交付承诺。
+
+| 顺序 | 范围 | 验收条件 |
+|---|---|---|
+| 1 | 真实 Whisper 联调 | 使用固定短音频、用户自装权重和 Windows 网关；记录后端、模型版本和命令，用真实转写验证时间戳、双语 cue 与关闭后的清理。无权重时明确标记未验证，不能用桩替代。 |
+| 2 | 纯 `<audio>` 字幕条 | 复用现有 cue 调度；覆盖播放、跳转、关闭和切换音源，并验证已有视频字幕不回退。 |
+| 3 | PDF 复杂版面 | 继续验证不规则多栏、合并单元格和跨页表格的阅读顺序。 |
+
+流式 ASR 等实际后端提供 `transcribeStream` 后再立项；继续保留用户触发、不申请麦克风、不随扩展分发 Whisper 权重的约束。

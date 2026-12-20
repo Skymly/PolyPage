@@ -47,6 +47,7 @@ import type {
   OcrSegment,
   PageState,
   ProviderConfig,
+  ProviderModel,
   ProviderStats,
   Settings,
   SettingsSummary,
@@ -54,6 +55,7 @@ import type {
   TranslationItem,
   ViewerSettings,
 } from '../shared/types';
+import type { OpenCodeGoQuotaStatus } from '../providers/opencode-go';
 
 export const PROTOCOL_VERSION = 6;
 
@@ -79,6 +81,7 @@ export function kindedFailure(kind: ErrorKind, error: string): { ok: false; kind
 export type RuntimeMessage =
   | { type: 'translate'; v?: number; items: TranslationItem[]; domain?: string; pageLanguage?: string | null; tabId?: number }
   | { type: 'translate-selection'; v?: number; text: string; domain?: string }
+  | { type: 'translate-draft'; v?: number; texts: string[]; domain?: string }
   /** 3.0: low-latency single-text path for subtitle cues (no batch window). */
   | { type: 'translate-cue'; v?: number; text: string; domain?: string }
   | { type: 'get-content-settings'; v?: number }
@@ -88,6 +91,8 @@ export type RuntimeMessage =
   | { type: 'set-selection-translate'; v?: number; enabled: boolean }
   | { type: 'get-viewer-settings'; v?: number }
   | { type: 'test-provider'; v?: number; provider: ProviderConfig }
+  | { type: 'list-provider-models'; v?: number; provider: ProviderConfig }
+  | { type: 'opencode-go-quota'; v?: number; providerId: string; apiKey: string; refresh?: boolean }
   | { type: 'get-cache-stats'; v?: number }
   | { type: 'clear-cache'; v?: number }
   | { type: 'get-error-log'; v?: number }
@@ -138,11 +143,12 @@ export type RuntimeMessage =
   | { type: 'get-inflight'; v?: number; tabId?: number };
 
 export type OcrResponse =
-  | { ok: true; segments: OcrSegment[]; cached: boolean; engine: string }
+  | { ok: true; segments: OcrSegment[]; cached: boolean; engine: string; recognitionOnly?: boolean }
   | { ok: false; kind: ErrorKind; error: string };
 
 export type RuntimeResponseFor<M extends RuntimeMessage> =
   M extends { type: 'translate' } ? TranslateResults :
+  M extends { type: 'translate-draft' } ? TranslateResults :
   M extends { type: 'translate-selection' } ? { ok: boolean; translated?: string; language?: string; error?: string; kind?: ErrorKind } :
   M extends { type: 'translate-cue' } ? { ok: boolean; translated?: string; error?: string; kind?: ErrorKind } :
   M extends { type: 'get-content-settings' } ? ContentSettings :
@@ -152,6 +158,8 @@ export type RuntimeResponseFor<M extends RuntimeMessage> =
   M extends { type: 'set-selection-translate' } ? { ok: boolean; error?: string } :
   M extends { type: 'get-viewer-settings' } ? ViewerSettings :
   M extends { type: 'test-provider' } ? { ok: boolean; result?: string; latencyMs?: number; error?: string } :
+  M extends { type: 'list-provider-models' } ? { ok: true; models: ProviderModel[] } | { ok: false; error: string } :
+  M extends { type: 'opencode-go-quota' } ? { ok: true; status: OpenCodeGoQuotaStatus | null } | { ok: false; error: string } :
   M extends { type: 'get-cache-stats' } ? { entries: number } :
   M extends { type: 'clear-cache' } ? { ok: true } :
   M extends { type: 'get-error-log' } ? { entries: ErrorLogEntry[] } :
@@ -214,7 +222,7 @@ export function sendRuntime<M extends RuntimeMessage>(
 
 export const STREAM_PORT_NAME = 'wt-stream';
 
-export type StreamPortInit = { items: TranslationItem[]; domain?: string };
+export type StreamPortInit = { items: TranslationItem[]; domain?: string; pageLanguage?: string | null };
 export type StreamPortMessage =
   | { type: 'delta'; key: string; delta: string }
   | { type: 'done'; key: string; text: string }
@@ -243,6 +251,7 @@ export type TabCommand =
   | { type: 'wt:translate-image'; v?: number; url: string }
   /** 3.0 (pillar G): toggle the subtitle layer on the active video. */
   | { type: 'wt:toggle-subtitles'; v?: number }
+  | { type: 'wt:export-srt'; v?: number }
   /** 3.0 (pillar H): repeat the last selection translation (Alt+Q). */
   | { type: 'wt:repeat-selection'; v?: number }
   /** 3.0 (pillar H): re-submit persisted in-flight tasks after SW restart. */
@@ -255,6 +264,7 @@ export type TabCommand =
 export type TabCommandResponse<C extends TabCommand> =
   C extends { type: 'wt:get-state' } ? PageState :
   C extends { type: 'wt:collect-export' } ? { entries: ExportEntry[]; title: string } :
+  C extends { type: 'wt:export-srt' } ? { srt: string; title: string } :
   C extends { type: 'wt:open-pdf-viewer' } ? { ok: true; url: string } :
   C extends { type: 'wt:transcribe-media' } ? { ok: boolean; skipped?: string; error?: string } :
   { ok: true };

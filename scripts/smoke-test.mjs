@@ -10,7 +10,7 @@
  *    site rules, selection translate, SSE streaming hover, bilingual export,
  *    the REAL .NET gateway via Native Messaging, and failover chains.
  *
- * Note: branded Chrome ignores --load-extension, so Edge is used.
+ * The DevTools pipe loads the unpacked build and returns its extension ID.
  *
  * Env overrides (M-91): EDGE_PATH, SMOKE_PORT_PAGE / SMOKE_PORT_API /
  * SMOKE_PORT_XORIGIN, SMOKE_CDP_PORT, FFMPEG_PATH.
@@ -106,10 +106,11 @@ const iframesPage = `<!doctype html>
   <iframe id="cross-origin" src="http://127.0.0.1:${PORT_XORIGIN}/iframe-child.html" width="400" height="200"></iframe>
 </body></html>`;
 
+const selectionText = 'Selecting this sentence should reveal a floating translate button nearby.';
 const selectionPage = `<!doctype html>
 <html><head><meta charset="utf-8"><title>Selection</title></head>
 <body>
-  <p id="sel-p">Selecting this sentence should reveal a floating translate button nearby.</p>
+  <p id="sel-p">${selectionText}</p>
 </body></html>`;
 
 const navPage = `<!doctype html>
@@ -448,6 +449,7 @@ function startMockApi() {
         const full = translations[0];
         // Emit in growing chunks so the smoke test can observe increments.
         const chunks = [full.slice(0, 6), full.slice(6, 20), full.slice(20)];
+        if (texts[0] === selectionText) chunks.unshift('fixture reasoning', '\n</thi', 'nk>');
         for (const chunk of chunks) {
           if (chunk === '') continue;
           res.write(
@@ -597,17 +599,49 @@ async function waitForTarget(port, predicate, label, timeoutMs = 20000) {
   );
 }
 
-/** Locate our extension by finding the SW target that serves background.js. */
-async function findExtensionId(port) {
-  const sw = await waitForTarget(
-    port,
-    (t) => t.type === 'service_worker' && t.url.endsWith('/background.js'),
-    'our service worker',
-    30000,
-  );
-  const m = sw.url.match(/chrome-extension:\/\/([a-z]+)\//);
-  if (!m) throw new Error(`cannot parse extension id from ${sw.url}`);
-  return m[1];
+/** Use the browser pipe for extension installation, then use target WebSockets. */
+function loadUnpackedExtension(browser, dir) {
+  const input = browser.stdio[3];
+  const output = browser.stdio[4];
+  return new Promise((resolve, reject) => {
+    let buffer = '';
+    const finish = (error, id) => {
+      clearTimeout(timer);
+      output.off('data', onData);
+      browser.off('exit', onExit);
+      browser.off('error', onError);
+      if (error) reject(error);
+      else resolve(id);
+    };
+    const onError = (error) => finish(error);
+    const onExit = () => finish(new Error('Edge exited before the extension was loaded'));
+    const onData = (chunk) => {
+      buffer += chunk;
+      for (let end = buffer.indexOf('\0'); end !== -1; end = buffer.indexOf('\0')) {
+        let message;
+        try {
+          message = JSON.parse(buffer.slice(0, end));
+        } catch {
+          finish(new Error('Edge returned an invalid DevTools pipe response'));
+          return;
+        }
+        buffer = buffer.slice(end + 1);
+        if (message.id !== 1) continue;
+        const id = message.result?.id;
+        if (/^[a-p]{32}$/.test(id ?? '')) finish(null, id);
+        else finish(new Error(message.error?.message ?? 'Edge did not return an extension ID'));
+        return;
+      }
+    };
+    const timer = setTimeout(() => finish(new Error('Timed out loading the unpacked extension')), 20000);
+    browser.once('exit', onExit);
+    browser.once('error', onError);
+    input.on('error', onError);
+    output.on('error', onError);
+    output.setEncoding('utf8');
+    output.on('data', onData);
+    input.write(JSON.stringify({ id: 1, method: 'Extensions.loadUnpacked', params: { path: dir } }) + '\0');
+  });
 }
 /* ----------------------------------- main ------------------------------------ */
 
@@ -786,16 +820,17 @@ const browserArgs = [
   '--no-default-browser-check',
   '--disable-gpu',
   '--disable-sync',
-  '--load-extension=' + distDir,
+  '--remote-debugging-pipe',
+  '--enable-unsafe-extension-debugging',
   `--remote-debugging-port=${PORT_CDP}`,
   '--user-data-dir=' + profileDir,
-  `http://127.0.0.1:${PORT_PAGE}/`,
+  'about:blank',
 ];
 if (!existsSync(BROWSER)) {
   throw new Error(`Edge not found at ${BROWSER}. Set EDGE_PATH to msedge.exe.`);
 }
 const browser = spawn(BROWSER, browserArgs, {
-  stdio: 'ignore',
+  stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
   env: { ...process.env, POLYPAGE_GATEWAY_CONFIG: gatewayConfigPath },
 });
 
@@ -917,6 +952,19 @@ async function closePage(browserCdp, urlPrefix) {
   await sleep(300);
 }
 
+async function visitReaderPage(viewer, number, selector) {
+  await viewer.eval(`(() => {
+    const field = document.querySelector('#page-number');
+    field.value = '${number}';
+    document.querySelector('#page-jump').requestSubmit();
+  })()`);
+  for (let i = 0; i < 60; i++) {
+    if (await viewer.eval(`!!document.querySelector(${JSON.stringify(`[data-page="${number}"] ${selector}`)})`)) return;
+    await sleep(150);
+  }
+  throw new Error(`Page ${number} did not show ${selector}`);
+}
+
 async function saveSettingsThroughExtension(payload) {
   const res = await ext.eval(
     `chrome.runtime.sendMessage({ type: 'save-settings', settings: ${payload} })`,
@@ -925,9 +973,11 @@ async function saveSettingsThroughExtension(payload) {
 }
 
 try {
-  console.log('Waiting for extension service worker...');
-  extensionId = await findExtensionId(PORT_CDP);
-  check('extension loaded (service worker registered)', true);
+  const builtManifest = JSON.parse(await readFile(path.join(distDir, 'manifest.json'), 'utf8'));
+  extensionId = await loadUnpackedExtension(browser, distDir);
+  const extensionOrigin = `chrome-extension://${extensionId}`;
+  const workerUrl = `${extensionOrigin}/${builtManifest.background.service_worker}`;
+  const isExtensionWorker = (target) => target.type === 'service_worker' && target.url === workerUrl;
 
   // Now that we know the extension id, refresh the host manifest's
   // allowed_origins so connectNative will accept it.
@@ -942,9 +992,10 @@ try {
   }
 
   // Open the extension's options page via the browser-level debugger.
+  await waitForTarget(PORT_CDP, (t) => t.type === 'page' && t.url === 'about:blank', 'Edge blank tab');
   const version = await fetchJson(`http://127.0.0.1:${PORT_CDP}/json/version`);
   const browserCdp = await CDP.connect(version.webSocketDebuggerUrl);
-  const optionsUrl = `chrome-extension://${extensionId}/options/options.html`;
+  const optionsUrl = `${extensionOrigin}/${builtManifest.options_page}`;
   await openPage(browserCdp, optionsUrl);
 
   const optionsTarget = await waitForTarget(
@@ -954,6 +1005,8 @@ try {
   );
   ext = await CDP.connect(optionsTarget.webSocketDebuggerUrl);
   await ext.send('Runtime.enable');
+  await waitForTarget(PORT_CDP, isExtensionWorker, 'PolyPage service worker', 30000);
+  check('extension loaded (service worker registered)', true);
 
   // Wait for onInstalled to finish writing defaults, then overwrite through
   // the real save-settings message (which also refreshes the SW's settings cache).
@@ -1029,11 +1082,13 @@ try {
   /* ============================ 1.0 baseline suite ============================ */
 
   const pageUrl = `http://127.0.0.1:${PORT_PAGE}/`;
+  await openPage(browserCdp, pageUrl);
   let state = null;
   for (let i = 0; i < 25; i++) {
     try {
       state = await ext.eval(sendToTabWithUrl(pageUrl, `{ type: 'wt:get-state' }`), 5000);
-      break;
+      if (state?.total >= 4) break;
+      await sleep(200);
     } catch {
       await sleep(400);
     }
@@ -1384,7 +1439,7 @@ try {
   let frames = [];
   for (let i = 0; i < 30; i++) {
     const res = await ext.eval(
-      `chrome.runtime.sendMessage({ v: 2, type: 'get-frame-states', tabId: ${iframesTabId} })`,
+      `chrome.runtime.sendMessage({ type: 'get-frame-states', tabId: ${iframesTabId} })`,
     );
     frames = res?.frames ?? [];
     if (frames.length >= 3 && frames.every((f) => f.state.active)) break;
@@ -1431,7 +1486,7 @@ try {
   if (!xoriginOk) {
     for (let i = 0; i < 20; i++) {
       const res = await ext.eval(
-        `chrome.runtime.sendMessage({ v: 2, type: 'get-frame-states', tabId: ${iframesTabId} })`,
+        `chrome.runtime.sendMessage({ type: 'get-frame-states', tabId: ${iframesTabId} })`,
       );
       const xframe = (res?.frames ?? []).find((f) => (f.state.frameUrl ?? '').startsWith(`http://127.0.0.1:${PORT_XORIGIN}`));
       if (xframe && xframe.state.translated >= 2 && xframe.state.failed === 0) {
@@ -1485,17 +1540,41 @@ try {
   }
   check('selection shows floating translate button', selBtnVisible === true);
 
-  // Click the button inside the shadow root; panel must show the translation.
-  await selectionClient.eval(`
-    document.querySelector('.wt-selection-host')?.shadowRoot?.querySelector('.wt-sel-btn')?.click()`);
+  // Observe the actual panel, then click its button so the request tests the
+  // settings-to-content path as well as the streaming port.
+  const selectionSseBefore = mock.sseCount();
+  await selectionClient.eval(`(() => {
+    const shadow = document.querySelector('.wt-selection-host').shadowRoot;
+    const panel = shadow.querySelector('.wt-sel-panel');
+    const text = panel.querySelector('.wt-sel-text');
+    const updates = [];
+    new MutationObserver(() => {
+      if (panel.getAttribute('aria-busy') === 'true') updates.push(text.textContent);
+    }).observe(text, { childList: true, subtree: true, characterData: true });
+    window.__smokeSelectionUpdates = updates;
+    shadow.querySelector('.wt-sel-btn').click();
+  })()`);
+  const completedSelectionText = `document.querySelector('.wt-selection-host')?.shadowRoot
+    ?.querySelector('.wt-sel-panel[aria-busy="false"] .wt-sel-text')?.textContent ?? ''`;
   let panelText = '';
   for (let i = 0; i < 30; i++) {
-    panelText = await selectionClient.eval(`
-      document.querySelector('.wt-selection-host')?.shadowRoot?.querySelector('.wt-sel-text')?.textContent ?? ''`);
+    panelText = await selectionClient.eval(completedSelectionText);
     if (panelText.includes('[译]')) break;
     await sleep(400);
   }
-  check('selection panel shows translation', panelText.includes('[译]'), JSON.stringify(panelText));
+  const selectionUpdates = await selectionClient.eval('window.__smokeSelectionUpdates ?? []');
+  check('selection click uses SSE', mock.sseCount() === selectionSseBefore + 1);
+  check('selection panel shows final translation', panelText === `[译] ${selectionText}`, JSON.stringify(panelText));
+  check(
+    'selection panel shows an intermediate translation',
+    selectionUpdates.some((text) => text.startsWith('[译]') && text.length < panelText.length && panelText.startsWith(text)),
+    JSON.stringify(selectionUpdates),
+  );
+  check(
+    'selection panel hides split think tags and the preceding reasoning',
+    selectionUpdates.every((text) => !/fixture reasoning|<\/?thi/i.test(text)),
+    JSON.stringify(selectionUpdates),
+  );
   const panelIsolated = await selectionClient.eval(`
     (() => {
       const host = document.querySelector('.wt-selection-host');
@@ -1622,7 +1701,7 @@ try {
   let exportEntries = [];
   for (let i = 0; i < 30; i++) {
     const res = await ext.eval(
-      `chrome.runtime.sendMessage({ v: 2, type: 'get-export-payload', tabId: ${mainTabId} })`,
+      `chrome.runtime.sendMessage({ type: 'get-export-payload', tabId: ${mainTabId} })`,
     );
     exportEntries = res?.ok ? res.entries : [];
     if (exportEntries.length >= 4 && exportEntries.every((e) => e.status === 'done')) break;
@@ -1719,8 +1798,12 @@ try {
   });
   check('same-language guard settings saved', await saveSettingsThroughExtension(sameLangSettings));
   await page.eval(`location.reload()`);
-  await sleep(1500);
-  const guardState = await ext.eval(sendToTabWithUrl(pageUrl, `{ type: 'wt:get-state' }`));
+  let guardState;
+  for (let i = 0; i < 40; i++) {
+    guardState = await ext.eval(sendToTabWithUrl(pageUrl, `{ type: 'wt:get-state' }`)).catch(() => null);
+    if (guardState?.pageLanguage && guardState.autoSkipped) break;
+    await sleep(250);
+  }
   check(
     'auto-translate skipped when page language == target',
     guardState?.autoSkipped === true && guardState?.active === false,
@@ -1801,9 +1884,7 @@ try {
   );
   let repeatPanel = '';
   for (let i = 0; i < 30; i++) {
-    repeatPanel = await repeatClient.eval(
-      `document.querySelector('.wt-selection-host')?.shadowRoot?.querySelector('.wt-sel-text')?.textContent ?? ''`,
-    );
+    repeatPanel = await repeatClient.eval(completedSelectionText);
     if (repeatPanel.includes('[译]')) break;
     await sleep(400);
   }
@@ -1825,7 +1906,7 @@ try {
     })()`);
   check(
     'repeat-selection replays last panel without a selection',
-    replayed?.display === 'block' && (replayed?.text ?? '').includes('[译]'),
+    replayed?.display === 'block' && replayed.text === repeatPanel,
     JSON.stringify(replayed),
   );
   // Speak button exists (capability probe may disable it in headless).
@@ -2149,9 +2230,11 @@ try {
   const viewerUrl = `chrome-extension://${extensionId}/viewer/pdf-viewer.html?src=${encodeURIComponent(pdfSrc)}`;
   await openPage(browserCdp, viewerUrl);
   const viewer = await pageFor(viewerUrl);
-  // Scroll so lazy pages (incl. the scanned one) enter the observer margin.
   await sleep(800);
-  await viewer.eval(`window.scrollTo(0, document.body.scrollHeight)`);
+  await visitReaderPage(viewer, 1, '.dst:not(.pending):not(.error)');
+  await visitReaderPage(viewer, 2, '.dst:not(.pending):not(.error)');
+  await visitReaderPage(viewer, 3, '.dst:not(.pending):not(.error)');
+  await visitReaderPage(viewer, 4, '.ocr-page-btn');
   let pdfDst = [];
   for (let i = 0; i < 60; i++) {
     pdfDst = await viewer.eval(`[...document.querySelectorAll('.para .dst')].map((d) => d.textContent)`);
@@ -2219,7 +2302,9 @@ try {
   await openPage(browserCdp, viewerUrl);
   const viewer2 = await pageFor(viewerUrl);
   await sleep(800);
-  await viewer2.eval(`window.scrollTo(0, document.body.scrollHeight)`);
+  await visitReaderPage(viewer2, 1, '.dst:not(.pending):not(.error)');
+  await visitReaderPage(viewer2, 2, '.dst:not(.pending):not(.error)');
+  await visitReaderPage(viewer2, 3, '.dst:not(.pending):not(.error)');
   let pdfDst2 = [];
   for (let i = 0; i < 60; i++) {
     pdfDst2 = await viewer2.eval(`[...document.querySelectorAll('.para .dst')].map((d) => d.textContent)`);
@@ -2246,9 +2331,7 @@ try {
   await sleep(500); // tasks now recorded in-flight against the slow endpoint
 
   const targetsBeforeKill = await fetchJson(`http://127.0.0.1:${PORT_CDP}/json`);
-  const swTarget = targetsBeforeKill.find(
-    (t) => t.type === 'service_worker' && t.url.endsWith('/background.js'),
-  );
+  const swTarget = targetsBeforeKill.find(isExtensionWorker);
   check('service worker target located for the kill', !!swTarget);
   if (swTarget) {
     await browserCdp.send('Target.closeTarget', { targetId: swTarget.id });
@@ -2291,7 +2374,8 @@ try {
   await openPage(browserCdp, pdfResumeUrl);
   const pdfResumeClient = await pageFor(pdfResumeUrl);
   await sleep(800);
-  await pdfResumeClient.eval(`window.scrollTo(0, document.body.scrollHeight)`);
+  await visitReaderPage(pdfResumeClient, 1, '.dst.pending');
+  await visitReaderPage(pdfResumeClient, 2, '.dst.pending');
   let sawPending = false;
   for (let i = 0; i < 40; i++) {
     const texts = await pdfResumeClient.eval(
@@ -2305,9 +2389,8 @@ try {
   }
   check('PDF resume: paragraphs in-flight before SW kill', sawPending === true);
   const targetsBeforePdfKill = await fetchJson(`http://127.0.0.1:${PORT_CDP}/json`);
-  const swPdf = targetsBeforePdfKill.find(
-    (t) => t.type === 'service_worker' && t.url.endsWith('/background.js'),
-  );
+  const swPdf = targetsBeforePdfKill.find(isExtensionWorker);
+  check('PDF resume: PolyPage service worker target located for the kill', !!swPdf);
   if (swPdf) {
     await browserCdp.send('Target.closeTarget', { targetId: swPdf.id });
   }
@@ -2350,7 +2433,7 @@ try {
   if (gatewayInstalled) {
     // host-status probe through the background.
     const hostStatus = await ext.eval(
-      `chrome.runtime.sendMessage({ v: 2, type: 'host-status' })`,
+      `chrome.runtime.sendMessage({ type: 'host-status', hostName: ${JSON.stringify(HOST_NAME)} })`,
     );
     check(
       'options host-status detects installed gateway',
@@ -2433,7 +2516,7 @@ try {
           maxTokens: 4096,
           headers: {},
           enabled: true,
-          hostName: 'com.example.not-installed',
+          hostName: 'com.skymly.polypage.smoke.missing',
           backend: '',
           fallbackProviderId: 'mock',
         },
@@ -2497,6 +2580,7 @@ try {
     /* best effort */
   }
   await rm(path.dirname(gatewayConfigPath), { recursive: true, force: true }).catch(() => {});
+  await rm(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
 }
 
 console.log(

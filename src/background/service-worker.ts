@@ -33,6 +33,8 @@ import { computeOcrAvailable, imageContextMenuState, tesseractRuntimeAvailable }
 import type { AsrResponse, OcrResponse, RuntimeMessage, StreamPortInit, StreamPortMessage } from '../messaging/messages';
 import { STREAM_PORT_NAME } from '../messaging/messages';
 import { createProvider, toProviderError } from '../providers/provider';
+import { listProviderModels } from '../providers/modelCatalog';
+import { openCodeGoQuotaStatus, startOpenCodeGoQuotaMonitor } from './opencodeGoQuota';
 import { base64ToBytes } from '../shared/binaryChunk';
 import { nativeRequest } from './nativePort';
 import type { GatewayCapabilities } from '../shared/nativeRpc';
@@ -45,7 +47,7 @@ import '../providers/google-translate';
 import '../providers/native-host';
 import { pingNativeHost } from './nativePort';
 import { cacheClear, cacheStats, ChromeTranslationCache } from '../storage/cache';
-import { applyFullSettingsSave, loadSettings, normalizeSettings, saveSettings } from '../storage/settings';
+import { applyFullSettingsSave, loadSettings, normalizeProvider, normalizeSettings, saveSettings } from '../storage/settings';
 import { IdbTmStore, TranslationMemory } from '../storage/tm';
 import {
   IdbOcrPackStore,
@@ -73,7 +75,7 @@ import { OcrRoundTrip } from '../ocr/roundtrip';
 import { AsrRoundTrip } from '../asr/roundtrip';
 import { ChromeOcrCache, ocrCacheClear } from '../ocr/resultCache';
 import { TranslationPipeline } from '../translation/pipeline';
-import { effectiveLanguages, isProviderConfigured } from '../translation/context';
+import { buildFailoverChain, effectiveLanguages, isProviderConfigured } from '../translation/context';
 import { providerCapabilities } from '../providers/capabilities';
 import { renderGlossary } from '../shared/siteRules';
 import type {
@@ -168,9 +170,22 @@ function activeProviderCapabilities(settings: Settings) {
   return providerCapabilities(provider, instance, lastGatewayCaps, gatewayProbed);
 }
 
+function imageRoute(settings: Settings): string {
+  const provider = settings.providers.find(p => p.id === settings.activeProviderId);
+  const ready = provider && isProviderConfigured(provider);
+  if (settings.imageTranslate.engine === 'llm-vision') {
+    return ready ? `图片发送至 ${provider.name} 识别并翻译` : '请先配置视觉翻译服务';
+  }
+  if (!ready) return '本机识别，仅提取文字';
+  const backups = buildFailoverChain(settings, provider.id)
+    .map(id => settings.providers.find(p => p.id === id)?.name).filter(Boolean);
+  return `本机识别，文字发给 ${provider.name}${backups.length ? `（备用：${backups.join('、')}）` : ''}`;
+}
+
 function buildContentSettings(s: Settings, tabUrl?: string): ContentSettings {
   const caps = activeProviderCapabilities(s);
   const vision = caps.vision;
+  const provider = s.providers.find((p) => p.id === s.activeProviderId);
   return {
     defaultDisplayMode: s.defaultDisplayMode,
     autoTranslate: s.autoTranslate,
@@ -181,10 +196,13 @@ function buildContentSettings(s: Settings, tabUrl?: string): ContentSettings {
     inlineBudget: s.inlineBudget,
     viewportBudget: s.viewportBudget,
     defaultTargetLanguage: s.defaultTargetLanguage,
+    draftTargetLanguage: s.draftTargetLanguage,
     languageDetection: s.languageDetection,
     selectionSpeak: s.selectionSpeak,
+    selectionTargetLanguage: provider ? effectiveLanguages(s, provider).target : s.defaultTargetLanguage,
     imageTranslateEnabled: s.imageTranslate.enabled,
     imageTranslateTrigger: s.imageTranslate.trigger,
+    imageRoute: imageRoute(s),
     visionSupported: vision,
     subtitlesEnabled: s.subtitles.enabled,
     subtitleBilingual: s.subtitles.bilingual,
@@ -383,6 +401,7 @@ async function handleTranslate(
     items.map((item) => ({
       text: item.text,
       cacheScope: item.cacheScope,
+      documentContext: item.documentContext,
       key: item.key,
       domain,
       tabId,
@@ -419,7 +438,9 @@ async function handleStreamRequest(port: chrome.runtime.Port, init: StreamPortIn
       text: item.text,
       key: item.key,
       cacheScope: item.cacheScope,
+      documentContext: item.documentContext,
       domain: init.domain,
+      pageLanguage: init.pageLanguage,
     })),
     {
       immediate: true,
@@ -726,7 +747,7 @@ function setupContextMenus(settings?: Settings): void {
         if (menu.create) {
           chrome.contextMenus.create({
             id: MENU_TRANSLATE_IMAGE,
-            title: menu.title,
+            title: menu.enabled ? `翻译图片文字 · ${imageRoute(settings)}` : menu.title,
             contexts: ['image'],
             enabled: menu.enabled,
           });
@@ -809,6 +830,12 @@ chrome.runtime.onMessage.addListener(
           case 'cancel-translations':
             if (sender.tab?.id !== undefined) pipeline.cancelTab(sender.tab.id);
             sendResponse({ ok: true });
+            break;
+          case 'translate-draft':
+            sendResponse(await pipeline.translate(message.texts.map((text, index) => ({
+              text, key: String(index), draft: true, domain: message.domain,
+              tabId: sender.tab?.id, frameId: sender.frameId,
+            })), { immediate: message.texts.length === 1 }));
             break;
           case 'translate-selection': {
             const settings = await getSettings();
@@ -945,6 +972,26 @@ chrome.runtime.onMessage.addListener(
               break;
             }
             sendResponse(await handleTestProvider(normalizeProviderSafe(message.provider)));
+            break;
+          case 'list-provider-models': {
+            if (!isExtensionPageSender(sender, extensionOrigin)) {
+              sendResponse({ ok: false, error: PRIVILEGED_SETTINGS_DENIED });
+              break;
+            }
+            const provider = normalizeProvider(message.provider);
+            if (!provider) {
+              sendResponse(kindedFailure('config', '翻译服务配置无效'));
+              break;
+            }
+            sendResponse({ ok: true, models: await listProviderModels(provider) });
+            break;
+          }
+          case 'opencode-go-quota':
+            if (!isExtensionPageSender(sender, extensionOrigin)) {
+              sendResponse({ ok: false, error: PRIVILEGED_SETTINGS_DENIED });
+              break;
+            }
+            sendResponse({ ok: true, status: await openCodeGoQuotaStatus(message.providerId, message.apiKey, message.refresh === true) });
             break;
           case 'get-cache-stats':
             sendResponse(await cacheStats());
@@ -1248,6 +1295,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 void getSettings(true)
   .then((s) => setupContextMenus(s))
   .catch(() => setupContextMenus());
+startOpenCodeGoQuotaMonitor();
 
 // 3.0 resume: recover persisted in-flight tasks on every SW start.
 void recoverInflightTasks();

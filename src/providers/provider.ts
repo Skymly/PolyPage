@@ -10,7 +10,7 @@
  * single-shot translateTexts() result.
  */
 import { MAX_RETRIES } from '../shared/constants';
-import type { ErrorKind, ProviderConfig, ProviderType } from '../shared/types';
+import type { DocumentContext, ErrorKind, ProviderConfig, ProviderType } from '../shared/types';
 
 export class ProviderError extends Error {
   constructor(
@@ -34,10 +34,11 @@ export interface TranslationContext {
   domain?: string;
   /** Optional glossary text, available as {{glossary}} in prompt templates. */
   glossary?: string;
+  documentContext?: DocumentContext;
 }
 
-/** Incremental streaming callback. */
-export type StreamDeltaHandler = (delta: string) => void;
+/** `separatedReasoning` indicates the response uses a distinct reasoning channel. */
+export type StreamDeltaHandler = (delta: string, separatedReasoning?: boolean) => void;
 
 export interface TranslationProvider {
   readonly config: ProviderConfig;

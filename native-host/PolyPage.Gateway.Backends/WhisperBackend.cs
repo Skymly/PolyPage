@@ -14,6 +14,8 @@ public sealed class WhisperBackendConfig
     public string Model { get; set; } = "whisper-1";
     public string ApiKey { get; set; } = "";
     public string? Command { get; set; }
+    /// <summary>Declared audio container extensions, e.g. ["wav", "webm", "mp4"]. CLI only.</summary>
+    public string[]? CommandInputFormats { get; set; }
     public int TimeoutMs { get; set; } = 180000;
 }
 
@@ -25,14 +27,39 @@ public sealed class WhisperBackend : IGatewayBackend
 {
     private static readonly HttpClient Http = new() { Timeout = Timeout.InfiniteTimeSpan };
     private readonly WhisperBackendConfig _config;
+    private readonly string[]? _inputFormats;
 
-    public WhisperBackend(WhisperBackendConfig config) => _config = config;
+    public WhisperBackend(WhisperBackendConfig config)
+    {
+        _config = config;
+        if (string.IsNullOrWhiteSpace(config.Command)) return;
+        if (config.CommandInputFormats is { } formats)
+        {
+            _inputFormats = formats.Select(s => s?.Trim().TrimStart('.').ToLowerInvariant() ?? "")
+                .Where(s => s is "flac" or "mp3" or "ogg" or "wav" or "webm" or "mp4")
+                .Distinct().ToArray();
+            return;
+        }
+        // Recognize the stock executable, leaving custom decoders compatible.
+        string file;
+        try { (file, _) = WhisperCli.SplitCommandLine(config.Command); }
+        catch (GatewayBackendException)
+        {
+            // An unusable command must not prevent other backends from starting.
+            _inputFormats = [];
+            return;
+        }
+        var executable = Path.GetFileName(file).ToLowerInvariant();
+        if (executable is "whisper-cli" or "whisper-cli.exe" or "main" or "main.exe")
+            _inputFormats = ["flac", "mp3", "ogg", "wav"];
+    }
 
     public string Id => _config.Id;
     public string Name => _config.Name;
     public string Kind => "whisper";
     public BackendCapabilities Capabilities =>
-        new(false, 1, 1, SupportsVision: false, SupportsAsr: true, SupportsText: false);
+        new(false, 1, 1, SupportsVision: false, SupportsAsr: true, SupportsText: false,
+            AsrInputFormats: _inputFormats);
 
     public Task<string[]> TranslateAsync(IReadOnlyList<string> texts, TranslateContext ctx, CancellationToken ct)
         => throw new GatewayBackendException(RpcCodes.Config, "Whisper 后端只支持 transcribe，不支持文本翻译");
@@ -41,9 +68,16 @@ public sealed class WhisperBackend : IGatewayBackend
 
     public Task<BackendHealth> ProbeAsync(CancellationToken ct)
     {
-        return Task.FromResult(!string.IsNullOrWhiteSpace(_config.Command)
-            ? new BackendHealth(false, "whisper.cpp 命令已配置（未探测可执行文件）")
-            : BackendHealth.HttpConfiguration(_config.Url));
+        if (string.IsNullOrWhiteSpace(_config.Command))
+            return Task.FromResult(BackendHealth.HttpConfiguration(_config.Url));
+        var formats = _inputFormats switch
+        {
+            null => "包装命令须自行解码浏览器音频（WebM 或 MP4）",
+            [] => "commandInputFormats 未列出有效的音频格式",
+            _ => $"输入格式 {string.Join(", ", _inputFormats)}",
+        };
+        return Task.FromResult(new BackendHealth(false,
+            $"whisper.cpp 命令已配置（未探测可执行文件）。{formats}。WebM 或 MP4 需要 FFmpeg 等解码支持。"));
     }
 
     public async Task<TranscriptResult?> TranscribeAsync(byte[] audio, string mime, TranslateContext ctx, CancellationToken ct)
@@ -59,7 +93,12 @@ public sealed class WhisperBackend : IGatewayBackend
             "audio/webm" => ".webm", _ => ".audio",
         };
         if (!string.IsNullOrWhiteSpace(_config.Command))
+        {
+            if (_inputFormats is not null && !_inputFormats.Contains(extension[1..]))
+                throw new GatewayBackendException(RpcCodes.Config,
+                    $"Whisper 命令不接受 {extension} 输入。请使用支持解码的构建或转码包装器，确认后配置 commandInputFormats。");
             return await TranscribeViaCommandAsync(audio, extension, ct);
+        }
         if (string.IsNullOrWhiteSpace(_config.Url))
             throw new GatewayBackendException(RpcCodes.Config, "Whisper 后端未配置 url 或 command");
         return await TranscribeViaHttpAsync(audio, type, extension, ctx, ct);
@@ -73,11 +112,18 @@ public sealed class WhisperBackend : IGatewayBackend
         using var content = new MultipartFormDataContent();
         var file = new ByteArrayContent(audio);
         file.Headers.ContentType = mime;
-        content.Add(file, "file", "audio" + extension);
-        content.Add(new StringContent(_config.Model), "model");
-        content.Add(new StringContent("verbose_json"), "response_format");
+        // Quote form names for older multipart parsers. Set the ASCII filename
+        // directly so .NET does not add filename* (RFC 7578 §4.2).
+        file.Headers.ContentDisposition = new ContentDispositionHeaderValue("form-data")
+        {
+            Name = "\"file\"",
+            FileName = $"\"audio{extension}\"",
+        };
+        content.Add(file);
+        content.Add(new StringContent(_config.Model), "\"model\"");
+        content.Add(new StringContent("verbose_json"), "\"response_format\"");
         if (!string.IsNullOrWhiteSpace(ctx.Source) && ctx.Source != "auto")
-            content.Add(new StringContent(ctx.Source), "language");
+            content.Add(new StringContent(ctx.Source), "\"language\"");
         using var req = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
         if (!string.IsNullOrWhiteSpace(_config.ApiKey))
             req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {_config.ApiKey}");

@@ -38,6 +38,75 @@ public class WhisperBackendTests : IDisposable
         });
     }
 
+    [Theory]
+    [InlineData("whisper-cli.exe", "audio/webm;codecs=opus", "webm")]
+    [InlineData("whisper-cli", "audio/mp4", "mp4")]
+    [InlineData("main.exe", "audio/webm", "webm")]
+    public async Task StandardCliRejectsUnsupportedContainersBeforeLaunch(string file, string mime, string format)
+    {
+        var backend = new WhisperBackend(new()
+        {
+            Command = $"\"{Path.Combine(_dir, file)}\" -m \"{{model}}\" -f \"{{input}}\"",
+        });
+        var health = await backend.ProbeAsync(default);
+        Assert.False(health.Ok);
+        Assert.Contains("FFmpeg", health.Detail);
+        var error = await Assert.ThrowsAsync<GatewayBackendException>(() =>
+            backend.TranscribeAsync([1, 2, 3], mime, new("en", "zh"), default));
+        Assert.Equal(RpcCodes.Config, error.RpcCode);
+        Assert.Contains(format, error.Message);
+        Assert.Contains("commandInputFormats", error.Message);
+        Assert.DoesNotContain(_dir, error.Message);
+    }
+
+    [Theory]
+    [InlineData("audio/webm;codecs=opus", "webm")]
+    [InlineData("audio/mp4", "mp4")]
+    [InlineData("audio/x-wav", "wav")]
+    public async Task DeclaredFormatsReachWrapperUnchangedAndTemporaryInputIsDeleted(string mime, string extension)
+    {
+        var script = Path.Combine(_dir, "decode.mjs");
+        File.WriteAllText(script, """
+            import fs from 'node:fs';
+            const p = process.argv[2];
+            console.log(JSON.stringify({text: fs.readFileSync(p).toString('hex') + ' ' + p}));
+            """);
+        var backend = new WhisperBackend(new()
+        {
+            Command = $"\"{NodeExe()}\" \"{script}\" \"{{input}}\"",
+            CommandInputFormats = ["WAV", ".webm", "mp4", "mp4"],
+        });
+        Assert.Equal(new[] { "wav", "webm", "mp4" }, backend.Capabilities.AsrInputFormats);
+        var result = await backend.TranscribeAsync([1, 2, 3], mime, new("en", "zh"), default);
+        Assert.NotNull(result);
+        Assert.StartsWith("010203 ", result.Text);
+        Assert.EndsWith("." + extension, result.Text);
+        Assert.False(File.Exists(result.Text[7..]));
+    }
+
+    [Fact]
+    public async Task MalformedCommandDoesNotPreventOtherBackendsFromLoading()
+    {
+        var backend = new WhisperBackend(new() { Command = "\"\"" });
+        Assert.Empty(backend.Capabilities.AsrInputFormats!);
+        Assert.False((await backend.ProbeAsync(default)).Ok);
+        var error = await Assert.ThrowsAsync<GatewayBackendException>(() =>
+            backend.TranscribeAsync([1, 2, 3], "audio/webm", new("en", "zh"), default));
+        Assert.Equal(RpcCodes.Config, error.RpcCode);
+    }
+
+    [Fact]
+    public void ExplicitDecoderDeclarationOverridesStandardCliDefaultsAndHttpIgnoresIt()
+    {
+        const string command = "whisper-cli -f {input}";
+        Assert.Equal(new[] { "flac", "mp3", "ogg", "wav" },
+            new WhisperBackend(new() { Command = command }).Capabilities.AsrInputFormats);
+        Assert.Equal(new[] { "webm" }, new WhisperBackend(new()
+            { Command = command, CommandInputFormats = ["webm"] }).Capabilities.AsrInputFormats);
+        Assert.Null(new WhisperBackend(new() { Url = "http://127.0.0.1", CommandInputFormats = ["wav"] })
+            .Capabilities.AsrInputFormats);
+    }
+
     [Fact]
     public async Task QuotedPathWithSpacesStartsNodeAndParsesJson()
     {

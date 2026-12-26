@@ -232,6 +232,7 @@ public sealed class GatewayServer
                     supportsStreaming = selectedCaps.SupportsStreaming,
                     supportsVision = selectedCaps.SupportsVision,
                     supportsAsr = selectedCaps.SupportsAsr,
+                    asrInputFormats = selectedCaps.AsrInputFormats,
                     supportsText = selectedCaps.SupportsText,
                     maxBinaryBytes = _maxBinaryBytes,
                     maxBatchItems = selectedCaps.MaxBatchItems,

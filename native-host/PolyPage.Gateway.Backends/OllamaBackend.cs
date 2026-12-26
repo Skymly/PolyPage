@@ -29,6 +29,7 @@ public sealed class OllamaBackend : IGatewayBackend
     private static readonly HttpClient Http = new() { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
 
     private readonly OllamaBackendConfig _config;
+    private string? _discoveredModel;
 
     public OllamaBackend(OllamaBackendConfig config) => _config = config;
 
@@ -117,11 +118,14 @@ public sealed class OllamaBackend : IGatewayBackend
         {
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(3000);
-            var url = $"{_config.BaseUrl.TrimEnd('/')}/api/tags";
-            using var res = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
-            return res.IsSuccessStatusCode
-                ? new BackendHealth(true, $"Ollama 在线 ({new Uri(url).GetLeftPart(UriPartial.Authority).Split('@').Last()})")
-                : new BackendHealth(false, $"Ollama 返回 HTTP {(int)res.StatusCode}");
+            _ = await DiscoverModelAsync(timeoutCts.Token);
+            var origin = new Uri(_config.BaseUrl).GetLeftPart(UriPartial.Authority).Split('@').Last();
+            return new BackendHealth(true, $"Ollama 在线 ({origin})");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (GatewayBackendException e)
+        {
+            return new BackendHealth(false, e.Message);
         }
         catch (Exception)
         {
@@ -159,33 +163,53 @@ public sealed class OllamaBackend : IGatewayBackend
     private async Task<string> ResolveModelAsync(CancellationToken ct)
     {
         if (!string.IsNullOrWhiteSpace(_config.Model)) return _config.Model;
-        try
-        {
-            var url = $"{_config.BaseUrl.TrimEnd('/')}/api/tags";
-            using var res = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
-            if (res.IsSuccessStatusCode)
-            {
-                using var doc = JsonDocument.Parse(await HttpContentLimits.ReadBoundedStringAsync(res.Content, ct));
-                var first = doc.RootElement.GetProperty("models")[0].GetProperty("name").GetString();
-                if (!string.IsNullOrWhiteSpace(first)) return first;
-            }
-        }
-        catch (OperationCanceledException) { throw; }
-        catch (GatewayBackendException) { throw; }
-        catch (Exception e) when (e is HttpRequestException or JsonException or InvalidOperationException or KeyNotFoundException or IndexOutOfRangeException)
-        {
-            // fall through to config error
-        }
-        throw new GatewayBackendException(RpcCodes.Config,
-            "Ollama 未配置模型且无法自动检测（请确认 Ollama 已运行并在 gateway.json 中配置 model）");
+        return _discoveredModel ??= await DiscoverModelAsync(ct);
     }
 
-    private HttpRequestMessage BuildRequest(string userContent, bool stream)
+    private HttpRequestMessage CreateRequest(HttpMethod method, string path)
     {
-        var url = $"{_config.BaseUrl.TrimEnd('/')}/v1/chat/completions";
+        var request = new HttpRequestMessage(method, $"{_config.BaseUrl.TrimEnd('/')}{path}");
+        if (!string.IsNullOrWhiteSpace(_config.ApiKey))
+            request.Headers.Authorization = new("Bearer", _config.ApiKey);
+        return request;
+    }
+
+    private async Task<string> DiscoverModelAsync(CancellationToken ct)
+    {
+        try
+        {
+            using var request = CreateRequest(HttpMethod.Get, "/api/tags");
+            using var res = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (!res.IsSuccessStatusCode)
+            {
+                var code = ClassifyStatus((int)res.StatusCode);
+                var detail = code == RpcCodes.Auth ? "认证失败" : "模型发现失败";
+                throw new GatewayBackendException(code, $"Ollama {detail} (HTTP {(int)res.StatusCode})");
+            }
+            using var doc = JsonDocument.Parse(await HttpContentLimits.ReadBoundedStringAsync(res.Content, ct));
+            var models = doc.RootElement.GetProperty("models");
+            if (models.GetArrayLength() == 0)
+                throw new GatewayBackendException(RpcCodes.Config, "Ollama 模型列表为空，请安装模型或在 gateway.json 中指定 model");
+            var name = models[0].GetProperty("name").GetString();
+            if (string.IsNullOrWhiteSpace(name))
+                throw new GatewayBackendException(RpcCodes.InvalidResponse, "Ollama 模型列表无效");
+            return name;
+        }
+        catch (HttpRequestException e)
+        {
+            throw new GatewayBackendException(RpcCodes.Network, "无法连接 Ollama，请检查地址及服务状态", e);
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException or KeyNotFoundException)
+        {
+            throw new GatewayBackendException(RpcCodes.InvalidResponse, "Ollama 模型列表无效", e);
+        }
+    }
+
+    private HttpRequestMessage BuildRequest(string model, string userContent, bool stream)
+    {
         var body = new Dictionary<string, object?>
         {
-            ["model"] = _config.Model,
+            ["model"] = model,
             ["stream"] = stream,
             ["temperature"] = 0.2,
             ["messages"] = new object[]
@@ -198,25 +222,17 @@ public sealed class OllamaBackend : IGatewayBackend
                 new Dictionary<string, string> { ["role"] = "user", ["content"] = userContent },
             },
         };
-        var req = new HttpRequestMessage(HttpMethod.Post, url)
-        {
-            Content = JsonContent.Create(body),
-        };
-        if (!string.IsNullOrWhiteSpace(_config.ApiKey))
-        {
-            req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {_config.ApiKey}");
-        }
+        var req = CreateRequest(HttpMethod.Post, "/v1/chat/completions");
+        req.Content = JsonContent.Create(body);
         return req;
     }
 
     private async Task<string> ChatVisionAsync(string prompt, string dataUrl, CancellationToken ct)
     {
         var model = await ResolveModelAsync(ct);
-        if (string.IsNullOrEmpty(_config.Model)) _config.Model = model;
-        var url = $"{_config.BaseUrl.TrimEnd('/')}/v1/chat/completions";
         var body = new Dictionary<string, object?>
         {
-            ["model"] = _config.Model,
+            ["model"] = model,
             ["stream"] = false,
             ["temperature"] = 0.2,
             ["messages"] = new object[]
@@ -236,9 +252,8 @@ public sealed class OllamaBackend : IGatewayBackend
                 },
             },
         };
-        using var req = new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(body) };
-        if (!string.IsNullOrWhiteSpace(_config.ApiKey))
-            req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {_config.ApiKey}");
+        using var req = CreateRequest(HttpMethod.Post, "/v1/chat/completions");
+        req.Content = JsonContent.Create(body);
         try
         {
             using var res = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
@@ -267,26 +282,34 @@ public sealed class OllamaBackend : IGatewayBackend
             var fence = trimmed.LastIndexOf("```", StringComparison.Ordinal);
             if (fence >= 0) trimmed = trimmed[..fence];
         }
-        using var doc = JsonDocument.Parse(trimmed);
-        var list = new List<ImageSegment>();
-        foreach (var item in doc.RootElement.EnumerateArray())
+        try
         {
-            var text = item.TryGetProperty("text", out var t) ? t.GetString() ?? "" : "";
-            var translation = item.TryGetProperty("translation", out var tr) ? tr.GetString() ?? "" : "";
-            if (!string.IsNullOrWhiteSpace(text)) list.Add(new ImageSegment(text, translation));
+            using var doc = JsonDocument.Parse(trimmed);
+            var list = new List<ImageSegment>();
+            foreach (var item in doc.RootElement.EnumerateArray())
+            {
+                var text = item.GetProperty("text").GetString();
+                var translation = item.TryGetProperty("translation", out var tr) ? tr.GetString() ?? "" : "";
+                if (string.IsNullOrWhiteSpace(text))
+                    throw new GatewayBackendException(RpcCodes.InvalidResponse, "Ollama 视觉结果缺少原文");
+                list.Add(new ImageSegment(text, translation));
+            }
+            if (list.Count == 0)
+                throw new GatewayBackendException(RpcCodes.InvalidResponse, "Ollama 视觉结果无法解析为 segments");
+            return list;
         }
-        if (list.Count == 0)
-            throw new GatewayBackendException(RpcCodes.InvalidResponse, "Ollama 视觉结果无法解析为 segments");
-        return list;
+        catch (Exception e) when (e is JsonException or InvalidOperationException or KeyNotFoundException)
+        {
+            throw new GatewayBackendException(RpcCodes.InvalidResponse, "Ollama 视觉结果格式无效", e);
+        }
     }
 
     private async Task<string> ChatAsync(string userContent, CancellationToken ct)
     {
         var model = await ResolveModelAsync(ct);
-        if (string.IsNullOrEmpty(_config.Model)) _config.Model = model;
         try
         {
-            using var req = BuildRequest(userContent, false);
+            using var req = BuildRequest(model, userContent, false);
             using var res = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
             if (!res.IsSuccessStatusCode)
             {
@@ -395,11 +418,10 @@ public sealed class OllamaBackend : IGatewayBackend
     private async IAsyncEnumerable<string> ReadDeltasAsync(string userContent, [EnumeratorCancellation] CancellationToken ct)
     {
         var model = await ResolveModelAsync(ct);
-        if (string.IsNullOrEmpty(_config.Model)) _config.Model = model;
         HttpResponseMessage res;
         try
         {
-            using var req = BuildRequest(userContent, stream: true);
+            using var req = BuildRequest(model, userContent, stream: true);
             res = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
         }
         catch (HttpRequestException e)

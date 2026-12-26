@@ -10,7 +10,8 @@ public sealed record BackendCapabilities(
     int MaxBatchChars,
     bool SupportsVision = false,
     bool SupportsAsr = false,
-    bool SupportsText = true);
+    bool SupportsText = true,
+    IReadOnlyList<string>? AsrInputFormats = null);
 
 /// <summary>One OCR/vision segment (spec 4.0 §6.2 translate.image).</summary>
 public sealed record ImageSegment(string Text, string Translation);

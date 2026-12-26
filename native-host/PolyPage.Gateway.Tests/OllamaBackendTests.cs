@@ -11,6 +11,8 @@ public class OllamaBackendTests : IDisposable
     private readonly HttpListener _listener = new();
     private readonly string _baseUrl;
     private int _chatCalls;
+    private readonly List<(string Method, string? Authorization)> _requests = [];
+    private (int Status, string Body) _tags = (200, """{"models":[{"name":"llama3"}]}""");
     private Func<int, (int Status, string Body, bool Sse)> _chat = _ => (200, ChatJson("[\"一\",\"二\"]"), false);
     private string _lastPath = "";
     private string _lastPrompt = "";
@@ -41,10 +43,11 @@ public class OllamaBackendTests : IDisposable
             try
             {
                 _lastPath = ctx.Request.Url?.AbsolutePath ?? "";
+                _requests.Add((ctx.Request.HttpMethod, ctx.Request.Headers["Authorization"]));
                 if (ctx.Request.HttpMethod == "GET" && ctx.Request.RawUrl=="/api/tags")
                 {
                     if(ctx.Request.HasEntityBody) { await Write(ctx,400,"{}","application/json"); continue; }
-                    await Write(ctx, 200, "{\"models\":[{\"name\":\"llama3\"}]}", "application/json");
+                    await Write(ctx, _tags.Status, _tags.Body, "application/json");
                     continue;
                 }
 
@@ -151,6 +154,41 @@ public class OllamaBackendTests : IDisposable
     }
 
     [Fact]
+    public async Task ProbeDiscoveryAndChatUsePerBackendAuth()
+    {
+        var auth = new OllamaBackend(new() { BaseUrl = _baseUrl, ApiKey = "fixture" });
+        Assert.True((await auth.ProbeAsync(default)).Ok);
+        Assert.Equal(new[] { "一", "二" }, await auth.TranslateAsync(["one", "two"], new("en", "zh"), default));
+        Assert.True((await Make().ProbeAsync(default)).Ok);
+        Assert.Equal(new[] { "一", "二" }, await Make().TranslateAsync(["one", "two"], new("en", "zh"), default));
+        Assert.Equal(new (string, string?)[]
+        {
+            ("GET", "Bearer fixture"), ("GET", "Bearer fixture"), ("POST", "Bearer fixture"),
+            ("GET", null), ("POST", null),
+        }, _requests);
+    }
+
+    [Theory]
+    [InlineData(401, "{}", RpcCodes.Auth, "HTTP 401")]
+    [InlineData(403, "{}", RpcCodes.Auth, "HTTP 403")]
+    [InlineData(200, """{"models":[]}""", RpcCodes.Config, "模型列表为空")]
+    [InlineData(200, """{"models":[null]}""", RpcCodes.InvalidResponse, "模型列表无效")]
+    [InlineData(200, "oops", RpcCodes.InvalidResponse, "模型列表无效")]
+    public async Task DiscoveryFailureIsSpecificAndDoesNotReachChat(int status, string body, int code, string detail)
+    {
+        _tags = (status, body);
+        var backend = new OllamaBackend(new() { BaseUrl = _baseUrl, ApiKey = "fixture" });
+        var health = await backend.ProbeAsync(default);
+        Assert.False(health.Ok);
+        Assert.Contains(detail, health.Detail);
+        var ex = await Assert.ThrowsAsync<GatewayBackendException>(() =>
+            backend.TranslateAsync(["hello"], new("en", "zh"), default));
+        Assert.Equal(code, ex.RpcCode);
+        Assert.Contains(detail, ex.Message);
+        Assert.Equal(0, _chatCalls);
+    }
+
+    [Fact]
     public async Task UnreachableServiceDoesNotPassHealthCheck()
     {
         _listener.Stop();
@@ -249,16 +287,27 @@ public class OllamaBackendTests : IDisposable
     [Fact]
     public async Task UnparseableBatchRetriesItemByItemWhenCountAtMostSix()
     {
-        _chat = n => n switch
+        var prompts = new List<string>();
+        _chat = _ =>
         {
-            1 => (200, ChatJson("not a batch"), false),
-            2 => (200, ChatJson("一"), false),
-            _ => (200, ChatJson("二"), false),
+            var prompt = _lastPrompt.ReplaceLineEndings("\n");
+            prompts.Add(prompt);
+            return prompt.Split("\n\n").Last().TrimEnd() switch
+            {
+                "1) one\n2) two" => (200, ChatJson("not a batch"), false),
+                "one" => (200, ChatJson("一"), false),
+                "two" => (200, ChatJson("二"), false),
+                _ => (400, "{}", false),
+            };
         };
         var result = await Make().TranslateAsync(
             new[] { "one", "two" }, new TranslateContext("en", "zh"), CancellationToken.None);
         Assert.Equal(new[] { "一", "二" }, result);
         Assert.Equal(3, _chatCalls);
+        Assert.StartsWith("Translate the following 2 texts from en to zh.\n", prompts[0]);
+        Assert.EndsWith("\n\n1) one\n2) two\n", prompts[0]);
+        const string prefix = "Translate the following text from en to zh. Output ONLY the translation:\n\n";
+        Assert.Equal(new[] { prefix + "one", prefix + "two" }, prompts.Skip(1));
     }
 
     [Fact]
@@ -345,6 +394,23 @@ public class OllamaBackendTests : IDisposable
         Assert.Single(result!.Segments);
         Assert.Equal("HELLO", result.Segments[0].Text);
         Assert.Equal("你好", result.Segments[0].Translation);
+    }
+
+    [Theory]
+    [InlineData("oops")]
+    [InlineData("[1,]")]
+    [InlineData("{}")]
+    [InlineData("[null]")]
+    [InlineData("""[{"text":1}]""")]
+    [InlineData("""[{"text":"HELLO","translation":1}]""")]
+    [InlineData("""[{"text":"HELLO"},{}]""")]
+    public async Task VisionRejectsMalformedContentAsInvalidResponse(string content)
+    {
+        _chat = _ => (200, ChatJson(content), false);
+        var error = await Assert.ThrowsAsync<GatewayBackendException>(() =>
+            Make(vision: true).TranslateImageAsync([1, 2, 3], "image/png", new("en", "zh"), default));
+        Assert.Equal(RpcCodes.InvalidResponse, error.RpcCode);
+        Assert.Equal(1, _chatCalls);
     }
 
     [Fact]

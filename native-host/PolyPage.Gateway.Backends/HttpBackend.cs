@@ -11,6 +11,8 @@ public sealed class HttpBackendConfig
     public string Name { get; set; } = "Corporate HTTP gateway";
     public string Url { get; set; } = "";
     public string Method { get; set; } = "POST";
+    /// <summary>GET repeats q per item. Set false for endpoints accepting only a single text.</summary>
+    public bool BatchGet { get; set; } = true;
     /// <summary>JSON body template with {{texts}}/{{text}}/{{sourceLanguage}}/{{targetLanguage}}/{{apiKey}}.</summary>
     public string BodyTemplate { get; set; } = "";
     /// <summary>Dot path into the JSON response holding the translations.</summary>
@@ -55,7 +57,8 @@ public sealed class HttpBackend : IGatewayBackend
         {
             throw new GatewayBackendException(RpcCodes.Config, $"后端 {Id} 未配置 url");
         }
-        var supportsBatch = _config.BodyTemplate.Contains("{{texts}}");
+        var supportsBatch = _config.Method.Trim().Equals("GET", StringComparison.OrdinalIgnoreCase)
+            ? _config.BatchGet : _config.BodyTemplate.Contains("{{texts}}");
         if (supportsBatch || texts.Count == 1)
         {
             var json = await RequestAsync(texts, ctx, ct);

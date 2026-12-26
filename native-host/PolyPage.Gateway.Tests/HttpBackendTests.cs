@@ -20,6 +20,7 @@ public class HttpBackendTests : IDisposable
     private string _lastAuth = "";
     private string _lastMethod = "";
     private string _lastUrl = "";
+    private int _calls;
 
     public HttpBackendTests()
     {
@@ -44,6 +45,7 @@ public class HttpBackendTests : IDisposable
                 _lastBody = await reader.ReadToEndAsync();
                 _lastAuth = ctx.Request.Headers["Authorization"] ?? "";
                 _lastMethod = ctx.Request.HttpMethod;
+                _calls++;
                 _lastUrl = ctx.Request.Url?.ToString() ?? "";
                 var payload = Encoding.UTF8.GetBytes(_responseJson);
                 ctx.Response.StatusCode = _responseStatus;
@@ -134,20 +136,24 @@ public class HttpBackendTests : IDisposable
         Assert.Equal(RpcCodes.InvalidResponse, ex.RpcCode);
     }
 
-    [Fact]
-    public async Task GetCarriesEachTextAsEncodedQueryDataWithoutARequestBody()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("""{ "q": {{texts}} }""")]
+    [InlineData("""{ "q": {{text}} }""")]
+    public async Task GetCarriesEachTextAsEncodedQueryDataWithoutARequestBody(string? template)
     {
         _responseJson = "{\"data\":{\"translations\":[\"一\",\"二\"]}}";
-        var backend = new HttpBackend(new HttpBackendConfig
+        var config = new HttpBackendConfig
         {
             Id = "get-stub",
             Url = _baseUrl + "get?fixed=1",
             Method = "GET",
             ApiKey = "secret-key",
-            BodyTemplate = "{ \"q\": {{texts}} }",
             ResponsePath = "data.translations",
             TimeoutMs = 5000,
-        });
+        };
+        if (template != null) config.BodyTemplate = template;
+        var backend = new HttpBackend(config);
 
         var result = await backend.TranslateAsync(
             new[] { "one", "two & \"quoted\"" },
@@ -155,6 +161,7 @@ public class HttpBackendTests : IDisposable
             CancellationToken.None);
 
         Assert.Equal(new[] { "一", "二" }, result);
+        Assert.Equal(1, _calls);
         Assert.Equal("GET", _lastMethod);
         Assert.Equal("", _lastBody);
         var uri = new Uri(_lastUrl);
@@ -168,6 +175,23 @@ public class HttpBackendTests : IDisposable
         Assert.Equal("en", query["source"].Single());
         Assert.Equal("zh", query["target"].Single());
         Assert.Equal("secret-key", _lastAuth.Replace("Bearer ", ""));
+    }
+
+    [Fact]
+    public async Task ExplicitSingleGetIgnoresBatchBodyTemplate()
+    {
+        _responseJson = """{"data":{"translations":["ok"]}}""";
+        var backend = new HttpBackend(new HttpBackendConfig
+        {
+            Url = _baseUrl + "translate", Method = " get ", BatchGet = false,
+            BodyTemplate = "{{texts}}", ResponsePath = "data.translations",
+        });
+        var result = await backend.TranslateAsync(["one", "two"], new("en", "zh"), default);
+        Assert.Equal(new[] { "ok", "ok" }, result);
+        Assert.Equal(2, _calls);
+        Assert.Equal("GET", _lastMethod);
+        Assert.Equal("", _lastBody);
+        Assert.Equal("?text=two&q=two&source=en&target=zh", new Uri(_lastUrl).Query);
     }
 
     [Fact]

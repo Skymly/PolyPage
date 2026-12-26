@@ -422,6 +422,7 @@ chrome.runtime.onMessage.addListener(
                 message.windowDuration,
                 message.languageHint,
                 sender.tab?.id,
+                sender.frameId,
               ),
             );
             break;

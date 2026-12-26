@@ -378,6 +378,10 @@ export interface PageState {
   captionlessMedia?: number;
   /** 4.0: memory-cue ASR overlay is active. */
   asrActive?: boolean;
+  asrTranslationStatus?: TranslationStageStatus | 'pending';
+  asrTranslationError?: string;
+  mediaInteraction?: number;
+  exportSource?: string;
   /** Available only for the same media resource after transcription completes. */
   asrWindow?: { start: number; end: number };
   /** 3.0: auto-translate skipped because page language == target language. */
@@ -494,6 +498,9 @@ export interface ContentSettings {
   asrEnabled: boolean;
   asrSupported: boolean;
   asrMaxSeconds: number;
+  asrInputFormats?: string[];
+  asrTextError?: string;
+  subtitleRevision?: string;
   asrConfirmFull: boolean;
   asrMaxUploadMb: number;
   /** 4.1: overlay translations on the source image. */

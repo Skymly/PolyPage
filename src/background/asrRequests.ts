@@ -25,6 +25,7 @@ export async function handleAsrStart(
   windowDuration: number,
   languageHint?: string,
   tabId?: number,
+  frameId = MEDIA_COMMAND_FRAME_ID,
 ): Promise<AsrResponse> {
   const controller = new AbortController();
   asrControllers.set(requestId, { controller, tabId });
@@ -58,7 +59,7 @@ export async function handleAsrStart(
                 await sendTabCommand(
                   tabId,
                   { type: 'wt:asr-partial', requestId, cues },
-                  { frameId: MEDIA_COMMAND_FRAME_ID },
+                  { frameId },
                 );
               } catch {
                 /* tab gone or no receiver */

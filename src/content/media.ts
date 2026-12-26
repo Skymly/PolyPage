@@ -10,7 +10,8 @@
  * the player's source nodes intact, including when the player reuses a node.
  */
 import { sendRuntime } from '../messaging/messages';
-import type { SubtitleState } from '../shared/types';
+import type { SubtitleState, TranslationStageStatus } from '../shared/types';
+import { acceptsAudio, ASR_FORMAT_ERROR } from '../asr/audioFormats';
 import { CueScheduler, mergeMemoryCues, stripVttTags } from './subtitleScheduler';
 import type { CueLike } from './subtitleScheduler';
 import { DomCaptionSession } from './domCaptions';
@@ -112,9 +113,22 @@ class VideoSubtitleController {
   private lastRendered: string | null = null;
   private style: SubtitleStyleConfig = { ...DEFAULT_SUBTITLE_STYLE };
   private memoryCues: CueLike[] = [];
+  private memoryFailureLabel = '翻译失败';
   private fetchEpoch = 0;
 
-  constructor(private readonly media: HTMLMediaElement) {}
+  constructor(
+    private readonly media: HTMLMediaElement,
+    private readonly checkSource: () => void,
+  ) {}
+
+  resetTranslations(): void {
+    if (!this.selected) return;
+    this.fetchEpoch++;
+    this.scheduler.reset();
+    this.lastRendered = null;
+    this.render(null, null);
+    this.tick();
+  }
 
   get hasTracks(): boolean {
     return this.subtitleTracks().length > 0;
@@ -137,6 +151,7 @@ class VideoSubtitleController {
 
   setMemoryCues(cues: CueLike[]): void {
     this.memoryCues = mergeMemoryCues(this.memoryCues, cues);
+    this.memoryFailureLabel = this.memoryCues.some(cue => cue.translation?.trim()) ? '部分字幕翻译失败' : '翻译失败';
     this.lastRendered = null;
     this.ensureLayer();
     if (this.timer === null) this.timer = window.setInterval(this.tick, 250);
@@ -338,6 +353,7 @@ class VideoSubtitleController {
   }
 
   private tick = (): void => {
+    if (this.memoryCues.length) this.checkSource();
     if (!this.active) return;
     this.positionLayer();
     const cues = this.collectCues();
@@ -352,13 +368,13 @@ class VideoSubtitleController {
         return;
       }
       const source = active.map((cue) => stripVttTags(cue.text) || cue.text).filter(Boolean).join('\n');
-      const hasTranslation = active.some((cue) => cue.translation?.trim());
-      const translation = hasTranslation
-        ? active.map((cue) => cue.translation?.trim() || '…').join('\n')
+      const failed = active.some(cue => !!cue.translationError);
+      const translation = failed || active.some(cue => cue.translation?.trim())
+        ? active.map(cue => cue.translationError ? this.memoryFailureLabel + '：' + cue.translationError : cue.translation?.trim() || '…').join('\n')
         : null;
       const renderKey = `memory|${source}|${translation ?? ''}`;
       if (this.lastRendered !== renderKey) {
-        this.render(source || null, translation);
+        this.render(source || null, translation, failed);
         this.lastRendered = renderKey;
       }
       return;
@@ -404,7 +420,8 @@ class VideoSubtitleController {
     }
   }
 
-  private render(source: string | null, translation: string | null): void {
+  private render(source: string | null, translation: string | null, failed = false): void {
+    const lines = cueLineOrder(failed ? 'both' : this.style.bilingual, this.style.swapSrcDst);
     if (!this.cueHost) return;
     const box = this.cueHost.box;
     box.innerHTML = '';
@@ -412,7 +429,7 @@ class VideoSubtitleController {
     if (native) {
       for (const cue of Array.from(native.cues ?? [])) native.removeCue(cue);
       if (source) {
-        const text = cueLineOrder(this.style.bilingual, this.style.swapSrcDst)
+        const text = lines
           .map(kind => kind === 'src' ? source : translation ?? '…').join('\n');
         native.addCue(new VTTCue(0, Number.isFinite(this.media.duration) ? Math.max(1, this.media.duration) : 1e8, text));
       }
@@ -420,14 +437,14 @@ class VideoSubtitleController {
     if (source === null) {
       return;
     }
-    for (const kind of cueLineOrder(this.style.bilingual, this.style.swapSrcDst)) {
+    for (const kind of lines) {
       const row = document.createElement('div');
       row.className = `wt-sub-row wt-sub-${kind}`;
       row.style.background = this.style.background;
       row.textContent = kind === 'src' ? source : (translation ?? '…');
       box.appendChild(row);
     }
-    if (translation !== null) {
+    if (!failed && translation !== null) {
       const mark = document.createElement('button');
       mark.type = 'button';
       mark.className = 'wt-sub-mark';
@@ -460,10 +477,20 @@ class VideoSubtitleController {
 export class SubtitleManager {
   private controllers = new Map<HTMLMediaElement, VideoSubtitleController>();
   private activeVideo: HTMLVideoElement | null = null;
+  private lastActive: HTMLMediaElement | null = null;
+  private contextTarget?: { media: HTMLMediaElement; src: string };
+  private revision?: string;
+  private clock = { start: 0, rate: 1 };
+  interaction?: number;
+  translationStatus?: TranslationStageStatus | 'pending';
+  translationError?: string;
+
+  constructor(private readonly onSourceLost?: () => void) {}
   private clickedMedia: HTMLMediaElement | null = null;
   /** Media that started the current ASR capture; partials must not re-pick. */
   private asrTarget: HTMLMediaElement | null = null;
   private asrSource = '';
+  private detachObserver?: MutationObserver;
   private replayRange?: { start: number; end: number };
   private style: SubtitleStyleConfig = { ...DEFAULT_SUBTITLE_STYLE };
   private domCaptions: DomCaptionSession | null = null;
@@ -487,9 +514,30 @@ export class SubtitleManager {
     if (e.target instanceof HTMLVideoElement) this.activeVideo = e.target;
   };
 
+  private remember(media: HTMLMediaElement): void {
+    this.interaction = Date.now();
+    if (this.controllers.get(media)?.active || media === this.domTarget) this.lastActive = media;
+  }
+
+  private onContext = (e: Event): void => {
+    this.contextTarget = e.isTrusted && e.target instanceof HTMLMediaElement
+      ? { media:e.target, src:e.target.currentSrc || e.target.src } : undefined;
+  };
+
+  takeContextTarget(src: string): HTMLMediaElement | null {
+    const target = this.contextTarget;
+    this.contextTarget = undefined;
+    if (!target?.media.isConnected || (target.media.currentSrc || target.media.src) !== target.src ||
+        (src && target.src !== src)) return null;
+    return target.media;
+  }
+
   private onVideoClick = (e: Event): void => {
     if (e.type === 'focusin' && navigator.userActivation?.isActive === false) return;
-    if (e.target instanceof HTMLMediaElement) this.clickedMedia = e.target;
+    if (e.target instanceof HTMLMediaElement) {
+      this.clickedMedia = e.target;
+      this.remember(e.target);
+    }
     if (e.target instanceof HTMLVideoElement) this.activeVideo = e.target;
   };
 
@@ -501,6 +549,17 @@ export class SubtitleManager {
     this.syncPresentation();
   };
 
+  setTranslationRevision(revision?: string): void {
+    if (this.revision === revision) return;
+    this.revision = revision;
+    for (const controller of this.controllers.values()) controller.resetTranslations();
+    if (this.domCaptions) {
+      const target = this.domTarget;
+      this.restoreSelectors();
+      if (target) this.startSelectors(target);
+    }
+  }
+
   configure(style: SubtitleStyleConfig): void {
     this.style = { ...style };
     for (const controller of this.controllers.values()) {
@@ -511,6 +570,7 @@ export class SubtitleManager {
   wireInteraction(): void {
     if (this.wired) return;
     this.wired = true;
+    document.addEventListener('contextmenu', this.onContext, true);
     document.addEventListener('mouseenter', this.onVideoMouseEnter, true);
     // Native playback controls can consume click before it reaches the media.
     document.addEventListener('pointerdown', this.onVideoClick, true);
@@ -521,6 +581,8 @@ export class SubtitleManager {
 
   private unwireInteraction(): void {
     if (!this.wired) return;
+    this.contextTarget = undefined;
+    document.removeEventListener('contextmenu', this.onContext, true);
     document.removeEventListener('mouseenter', this.onVideoMouseEnter, true);
     document.removeEventListener('pointerdown', this.onVideoClick, true);
     document.removeEventListener('focusin', this.onVideoClick, true);
@@ -559,15 +621,26 @@ export class SubtitleManager {
     }
     if (!this.activeVideo?.isConnected) this.activeVideo = null;
     if (!this.clickedMedia?.isConnected) this.clickedMedia = null;
+    if (!this.lastActive?.isConnected) this.lastActive = null;
+    if (this.domTarget && !this.domTarget.isConnected) this.restoreSelectors();
+    this.checkSource();
+  }
+
+  private forgetSource = (): void => {
+    this.closeAsr();
+    this.onSourceLost?.();
+  };
+
+  private checkSource = (): void => {
     if (this.asrTarget && (!this.asrTarget.isConnected || this.asrTarget.currentSrc !== this.asrSource)) {
-      this.closeAsr();
+      this.forgetSource();
     }
   }
 
   private controllerFor(media: HTMLMediaElement): VideoSubtitleController {
     let controller = this.controllers.get(media);
     if (!controller) {
-      controller = new VideoSubtitleController(media);
+      controller = new VideoSubtitleController(media, this.checkSource);
       this.controllers.set(media, controller);
     }
     return controller;
@@ -598,12 +671,28 @@ export class SubtitleManager {
   }
 
   pinAsrTarget(media: HTMLMediaElement): void {
+    this.closeAsr();
     this.asrTarget = media;
+    this.interaction = Date.now();
+    this.lastActive = media;
+    this.translationStatus = 'pending';
+    // Capture and backend requests can be in flight before the first cue tick.
+    this.detachObserver = new MutationObserver(this.checkSource);
+    this.detachObserver.observe(document, {childList:true, subtree:true});
+    media.addEventListener('emptied', this.forgetSource);
+    media.addEventListener('loadedmetadata', this.checkSource);
     this.asrSource = media.currentSrc;
     this.replayRange = undefined;
   }
 
   closeAsr(): void {
+    this.detachObserver?.disconnect();
+    this.detachObserver = undefined;
+    this.asrTarget?.removeEventListener('emptied', this.forgetSource);
+    this.asrTarget?.removeEventListener('loadedmetadata', this.checkSource);
+    this.translationStatus = undefined;
+    this.translationError = undefined;
+    this.clock = { start:0, rate:1 };
     if (this.asrTarget) this.controllers.get(this.asrTarget)?.restore();
     this.asrTarget = null;
     this.asrSource = '';
@@ -630,9 +719,19 @@ export class SubtitleManager {
     return this.asrTarget;
   }
 
+  setAsrClock(start: number, rate: number): void {
+    this.clock = { start, rate };
+  }
+
   applyAsrPartial(cues: CueLike[]): void {
     const media = this.asrTargetMedia();
-    if (media) this.applyMemoryCues(media, cues);
+    if (!media) return;
+    const { start, rate } = this.clock;
+    this.applyMemoryCues(media, cues.map(cue => ({
+      ...cue,
+      startTime: start + (cue.startTime - start) * rate,
+      endTime: start + (cue.endTime - start) * rate,
+    })));
   }
 
   memoryCueCount(media: HTMLMediaElement): number {
@@ -649,35 +748,35 @@ export class SubtitleManager {
     return this.clickedMedia ?? this.activeVideo ?? (media.length === 1 ? media[0] : null);
   }
 
-  pickCaptionlessMedia(): HTMLMediaElement | null {
-    const media = this.mediaForTranscription();
+  pickCaptionlessMedia(media = this.mediaForTranscription()): HTMLMediaElement | null {
     if (!media || this.controllerFor(media).hasTracks) return null;
     return this.hasDomCaptions() && this.domPlayer?.video === media ? null : media;
   }
 
   state(): SubtitleState {
     const withTracks = this.videos().filter((v) => this.controllerFor(v).hasTracks);
-    if (withTracks.length === 0) {
-      if (!this.hasDomCaptions()) return 'unavailable';
-      return this.domCaptions ? 'on' : 'off';
-    }
-    return withTracks.some((v) => this.controllerFor(v).active) ? 'on' : 'off';
+    const dom = this.hasDomCaptions();
+    if (this.domCaptions || withTracks.some((v) => this.controllerFor(v).active)) return 'on';
+    return withTracks.length || dom ? 'off' : 'unavailable';
   }
 
   /** Toggle subtitles on the active (last-interacted) video (spec §7.1 item 6). */
   toggle(): SubtitleState {
     this.wireInteraction();
     const candidates = this.videos().filter((v) => this.controllerFor(v).hasTracks);
-    if (candidates.length === 0) {
-      if (!this.hasDomCaptions()) return 'unavailable';
-      if (this.domCaptions) this.restoreSelectors();
-      else this.startSelectors();
+    const dom = this.hasDomCaptions() ? this.domPlayer?.video : undefined;
+    const selected = this.clickedMedia instanceof HTMLVideoElement ? this.clickedMedia : this.activeVideo;
+    const target = selected && (selected === dom || candidates.includes(selected)) ? selected
+      : this.domTarget ?? candidates.find(v => this.controllerFor(v).active) ?? candidates[0] ?? dom;
+    if (!target) return 'unavailable';
+    this.interaction = Date.now();
+    this.lastActive = target;
+    if (target === dom || target === this.domTarget) {
+      const closing = target === this.domTarget;
+      this.restoreSelectors();
+      if (!closing) this.startSelectors(target);
       return this.state();
     }
-    const target =
-      this.activeVideo && candidates.includes(this.activeVideo)
-        ? this.activeVideo
-        : candidates[0];
     const controller = this.controllerFor(target);
     if (controller.active) {
       controller.restore();
@@ -690,9 +789,10 @@ export class SubtitleManager {
   }
 
   restoreAll(): void {
-    this.asrTarget = null;
-    this.replayRange = undefined;
+    this.closeAsr();
     this.clickedMedia = null;
+    this.lastActive = null;
+    this.interaction = undefined;
     this.activeVideo = null;
     for (const controller of this.controllers.values()) controller.restore();
     for (const video of this.pipWired) {
@@ -703,6 +803,23 @@ export class SubtitleManager {
     this.pipWired.clear();
     this.restoreSelectors();
     this.unwireInteraction();
+  }
+
+  /** Disabling caption translation must not remove an independent ASR session. */
+  disableSubtitles(): void {
+    this.restoreSelectors();
+    this.selectorsEnabled = false;
+    this.selectors = [];
+    this.domPlayer = null;
+    for (const [media, controller] of this.controllers) {
+      if (media === this.asrTarget) continue;
+      controller.restore();
+      this.controllers.delete(media);
+      if (media instanceof HTMLVideoElement && this.pipWired.delete(media)) {
+        media.removeEventListener('enterpictureinpicture', this.onPipChange);
+        media.removeEventListener('leavepictureinpicture', this.onPipChange);
+      }
+    }
   }
 
   /** Disable subtitle integration entirely until settings enable it again. */
@@ -723,7 +840,9 @@ export class SubtitleManager {
     this.selectors = selectors;
   }
 
-  private readDomCaptions(): { media: HTMLVideoElement | null; nodes: Element[] } {
+  private domTarget: HTMLVideoElement | null = null;
+
+  private readDomCaptions(pinned?: HTMLVideoElement): { media: HTMLVideoElement | null; nodes: Element[] } {
     const nodes = queryAllSafeSelectors(document, this.selectors).filter(el => {
       if (el.getClientRects().length === 0) return false;
       // YouTube reuses caption markup for its language-change notice and settings icon.
@@ -743,8 +862,10 @@ export class SubtitleManager {
         break;
       }
     }
+    if (pinned) return { media:pinned.isConnected ? pinned : null, nodes:groups.get(pinned) ?? [] };
     const previous = this.domPlayer;
-    const current = this.activeVideo && groups.has(this.activeVideo) ? this.activeVideo
+    const selected = this.clickedMedia instanceof HTMLVideoElement ? this.clickedMedia : this.activeVideo;
+    const current = selected && groups.has(selected) ? selected
       : [...groups.keys()].find(v => !v.paused) ?? groups.keys().next().value;
     if (current) this.domPlayer = { video: current, src: current.currentSrc };
     else if (previous && (!previous.video.isConnected || previous.video.currentSrc !== previous.src ||
@@ -756,21 +877,35 @@ export class SubtitleManager {
     return this.selectors.length > 0 && !!this.readDomCaptions().media;
   }
 
-  private startSelectors(): void {
-    this.domCaptions = new DomCaptionSession(() => this.readDomCaptions());
+  private startSelectors(video: HTMLVideoElement): void {
+    this.domTarget = video;
+    this.domCaptions = new DomCaptionSession(() => this.readDomCaptions(video));
   }
 
   restoreSelectors(): void {
     this.domCaptions?.close();
     this.domCaptions = null;
+    this.domTarget = null;
+  }
+
+  private exportTarget(): HTMLMediaElement | undefined {
+    this.pruneDetached();
+    const selected = this.lastActive ?? this.clickedMedia ?? this.activeVideo;
+    if (selected && (this.controllers.get(selected)?.active || selected === this.domTarget)) return selected;
+    return [...this.controllers].find(([, controller]) => controller.active)?.[0] ?? this.domTarget ?? undefined;
+  }
+
+  get exportSource(): string | undefined {
+    const target = this.exportTarget();
+    if (!target) return;
+    const number = Array.from(document.querySelectorAll<HTMLMediaElement>(target.localName)).indexOf(target) + 1;
+    return (target instanceof HTMLVideoElement ? '视频 ' : '音频 ') + number;
   }
 
   exportSrt(): string {
-    const videos = this.videos();
-    const selected = this.activeVideo && videos.includes(this.activeVideo) ? this.activeVideo : null;
-    const active = selected && this.controllers.get(selected)?.active
-      ? this.controllers.get(selected) : [...this.controllers].find(([media, c]) => media.isConnected && c.active)?.[1];
-    return bilingualSrt(active?.exportCues() ?? this.domCaptions?.exportCues() ?? []);
+    const target = this.exportTarget();
+    const active = target === this.domTarget ? this.domCaptions : target && this.controllers.get(target);
+    return bilingualSrt(active?.exportCues() ?? []);
   }
 
   get selectorList(): string[] {
@@ -912,7 +1047,8 @@ export async function captureMediaWindow(
   media: HTMLMediaElement,
   maxSeconds: number,
   signal?: AbortSignal,
-): Promise<{ mime: string; bytes: Uint8Array; start: number; duration: number }> {
+  formats?: string[],
+): Promise<{ mime: string; bytes: Uint8Array; start: number; duration: number; rate: number }> {
   if (signal?.aborted) throw abortError();
   const start = media.currentTime || 0;
   const resolved = resolveCaptureDuration({
@@ -925,7 +1061,13 @@ export async function captureMediaWindow(
   if (resolved.ended || resolved.duration <= 0) {
     throw new Error('媒体已播放完毕');
   }
-  const duration = resolved.duration;
+  const mime = pickRecorderMime(formats);
+  if (formats && !mime) throw new Error(ASR_FORMAT_ERROR);
+  // Keep both the uploaded time and the media interval within the consented window.
+  const rate = media.playbackRate ?? 1;
+  if (!Number.isFinite(rate) || rate <= 0) throw new Error('请恢复正常播放后重新转写');
+  const seconds = Math.min(resolved.duration, resolved.duration / rate);
+  const duration = seconds * rate;
   const streamFn = (
     media as HTMLMediaElement & { captureStream?: () => MediaStream; mozCaptureStream?: () => MediaStream }
   ).captureStream?.bind(media) ??
@@ -955,6 +1097,14 @@ export async function captureMediaWindow(
     release();
   };
   signal?.addEventListener('abort', onAbort, { once: true });
+  const changes = ['pause', 'seeking', 'ratechange', 'emptied'];
+  const onChange = (event: Event): void => {
+    if (event.type === 'pause' && media.ended) return;
+    if (event.type === 'ratechange' && media.playbackRate === rate) return;
+    cancel(new Error('播放已暂停、跳转、变速或换源，请重新转写'));
+    release();
+  };
+  for (const type of changes) media.addEventListener?.(type, onChange);
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     if (restarting) {
@@ -965,7 +1115,6 @@ export async function captureMediaWindow(
     const audioTracks = stream.getAudioTracks();
     if (audioTracks.length === 0) throw new Error('媒体没有可采集的音轨');
     const audioOnly = new MediaStream(audioTracks);
-    const mime = pickRecorderMime();
     recorder = mime ? new MediaRecorder(audioOnly, { mimeType: mime }) : new MediaRecorder(audioOnly);
     const chunks: Blob[] = [];
     recorder.ondataavailable = (ev) => {
@@ -977,7 +1126,7 @@ export async function captureMediaWindow(
     if (media.paused && !restarting) {
       await Promise.race([media.play(), interrupted]);
     }
-    const elapsed = new Promise<void>(resolve => { timer = setTimeout(resolve, duration * 1000); });
+    const elapsed = new Promise<void>(resolve => { timer = setTimeout(resolve, seconds * 1000); });
     await Promise.race([elapsed, stopped, interrupted]);
     if (signal?.aborted) throw abortError();
     if (recorder.state !== 'inactive') {
@@ -992,18 +1141,19 @@ export async function captureMediaWindow(
     if (!blob.size) throw new Error('未录到音频，请确认播放器正在播放并重试');
     const bytes = new Uint8Array(await blob.arrayBuffer());
     if (signal?.aborted) throw abortError();
-    return { mime: blob.type || 'audio/webm', bytes, start, duration };
+    return { mime: blob.type || 'audio/webm', bytes, start, duration, rate };
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
+    for (const type of changes) media.removeEventListener?.(type, onChange);
     release();
   }
 }
 
-function pickRecorderMime(): string {
+function pickRecorderMime(formats?: string[]): string {
   const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
   for (const type of candidates) {
-    if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(type)) return type;
+    if (acceptsAudio(type, formats) && typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(type)) return type;
   }
   return '';
 }

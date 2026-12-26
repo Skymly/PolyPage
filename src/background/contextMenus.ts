@@ -1,4 +1,4 @@
-import { MEDIA_COMMAND_FRAME_ID, sendTabCommand } from '../messaging/messages';
+import { sendTabCommand } from '../messaging/messages';
 import { imageContextMenuState, tesseractRuntimeAvailable } from '../shared/tesseractRuntime';
 import type { Settings } from '../shared/types';
 import { contextMenuFrameId } from './contextMenuRouting';
@@ -107,7 +107,11 @@ export function registerContextMenus(): void {
           );
         }
       } else if (info.menuItemId === MENU_TRANSCRIBE_MEDIA) {
-        await sendTabCommand(tab.id, { type: 'wt:transcribe-media' }, { frameId: MEDIA_COMMAND_FRAME_ID });
+        // A detached frame or changed target must not fall back to another player.
+        const reply = await sendTabCommand(tab.id, {
+          type: 'wt:transcribe-media', contextSrc: info.srcUrl ?? '',
+        }, { frameId: contextMenuFrameId(info.frameId) }).catch(() => null);
+        if (!reply?.ok) void logError('transcribe-media', 'config', reply?.error ?? '无法定位右键点击的媒体，请重试');
       } else if (info.menuItemId === MENU_OPEN_PDF) {
         const frameId = contextMenuFrameId(info.frameId);
         const url = info.linkUrl || (frameId === 0 ? info.pageUrl ?? tab.url : info.frameUrl) || '';

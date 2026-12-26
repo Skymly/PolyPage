@@ -162,7 +162,7 @@ async function chooseLanguage(page, prior, allowSingle = false) {
     const offered = radios.filter(r => manualTrack(r.label) || /auto[- ]?generated|自动生成|自動生成/i.test(r.label));
     if (allowSingle && !auto && offered.length === 1 && offered[0].label === prior.label) {
       await clickElement(page, "movie().querySelector('.ytp-settings-button')");
-      console.log(JSON.stringify({languageSwitch:'unavailable',offeredTracks:1,autoTranslateOption:false}));
+      console.log(JSON.stringify({languageSwitch:'unverified',reason:'only-one-track',offeredTracks:1,autoTranslateOption:false}));
       return null;
     }
     await clickElement(page, "menuRows().find(el=>/auto[- ]?translate|自动翻译|自動翻譯/i.test(menuLabel(el)))");
@@ -186,8 +186,9 @@ async function chooseLanguage(page, prior, allowSingle = false) {
 async function selectedLanguage(page) {
   return page.eval(inPage(() => {
     const track = movie()?.getOption?.('captions','track');
+    const caption = movie()?.querySelector('.ytp-caption-segment')?.closest('[lang]');
     const code = track?.translationLanguage?.languageCode ?? track?.languageCode ??
-      movie()?.querySelector('.ytp-caption-segment')?.closest('[lang]')?.getAttribute('lang');
+      (caption && movie()?.contains(caption) ? caption.getAttribute('lang') : null);
     return /^[a-z]{2,3}(-[a-z\d]{2,8})*$/i.test(code ?? '') ? code : null;
   }));
 }
@@ -200,6 +201,58 @@ function seekPosition(clock) {
   }
   if (!(clock.length >= 8)) throw Error('not-seekable');
   return { target: clock.length * (clock.time / clock.length < .5 ? .65 : .30), dvr: false };
+}
+
+// A click only expresses intent. Require the player to report a matching
+// language, with a different cue at the same paused playback position.
+function selectedTrackMatches({label,selected}) {
+  if (!selected) return false;
+  const clean = name => normal(name.replace(/\s*\(auto[- ]?generated\)$/i,'')).toLowerCase();
+  try {
+    const code = new Intl.Locale(selected);
+    return ['en',code.language,'zh-CN','zh-TW'].some(locale=>{
+      const names = new Intl.DisplayNames([locale],{type:'language',fallback:'none'});
+      return [selected,code.language].some(id=>{
+        const name = names.of(id);
+        return name && clean(name) === clean(label);
+      });
+    });
+  } catch { return false; }
+}
+
+function pairedSwitch(before,after) {
+  return selectedTrackMatches(before) && selectedTrackMatches(after) &&
+    before.selected.split('-')[0] !== after.selected.split('-')[0] &&
+    before.paused && after.paused && Math.abs(before.time-after.time) < 0.01 &&
+    before.sources.length>0 && after.sources.some(s=>s && !before.sources.includes(s));
+}
+
+async function checkSwitch(page, first, allowSingle, paired) {
+  const sample = async target=>{
+    const selected = await selectedLanguage(page);
+    const clock = await page.eval(inPage(()=>({time:video().currentTime,paused:video().paused})));
+    const sources = (await page.eval(inPage(currentCues))).filter(paired).map(r=>normal(r.source));
+    return {...target,...clock,selected,sources};
+  };
+  await page.eval(inPage(()=>video().pause()));
+  try {
+    const before = await sample(first);
+    const second = await chooseLanguage(page,first,allowSingle);
+    if (!second) return null;
+    try {
+      const after = await waitFor(async()=>{
+        const current = await sample(second);
+        return pairedSwitch(before,current) && current;
+      },15000);
+      console.log(JSON.stringify({languageSwitch:'verified',from:before.selected,to:after.selected,time:before.time}));
+      return second;
+    } catch {
+      console.log(JSON.stringify({languageSwitch:'unverified',reason:'missing-matching-track-or-same-time-cue'}));
+      throw Error('language switch unverified');
+    }
+  } finally {
+    await startPlayback(page);
+  }
 }
 
 async function seekPlayer(page) {
@@ -271,7 +324,7 @@ async function live(options) {
     const sources=()=>page.eval(inPage(currentCues));
     await waitFor(async()=>(await sources()).some(row=>row.source),22000);
     if(options.baseline) {
-      step('native-second-language');const second=await chooseLanguage(page,first,options.singleTrack);
+      step('native-second-language');const second=await checkSwitch(page,first,options.singleTrack,r=>!!r.source);
       await waitFor(async()=>(await sources()).some(row=>row.source),22000);
       console.log(JSON.stringify({baseline:true,nativeSourceVisible:true,firstTrack:first.kind,secondTrack:second?.kind??null}));return;
     }
@@ -295,13 +348,8 @@ async function live(options) {
     const paired = async()=>(await sources()).find(row=>row.source && observed.has(normal(row.source)) && row.dst === translation(row.source));
     step('first-visible-translation');await waitFor(paired,25000);
     step('second-site-language');
-    const beforeSwitch=new Set((await sources()).map(r=>normal(r.source)));
-    const second=await chooseLanguage(page,first,options.singleTrack);
-    if(second){
-      assert.notEqual(first.label,second.label);
-      step('second-language-visible-translation');
-      await waitFor(async()=>{const r=await paired();return r&&!beforeSwitch.has(normal(r.source));},25000);
-    }
+    const second=await checkSwitch(page,first,options.singleTrack,
+      r=>r.source && observed.has(normal(r.source)) && r.dst===translation(r.source));
     step('player-seek');await seekPlayer(page);
     step('post-seek-translation');await waitFor(paired,25000);
     step('player-fullscreen');await revealControls(page);
@@ -326,7 +374,7 @@ async function live(options) {
     await closePopup(popup);
     await waitFor(async()=>{const cues=await sources();return cues.some(c=>c.source)&&!cues.some(c=>c.dst);});
     assert.ok(await page.eval(inPage(()=>!movie().querySelector('[data-wt-caption-translation]')&&!document.querySelector('.wt-subtitle-host'))));
-    console.log(JSON.stringify({result:'passed',firstTrack:first.kind,secondTrack:second?.kind??null,providerCalls:calls,srtCues:count,sourceRestored:true}));
+    console.log(JSON.stringify({result:second?'passed':'language-switch-unverified',firstTrack:first.kind,secondTrack:second?.kind??null,providerCalls:calls,srtCues:count,sourceRestored:true}));
   } catch {
     const state=page ? await diagnostics(page).catch(()=>({pageUnavailable:true})) : {};
     console.error(JSON.stringify({result:'blocked',stage:phase,providerCalls:calls,...state}));
@@ -339,6 +387,13 @@ async function live(options) {
 }
 
 function selfTest(){
+  const first={label:'English',selected:'en',time:10,paused:true,sources:['Hello']};
+  const second={label:'Spanish',selected:'es',time:10,paused:true,sources:['Hola']};
+  assert.ok(pairedSwitch(first,second));
+  for (const wrong of [{selected:'en',time:12,sources:['Next sentence']},{selected:'fr'},
+    {selected:null},{paused:false},{time:12},{sources:['Hello']},{sources:[]}]) {
+    assert.equal(pairedSwitch(first,{...second,...wrong}),false,JSON.stringify(wrong));
+  }
   const id='EWX0bbGAd0k';
   assert.equal(parseOptions(['https://www.youtube.com/watch?v='+id+'&list=discard','--baseline']).url,'https://www.youtube.com/watch?v='+id+'&hl=en');
   assert.throws(()=>parseOptions(['https://youtube.com.other.example/watch?v='+id]));
@@ -354,7 +409,7 @@ function selfTest(){
   assert.deepEqual(seekPosition({time:3998,length:null,end:4000,start:1700,live:true}),{dvr:true,target:3964});
   assert.throws(()=>seekPosition({time:999,end:999,start:995,live:true}));
   assert.deepEqual(seekPosition({time:10,length:100,live:false}),{dvr:false,target:65});
-  console.log('YouTube observer offline checks passed: watch URL, authored-track filter, SRT encoding, cue pairing, times and current translation.');
+  console.log('YouTube observer offline checks passed: watch URL, actual track and paused-time pairing (7 negatives), SRT encoding, cue pairing, times and current translation.');
 }
 
 export { normal, translation, validateSrt, waitFor, clickElement, inPage, currentCues };

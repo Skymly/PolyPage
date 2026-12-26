@@ -6,7 +6,9 @@ import { normalizeTranscript } from './engine';
 import { toProviderError } from '../providers/provider';
 import type { TranslationProvider } from '../providers/provider';
 import type { ErrorKind, ProviderConfig, Settings, TranslationStageStatus } from '../shared/types';
-import { buildContext, buildFailoverChain, isProviderConfigured } from '../translation/context';
+import { acceptsAudio, ASR_FORMAT_ERROR } from './audioFormats';
+import { asrTextError } from './preflight';
+import { buildContext, isProviderConfigured } from '../translation/context';
 import { resolveLanguageCode } from '../shared/langCodes';
 import type { AsrResponse } from '../messaging/messages';
 import { providerSupportsAsr } from '../providers/provider';
@@ -81,17 +83,11 @@ export class AsrRoundTrip {
         if ((capabilities.protocol ?? 1) < 2 || capabilities.supportsAsr !== true) {
           return { ok: false, kind: 'config', error: '当前网关后端不支持转写，音频尚未上传' };
         }
-        const hasTextFallback = buildFailoverChain(settings, provider.id).some((id) => {
-          const candidate = settings.providers.find((item) => item.id === id);
-          return candidate && candidate.type !== 'native-host' && isProviderConfigured(candidate);
-        });
-        if (capabilities.supportsText === false && !hasTextFallback) {
-          return {
-            ok: false,
-            kind: 'config',
-            error: '当前网关后端只支持转写；请配置一个文本翻译服务作为回退后再开始',
-          };
+        if (!acceptsAudio(input.mime, capabilities.asrInputFormats)) {
+          return { ok: false, kind: 'config', error: ASR_FORMAT_ERROR };
         }
+        const error = asrTextError(settings, capabilities.supportsText);
+        if (error) return { ok: false, kind: 'config', error };
       }
     }
     const maxBytes = settings.asr.maxUploadMb * 1024 * 1024;

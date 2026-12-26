@@ -2,11 +2,16 @@
  * M-61: restoreAll must drop controller map entries and capture listeners.
  */
 // @vitest-environment happy-dom
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SubtitleManager } from '../src/content/media';
 
 describe('SubtitleManager teardown (M-61)', () => {
+  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
   it('releases listeners, intervals and controllers on eight player replacements', () => {
+    vi.useFakeTimers();
+    const scheduled = vi.spyOn(window, 'setInterval');
+    const cleared = vi.spyOn(window, 'clearInterval');
+    const baseline = vi.getTimerCount();
     const manager = new SubtitleManager();
     for (let i = 0; i <= 8; i++) {
       const video = document.createElement('video');
@@ -17,9 +22,15 @@ describe('SubtitleManager teardown (M-61)', () => {
       manager.captionlessMediaCount();
       expect(manager.controllerCount).toBe(1);
       manager.applyMemoryCues(video, [{ text: 'sample', startTime: 0, endTime: 2 }]);
+      expect(scheduled).toHaveBeenCalledTimes(i + 1);
+      expect(vi.getTimerCount()).toBe(baseline + 1);
+      const handle = scheduled.mock.results[i].value;
       const remove = vi.spyOn(video, 'removeEventListener');
       video.remove();
       manager.state();
+      expect(cleared).toHaveBeenCalledTimes(i + 1);
+      expect(cleared.mock.calls[i]).toEqual([handle]);
+      expect(vi.getTimerCount()).toBe(baseline);
       expect(manager.controllerCount).toBe(0);
       expect(remove).toHaveBeenCalledWith('leavepictureinpicture', expect.any(Function));
       expect(remove).toHaveBeenCalledWith('enterpictureinpicture', expect.any(Function));

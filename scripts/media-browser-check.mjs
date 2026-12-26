@@ -20,10 +20,10 @@ const server = createServer(async (req, res) => {
   if (req.url === '/translate') {
     const parts = [];
     for await (const chunk of req) parts.push(chunk);
-    const { q } = JSON.parse(Buffer.concat(parts));
+    const { q, target } = JSON.parse(Buffer.concat(parts));
     calls += 1;
     res.writeHead(failTranslation ? 503 : 200, { 'content-type': 'application/json' });
-    return res.end(JSON.stringify({ translations: q.map(s => /HELLO\s+WORLD/i.test(s) ? '你好，世界' : '译 ' + s) }));
+    return res.end(JSON.stringify({ translations: q.map(s => /HELLO\s+WORLD/i.test(s) ? '你好，世界' : (target==='French' ? 'FR ' : '译 ') + s) }));
   }
   if (req.url === '/sample.webm') {
     const start = Number(req.headers.range?.match(/^bytes=(\d+)-/)?.[1] ?? 0);
@@ -94,7 +94,7 @@ try {
   const opts = await openLiveOptions(browser);
   const settings = { schemaVersion: 4, activeProviderId: 'local', providers: [{
     id:'local',name:'Fixture Text',type:'custom-http',enabled:true,baseUrl:origin+'/translate',
-    method:'POST',bodyTemplate:'{"q":{{texts}}}',responsePath:'translations',
+    method:'POST',bodyTemplate:'{"q":{{texts}},"target":"{{targetLanguage}}"}',responsePath:'translations',
     sourceLanguage:'auto',targetLanguage:'简体中文',timeoutMs:3000,maxBatchItems:10,maxBatchChars:4000,
   }], imageTranslate:{enabled:true,trigger:'both',engine:'tesseract-wasm',tessLangs:['eng']},
   imageOverlay:{enabled:true}, siteRules:[{id:'custom-fixture',match:['127.0.0.1'],subtitleSelectors:['.ytp-caption-segment']}],
@@ -208,6 +208,21 @@ try {
   await popup.eval('document.querySelector("#btn-export-srt").click()');
   const srt = await until('saved srt',()=>readFile(path.join(downloads, 'Media fixture.bilingual.srt'),'utf8').catch(()=>null));
   assert.equal(srt, '\uFEFF1\r\n00:00:01,000 --> 00:00:03,000\r\nHello\r\nreader\r\n译 Hello reader\r\n\r\n2\r\n00:00:04,000 --> 00:00:07,000\r\nSecond line\r\n译 Second line\r\n');
+  const saveTarget = async targetLanguage=>{
+    const config = {...settings,providers:[{...settings.providers[0],targetLanguage}]};
+    assert.equal((await opts.eval(`chrome.runtime.sendMessage({type:'save-settings',settings:${JSON.stringify(config)}})`)).ok,true);
+  };
+  await native.eval('v.pause();v.currentTime=4.4');
+  await saveTarget('French');
+  await until('current caption retranslated',()=>native.eval(box+'==="FR Second line"'));
+  await native.eval('v.currentTime=1.4');
+  await until('earlier caption retranslated',()=>native.eval(box+'==="FR Hello reader"'));
+  const fresh = await command(native,'wt:export-srt');
+  assert.match(fresh.srt,/FR Hello reader[\s\S]+FR Second line/);
+  assert.doesNotMatch(fresh.srt,/译 /);
+  await saveTarget('简体中文');
+  await until('target restored',()=>native.eval(box+'==="译 Hello reader"'));
+  console.log('Live target switch: both replayed cues and export use the new target only.');
   await native.eval('en.mode="disabled"; fr.mode="showing"; v.currentTime=1.4');
   await until('language switch',()=>native.eval(box+' === "译 Bonjour"'));
   await popup.eval('document.querySelector("#btn-toggle-subtitles").click()');
@@ -221,10 +236,14 @@ try {
   await sleep(800);
   assert.equal(await dom.eval(cap+'.hasAttribute("data-wt-caption-translation")'), false);
   assert.equal(calls, dormantCalls, 'site caption rules must not submit before explicit enable');
+  await dom.eval(`const untouched=document.createElement('video');document.body.append(untouched);
+    const untouchedTrack=untouched.addTextTrack('subtitles','English','en');
+    untouchedTrack.addCue(new VTTCue(0,2,'Other video'));untouchedTrack.mode='showing';v.click()`);
   await popupFor(dom);
   await popup.eval('document.querySelector("#btn-toggle-subtitles").click()');
   await until('self drawn translation',()=>dom.eval(cap+'.dataset.wtCaptionTranslation === "译 First caption"'));
-  await dom.eval('v.play()');
+  assert.equal(await dom.eval('untouchedTrack.mode'),'showing');
+  await dom.eval('untouched.remove();v.play()');
   await sleep(600);
   await dom.eval(`${cap}.lang="fr"; ${cap}.firstChild.textContent="Premier sous-titre"`);
   await until('reused caption',()=>dom.eval(cap+'.dataset.wtCaptionTranslation === "译 Premier sous-titre"'));
@@ -277,15 +296,32 @@ try {
     withinFrame('doc.querySelector("#upper-cue").dataset.wtCaptionTranslation === "译 Caption above the speaker"'));
   await until('embedded subtitle toggle state', () =>
     popup.eval('document.querySelector("#btn-toggle-subtitles").textContent === "关闭字幕翻译"'));
+  await embedded.eval(`const topVideo = document.createElement('video');
+    document.body.append(topVideo);
+    const topTrack = topVideo.addTextTrack('subtitles','English','en');
+    topTrack.addCue(new VTTCue(0,2,'Top caption'));
+    topTrack.mode='showing'`);
+  await sleep(1600);
+  assert.equal(await popup.eval('document.querySelector("#btn-toggle-subtitles").textContent'), '关闭字幕翻译');
+  assert.match(await popup.eval('document.querySelector("#media-hint").textContent'),/字幕 · 子帧 \d+.*导出 · 子帧 \d+ 视频 1/);
+  assert.equal(await embedded.eval('topTrack.mode'),'showing');
   await popup.eval('document.querySelector("#btn-export-srt").click()');
   const embeddedSrt = await until('embedded subtitle download', () =>
     readFile(path.join(downloads, 'Embedded media.bilingual.srt'), 'utf8').catch(() => null));
   assert.match(embeddedSrt, /First caption\r\n译 First caption/);
   assert.match(embeddedSrt, /Caption above the speaker\r\n译 Caption above the speaker/);
-  assert.doesNotMatch(embeddedSrt, /Spanish|Click for settings/);
+  assert.doesNotMatch(embeddedSrt, /Spanish|Click for settings|Top caption/);
+  await command(embedded,'wt:toggle-subtitles');
+  await until('both on, top interaction',()=>popup.eval('document.querySelector("#media-hint").textContent.includes("字幕 · 主页面")'));
+  assert.equal(await embedded.eval('topTrack.mode'),'hidden');
+  await withinFrame('video.click()');
+  await until('both on, child interaction',()=>popup.eval('document.querySelector("#media-hint").textContent.includes("字幕 · 子帧")'));
   await popup.eval('document.querySelector("#btn-toggle-subtitles").click()');
   await until('embedded source restored', () => withinFrame('caption?.textContent === "First caption" && !caption.hasAttribute("data-wt-caption-translation")'));
-  console.log('Embedded player: popup download and source restoration passed.');
+  assert.equal(await embedded.eval('topTrack.mode'),'hidden');
+  await command(embedded,'wt:toggle-subtitles');
+  assert.equal(await embedded.eval('topTrack.mode'),'showing');
+  console.log('Embedded player: late top track left untouched, popup download and source restoration passed.');
 
   await browser.send('Target.activateTarget',{targetId:dom.targetId});
   await browser.send('Browser.grantPermissions',{origin,permissions:['clipboardReadWrite','clipboardSanitizedWrite']});

@@ -30,6 +30,7 @@ const $ = <T extends HTMLElement>(id: string): T => {
 let activeTabId: number | null = null;
 let subtitleFrameId: number | null = null;
 let srtFrameId = MEDIA_COMMAND_FRAME_ID;
+let asrFrameId = MEDIA_COMMAND_FRAME_ID;
 
 async function resolveActiveTab(): Promise<void> {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -328,6 +329,10 @@ function canTranslateSubtitles(state: PageState): boolean {
     (state.subtitleVideos ?? 0) > 0);
 }
 
+function frameLabel(frameId: number): string {
+  return frameId === MEDIA_COMMAND_FRAME_ID ? '主页面' : '子帧 ' + frameId;
+}
+
 function renderMediaRow(state: PageState | null, frames: FrameStateEntry[]): void {
   const pdfBtn = $<HTMLButtonElement>('btn-open-pdf');
   const subBtn = $<HTMLButtonElement>('btn-toggle-subtitles');
@@ -340,29 +345,33 @@ function renderMediaRow(state: PageState | null, frames: FrameStateEntry[]): voi
   const localPdf = $<HTMLAnchorElement>('open-local-pdf');
   localPdf.classList.toggle('hidden', !readerEnabled);
 
-  const candidates = frames.filter(f => canTranslateSubtitles(f.state));
-  const subtitleFrame = candidates.find(f => f.frameId === MEDIA_COMMAND_FRAME_ID) ??
-    candidates.find(f => f.state.subtitles === 'on') ?? candidates[0];
+  const recent = frames.filter(f => !f.state.blacklisted).sort((a,b) =>
+    (b.state.mediaInteraction ?? 0) - (a.state.mediaInteraction ?? 0) || a.frameId - b.frameId);
+  const candidates = recent.filter(f => canTranslateSubtitles(f.state));
+  const subtitleFrame = candidates.find(f => f.state.subtitles === 'on') ?? candidates[0];
   subtitleFrameId = subtitleFrame?.frameId ?? null;
   const subtitleVideos = subtitleFrame?.state.subtitleVideos ?? 0;
   const subtitlesOn = subtitleFrame?.state.subtitles === 'on';
-  srtFrameId = subtitlesOn && subtitleFrame ? subtitleFrame.frameId : MEDIA_COMMAND_FRAME_ID;
-  $('btn-export-srt').classList.toggle('hidden', !(subtitlesOn || state?.asrActive));
+  const exportFrame = recent.find(f => f.state.exportSource || f.state.subtitles === 'on' || f.state.asrWindow);
+  srtFrameId = exportFrame?.frameId ?? MEDIA_COMMAND_FRAME_ID;
+  $('btn-export-srt').classList.toggle('hidden', !exportFrame);
   subBtn.classList.toggle('hidden', !subtitleFrame);
   if (subtitleFrame) {
     subBtn.textContent = subtitlesOn ? '关闭字幕翻译' : '字幕翻译';
   }
-  const top = frames.find(f => f.frameId === MEDIA_COMMAND_FRAME_ID)?.state;
-  const captionless = top?.captionlessMedia ?? 0;
-  const showAsr = !top?.blacklisted && (top?.asrActive || ((lastSummary?.asrEnabled ?? true) && captionless > 0));
+  const asrFrame = recent.find(f => f.state.asrActive) ?? recent.find(f => f.state.captionlessMedia);
+  asrFrameId = asrFrame?.frameId ?? MEDIA_COMMAND_FRAME_ID;
+  const media = asrFrame?.state;
+  const captionless = media?.captionlessMedia ?? 0;
+  const showAsr = !!media?.asrActive || ((lastSummary?.asrEnabled ?? true) && captionless > 0);
   asrBtn.classList.toggle('hidden', !showAsr);
-  asrBtn.disabled = !top?.asrActive && !(lastSummary?.asrSupported ?? false);
+  asrBtn.disabled = !media?.asrActive && !(lastSummary?.asrSupported ?? false);
   asrBtn.title = lastSummary?.asrSupported ? '从当前播放位置转写并翻译' : '当前翻译服务不支持转写';
-  asrBtn.textContent = top?.asrActive ? '关闭转写字幕' : '转写并翻译';
+  asrBtn.textContent = media?.asrActive ? '关闭转写字幕' : '转写并翻译';
   const replay = $('btn-replay-asr');
-  replay.classList.toggle('hidden', !top?.asrWindow);
-  if (top?.asrWindow) {
-    replay.textContent = `回放转写字幕（${Math.floor(top.asrWindow.start)}–${Math.ceil(top.asrWindow.end)} 秒）`;
+  replay.classList.toggle('hidden', !media?.asrWindow);
+  if (media?.asrWindow) {
+    replay.textContent = `回放转写字幕（${Math.floor(media.asrWindow.start)}–${Math.ceil(media.asrWindow.end)} 秒）`;
   }
 
   if (state?.pageLanguage) {
@@ -377,8 +386,17 @@ function renderMediaRow(state: PageState | null, frames: FrameStateEntry[]): voi
   } else {
     if (looksLikePdf(activeTabUrl) && pdfVisible) hints.push('检测到 PDF：可用双语阅读器逐页翻译');
     else if (looksLikePdf(activeTabUrl)) hints.push('PDF 双语阅读器已在设置中关闭');
-    if (subtitleVideos > 0) hints.push(`检测到 ${subtitleVideos} 个带字幕的视频`);
-    if (showAsr) hints.push(`检测到 ${captionless} 个无字幕媒体`);
+    if (subtitleFrame) hints.push(`字幕 · ${frameLabel(subtitleFrame.frameId)}（${subtitleVideos} 个带字幕的视频）`);
+    if (showAsr) {
+      hints.push(`转写 · ${frameLabel(asrFrameId)}（${captionless} 个无字幕媒体）`);
+      const stage = media?.asrTranslationStatus;
+      if (stage === 'pending') hints.push('转写或翻译中…');
+      if (stage === 'partial' || stage === 'failed' || stage === 'recognition-only') {
+        hints.push((stage === 'partial' ? '部分字幕翻译失败' : '字幕翻译失败') + '，已保留原文');
+        if (media?.asrTranslationError) hints.push(media.asrTranslationError);
+      }
+    }
+    if (exportFrame) hints.push(`导出 · ${frameLabel(srtFrameId)} ${exportFrame.state.exportSource ?? ''}`);
     hint.textContent = hints.join('；');
     hint.classList.toggle('hidden', hints.length === 0);
   }
@@ -423,15 +441,15 @@ async function main(): Promise<void> {
     if (activeTabId === null) return;
     const status = $('srt-status');
     try {
-      const { srt, title } = await sendTabCommand(activeTabId, { type: 'wt:export-srt' },
-        { frameId: srtFrameId });
+      const frameId = srtFrameId;
+      const { srt, title, source } = await sendTabCommand(activeTabId, { type: 'wt:export-srt' }, { frameId });
       if (!srt) {
         status.textContent = '请先播放一条字幕并等待译文，再导出。';
         return;
       }
       const filename = (title || 'video').replace(/[\\/:*?"<>|]/g, '_').slice(0, 60);
       download(`${filename}.bilingual.srt`, srt, 'application/x-subrip;charset=utf-8');
-      status.textContent = '已导出当前媒体已译字幕';
+      status.textContent = `已导出当前媒体已译字幕（${frameLabel(frameId)} ${source ?? ''}）`;
     } catch {
       status.textContent = '无法读取当前字幕，请重新打开播放器后重试。';
     }
@@ -441,7 +459,7 @@ async function main(): Promise<void> {
     if (activeTabId === null) return;
     const id = ++mediaCommandId;
     try {
-      const result = await sendTabCommand(activeTabId, { type }, { frameId: MEDIA_COMMAND_FRAME_ID });
+      const result = await sendTabCommand(activeTabId, { type }, { frameId: asrFrameId });
       if (id !== mediaCommandId) return;
       notice('media', !result?.ok ? result?.error ?? '无法开始转写，请重试'
         : result.skipped ? '选中的媒体已有字幕，请使用字幕翻译或点击其他播放器' : undefined);

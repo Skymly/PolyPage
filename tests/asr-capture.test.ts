@@ -30,13 +30,48 @@ function recording(play = () => Promise.resolve()) {
     stop() {
       stop();
       this.state = 'inactive';
-      this.onstop?.();
+      setTimeout(() => {
+        this.ondataavailable?.({ data: new Blob(['-tail']) });
+        this.onstop?.();
+      }, 10);
     }
   });
   return { media, stop, audio, video };
 }
 
 describe('captureMediaWindow', () => {
+  it.each([[2, 2, 4], [0.5, 4, 2]])('maps playback rate %f to the media clock', async (playbackRate, wall, seconds) => {
+    vi.useFakeTimers();
+    const { media, stop } = recording();
+    const capture = captureMediaWindow({ ...media, playbackRate } as unknown as HTMLMediaElement, 4);
+    await vi.advanceTimersByTimeAsync(wall * 1000);
+    expect(stop).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(10);
+    await expect(capture).resolves.toMatchObject({ start: 12, duration: seconds, rate:playbackRate });
+  });
+
+  it.each(['pause','seeking','ratechange','emptied'])('discards an interrupted window on %s', async (event) => {
+    vi.useFakeTimers();
+    const { media, stop, audio } = recording();
+    const element = Object.assign(new EventTarget(), media);
+    const capture = captureMediaWindow(element as unknown as HTMLMediaElement, 4);
+    const check = expect(capture).rejects.toThrow(/重新转写/);
+    await vi.advanceTimersByTimeAsync(1000);
+    element.dispatchEvent(new Event(event));
+    expect(stop).toHaveBeenCalledOnce();
+    await check;
+    expect(audio.stop).toHaveBeenCalledOnce();
+  });
+
+  it('refuses an incompatible gateway before acquiring tracks', async () => {
+    const { media } = recording();
+    const captureStream = vi.fn(media.captureStream);
+    vi.useFakeTimers();
+    const capture = captureMediaWindow({ ...media, captureStream } as unknown as HTMLMediaElement, 4, undefined, ['wav']);
+    expect(captureStream).not.toHaveBeenCalled();
+    await expect(capture).rejects.toThrow(/录音格式/);
+  });
+
   it('acquires the replacement tracks after playing a previously ended source again', async () => {
     vi.useFakeTimers();
     const play = vi.fn(async () => {});
@@ -45,7 +80,7 @@ describe('captureMediaWindow', () => {
     const source = { ...media, captureStream, played: { length: 1, end: () => 16 } };
     const capture = captureMediaWindow(source as unknown as HTMLMediaElement, 4);
     expect(captureStream).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(4000);
+    await vi.advanceTimersByTimeAsync(4010);
     await expect(capture).resolves.toMatchObject({ start: 12, duration: 4 });
     expect(play).toHaveBeenCalledTimes(1);
     expect(captureStream).toHaveBeenCalledTimes(1);
@@ -89,7 +124,15 @@ describe('captureMediaWindow', () => {
     await vi.advanceTimersByTimeAsync(seconds * 1000 - 1);
     expect(stop).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
+    expect(stop).toHaveBeenCalledTimes(1);
+    const settled = vi.fn();
+    void capture.then(settled, settled);
+    await vi.advanceTimersByTimeAsync(9);
+    expect(settled).not.toHaveBeenCalled();
+    expect(audio.stop).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
     await expect(capture).resolves.toMatchObject({ start: 12, duration: seconds });
+    expect(new TextDecoder().decode((await capture).bytes)).toBe('audio-tail');
     expect(stop).toHaveBeenCalledTimes(1);
     expect(audio.stop).toHaveBeenCalledTimes(1);
     expect(video.stop).toHaveBeenCalledTimes(1);

@@ -1,3 +1,4 @@
+import { asrTextError } from '../asr/preflight';
 import { withProtocol } from '../messaging/messages';
 import { hostBlacklisted, hostnameFromUrl } from '../shared/siteRules';
 import { computeOcrAvailable, tesseractRuntimeAvailable } from '../shared/tesseractRuntime';
@@ -33,6 +34,20 @@ export function imageRoute(settings: Settings): string {
   const backups = buildFailoverChain(settings, provider.id)
     .map(id => settings.providers.find(p => p.id === id)?.name).filter(Boolean);
   return `本机识别，文字发给 ${provider.name}${backups.length ? `（备用：${backups.join('、')}）` : ''}`;
+}
+
+// Keep the provider configuration private. Only an opaque revision crosses
+// the extension boundary, and unrelated settings broadcasts reuse it.
+let lastSubtitleSettings: string | undefined;
+let revision = '';
+function subtitleRevision(s: Settings): string {
+  const key = JSON.stringify([s.activeProviderId, s.providers, s.failoverChain,
+    s.defaultSourceLanguage, s.defaultTargetLanguage, s.glossaryVersion, s.glossary, s.outputSanitize]);
+  if (key !== lastSubtitleSettings) {
+    lastSubtitleSettings = key;
+    revision = crypto.randomUUID();
+  }
+  return revision;
 }
 
 export function buildContentSettings(s: Settings, tabUrl?: string): ContentSettings {
@@ -74,6 +89,9 @@ export function buildContentSettings(s: Settings, tabUrl?: string): ContentSetti
     ),
     asrEnabled: s.asr.enabled,
     asrSupported: caps.asr,
+    asrInputFormats: caps.asrInputFormats,
+    asrTextError: asrTextError(s, caps.supportsText),
+    subtitleRevision: subtitleRevision(s),
     asrMaxSeconds: s.asr.maxSeconds,
     asrConfirmFull: s.asr.confirmFull,
     asrMaxUploadMb: s.asr.maxUploadMb,

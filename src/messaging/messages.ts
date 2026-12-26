@@ -277,7 +277,7 @@ export type TabCommand =
   | { type: 'wt:repeat-selection'; v?: number; focusedOnly?: boolean }
   /** 3.0 (pillar H): re-submit persisted in-flight tasks after SW restart. */
   | { type: 'wt:resume-inflight'; v?: number; tasks: ResumeTask[] }
-  | { type: 'wt:transcribe-media'; v?: number; force?: boolean }
+  | { type: 'wt:transcribe-media'; v?: number; force?: boolean; contextSrc?: string }
   | { type: 'wt:replay-asr'; v?: number }
   | { type: 'wt:asr-partial'; v?: number; requestId?: string; cues: Array<{ start: number; end: number; text: string }> }
   /** M-43: SW broadcasts projected content settings after a settings write. */
@@ -286,7 +286,7 @@ export type TabCommand =
 export type TabCommandResponse<C extends TabCommand> =
   C extends { type: 'wt:get-state' } ? PageState :
   C extends { type: 'wt:collect-export' } ? { entries: ExportEntry[]; title: string } :
-  C extends { type: 'wt:export-srt' } ? { srt: string; title: string } :
+  C extends { type: 'wt:export-srt' } ? { srt: string; title: string; source?: string } :
   C extends { type: 'wt:open-pdf-viewer' } ? { ok: true; url: string } :
   C extends { type: 'wt:resume-inflight' } ? ResumeReply :
   C extends { type: 'wt:transcribe-media' | 'wt:replay-asr' } ? { ok: boolean; cancelled?: boolean; skipped?: string; error?: string } :
@@ -318,7 +318,7 @@ export function sendViewerResume(
 
 /** Top frame only — commands must not fan out under all_frames (M-51). */
 export const TOP_FRAME_ID = 0;
-/** Media commands target the top frame. */
+/** Default for the top frame when no other media frame is selected. */
 export const MEDIA_COMMAND_FRAME_ID = TOP_FRAME_ID;
 
 export function sendTabCommand<C extends TabCommand>(

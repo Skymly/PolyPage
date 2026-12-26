@@ -1,5 +1,8 @@
 /** Unpacked extension, isolated Edge, synthetic audio and loopback-only endpoints. */
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { openFixtureBrowser } from './chromium-fixture.mjs';
@@ -68,9 +71,11 @@ async function until(name, fn, capture = false) {
 
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = `http://127.0.0.1:${server.address().port}`;
+const downloads = await mkdtemp(path.join(tmpdir(), 'polypage-asr-feedback-'));
 let browser, popup, opts, tabId;
 try {
   browser = await openFixtureBrowser(process.argv[2] ?? 'dist');
+  await browser.send('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:downloads});
   const base = `chrome-extension://${browser.extensionId}`;
   opts = await browser.page(base + '/options/options.html');
   await until('Options 扩展上下文', () => opts.eval('!!globalThis.chrome?.tabs?.query && !!document.querySelector(".provider-row")'));
@@ -209,11 +214,19 @@ try {
   assert.ok(await page.eval(`tone.currentTime>${start + duration - 1}`));
   await click('btn-replay-asr');
   await until('用户点击后同步字幕', () => page.eval(`tone.currentTime>=${start} && tone.currentTime<${start + 3} && document.querySelector(".wt-subtitle-host")?.shadowRoot.querySelector(".wt-sub-dst")?.textContent==="测试语音"`));
+  const send = type => opts.eval(`chrome.runtime.sendMessage({type:'${type}'})`);
+  const entries = async () => (await send('get-feedback-log')).entries;
+  assert.deepEqual(await entries(), []);
+  await page.eval(`tone.pause(); document.querySelector(".wt-subtitle-host").shadowRoot.querySelector(".wt-sub-mark").click()`);
+  await until('标记转写字幕', async () => (await entries()).length===1);
+  await click('btn-export-srt');
+  const exported = name => readFile(path.join(downloads,name),'utf8').catch(()=>null);
+  const srt = await until('转写 SRT 下载',()=>exported('ASR fixture.bilingual.srt'));
+  assert.match(srt,/fixture speech\r\n测试语音/);
   await click();
   await until('关闭字幕', async () => !await active() && !await visible('btn-replay-asr'));
   assert.equal(await inContent('tracks.length===4 && tracks.every(t=>t.readyState==="ended")'), true);
   assert.equal(await page.eval('!!document.querySelector(".wt-subtitle-host")'), false);
-  const send = type => opts.eval(`chrome.runtime.sendMessage({type:'${type}'})`);
   const cached = () => opts.eval(`chrome.storage.local.get(null).then(map=>
     Object.keys(map).filter(k=>k.startsWith('trcache:')).map(k=>map[k].t))`);
   assert.deepEqual(await cached(), ['测试语音']);
@@ -223,7 +236,26 @@ try {
   assert.equal((await send('tm-stats')).entries, 1);
   assert.equal((await send('tm-clear')).ok, true);
   assert.equal((await send('tm-stats')).entries, 0);
-  console.log('关闭后：采集轨与字幕已释放，译文缓存和 TM 各一条，分别清理后归零');
+  const feedback = await entries();
+  assert.equal(feedback.length,1);
+  const [entry] = feedback;
+  assert.deepEqual(entry,{ts:entry.ts,source:'fixture speech',translation:'测试语音',providerId:'fixture',
+    providerName:'ASR fixture',where:'subtitle',pageUrl:origin+'/'});
+  assert.ok(Number.isFinite(entry.ts));
+  const options = await browser.page(base+'/options/options.html#feedback');
+  await until('反馈列表',()=>options.eval('!!document.querySelector("#feedback-list .log-row")'));
+  await options.eval('window.confirm=()=>true;document.querySelector("#feedback-export-json").click()');
+  const json = await until('反馈 JSON 下载',()=>exported('polypage-feedback.json'));
+  assert.deepEqual(JSON.parse(json),feedback);
+  await options.eval('document.querySelector("#feedback-export-csv").click()');
+  const csv = await until('反馈 CSV 下载',()=>exported('polypage-feedback.csv'));
+  assert.match(csv,/fixture speech,测试语音/);
+  await options.eval('document.querySelector("#feedback-clear").click()');
+  await until('反馈单独清空',async()=>!(await entries()).length);
+  assert.equal(await exported('polypage-feedback.json'),json);
+  assert.equal(await exported('polypage-feedback.csv'),csv);
+  assert.equal(await exported('ASR fixture.bilingual.srt'),srt);
+  console.log('关闭后已释放采集轨和字幕，缓存、TM 和反馈各一条，分别清理后归零，三份导出副本均保留。');
   console.log('目标音轨、采集中止、上传中止、重启、手动回放通过', { uploads, translations, replayLabel });
 } catch (error) {
   if (popup) console.error('Popup', await popup.eval(`({url:location.href,state:document.readyState,errors:window.fixtureErrors,
@@ -235,4 +267,5 @@ try {
   server.close();
   server.closeAllConnections();
   await browser?.close();
+  await rm(downloads,{recursive:true,force:true,maxRetries:5});
 }

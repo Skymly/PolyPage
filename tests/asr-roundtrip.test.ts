@@ -8,6 +8,9 @@ import type { ProviderConfig, Settings } from '../src/shared/types';
 import { ProviderError } from '../src/providers/provider';
 import type { TranslationProvider } from '../src/providers/provider';
 import { AsrRoundTrip } from '../src/asr/roundtrip';
+import { MemoryTranslationCache } from '../src/storage/cache';
+import { MemoryTmStore, TranslationMemory } from '../src/storage/tm';
+import { TranslationPipeline } from '../src/translation/pipeline';
 
 function provider(): ProviderConfig {
   return {
@@ -41,6 +44,93 @@ const input = {
 };
 
 describe('AsrRoundTrip', () => {
+  it('does not skip a reachable but invalid first text fallback in preflight', async () => {
+    const native = { ...provider(), type:'native-host' as const, hostName:'com.skymly.polypage.gateway', fallbackProviderId:'valid' };
+    const current = { ...settings(), failoverChain:['bad'], providers:[
+      native, { ...provider(),id:'bad',type:'deepl' as const,apiKey:'' }, { ...provider(),id:'valid' },
+    ] };
+    const transcribe = vi.fn(async()=>({text:'blocked'}));
+    const translateTexts = vi.fn(async()=>['never']);
+    const trip = new AsrRoundTrip({
+      getSettings:async()=>current,
+      createProvider:config=>({config, transcribe, translateTexts, capabilities:async()=>({
+        protocol:2, supportsAsr:true, supportsText:false,
+      })}),
+      translateTexts,
+    });
+    await expect(trip.transcribeAndTranslate(input)).resolves.toMatchObject({ok:false,kind:'config'});
+    expect(transcribe).not.toHaveBeenCalled();
+    expect(translateTexts).not.toHaveBeenCalled();
+  });
+
+  it('checks explicit gateway containers before upload and permits older undeclared capabilities', async () => {
+    const native = { ...provider(), type:'native-host' as const, hostName:'com.skymly.polypage.gateway' };
+    const transcribe = vi.fn(async()=>({text:'speech'}));
+    const translateTexts = vi.fn(async()=>['译']);
+    let formats: string[] | undefined;
+    const trip = new AsrRoundTrip({
+      getSettings:async()=>({...settings(),providers:[native]}),
+      createProvider:config=>({config,transcribe,translateTexts,capabilities:async()=>({
+        protocol:2,supportsAsr:true, supportsText:true, asrInputFormats:formats,
+      })}),
+      translateTexts,
+    });
+    for (formats of [['wav'],['.webm',' audio/webm', 'WEBM'],[]]) {
+      await expect(trip.transcribeAndTranslate(input)).resolves.toMatchObject({ok:false,kind:'config'});
+    }
+    expect(transcribe).not.toHaveBeenCalled();
+    for (formats of [undefined,['webm']]) {
+      await expect(trip.transcribeAndTranslate(input)).resolves.toMatchObject({ok:true,translationStatus:'complete'});
+    }
+    expect(transcribe).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['deepl', 'azure-translator', 'google-translate', 'openai-compatible'] as const)(
+    'rejects a missing %s credential before uploading to a transcription-only backend', async type => {
+      const native = { ...provider(), type: 'native-host' as const, hostName: 'com.skymly.polypage.gateway', fallbackProviderId: 'text' };
+      const text = { ...provider(), id: 'text', type, apiKey: '' };
+      const current = { ...settings(), providers: [native, text] };
+      const transcribe = vi.fn(async () => ({text:'never'}));
+      const translateTexts = vi.fn(async () => ['never']);
+      const trip = new AsrRoundTrip({
+        getSettings: async () => current,
+        createProvider: config => ({ config, transcribe, translateTexts,
+          capabilities: async () => ({ protocol: 2, supportsAsr: true, supportsText: false }) }),
+        translateTexts,
+      });
+      const res = await trip.transcribeAndTranslate(input);
+      expect(transcribe).not.toHaveBeenCalled();
+      expect(translateTexts).not.toHaveBeenCalled();
+      expect(res).toMatchObject({ok:false, kind:'config'});
+      if (!res.ok) expect(res.error).toContain('文本翻译服务');
+    });
+
+  it('uses the translation pipeline for fallback and never sends it the captured bytes', async () => {
+    const native = { ...provider(), type: 'native-host' as const, hostName: 'com.skymly.polypage.gateway', fallbackProviderId: 'text' };
+    const text = { ...provider(), id: 'text' };
+    const current = { ...settings(), providers: [native, text], cacheEnabled: false };
+    const transcribe = vi.fn(async () => ({text: 'Hello.'}));
+    const fallback = vi.fn(async (texts: string[]) => texts.map(t => '译:' + t));
+    const getSettings = async () => current;
+    const createProvider = (config: ProviderConfig) => config === text || config.id === text.id ?
+      { config, translateTexts: fallback } : {
+        config, transcribe,
+        capabilities: async () => ({protocol:2,supportsAsr:true,supportsText:false}),
+        translateTexts: async () => { throw new ProviderError('config', 'transcription only'); },
+      };
+    const pipeline = new TranslationPipeline({
+      getSettings, createProvider, cache: new MemoryTranslationCache(), tm: new TranslationMemory(new MemoryTmStore()),
+    });
+    const trip = new AsrRoundTrip({ getSettings, createProvider, translateTexts: async (texts, signal) => {
+      const result = await pipeline.translate(texts.map((text, i) => ({text, key: String(i)})), {immediate:true, signal});
+      expect(result.actualProviderId).toBe('text');
+      return texts.map((_,i) => result.results[String(i)]);
+    }});
+    const res = await trip.transcribeAndTranslate(input);
+    expect(res).toMatchObject({ok:true,translationStatus:'complete',cues:[{text:'Hello.',translation:'译:Hello.'}]});
+    expect(transcribe).toHaveBeenCalledOnce();
+    expect(fallback).toHaveBeenCalledExactlyOnceWith(['Hello.'], expect.any(Object), expect.any(AbortSignal));
+  });
   it.each([
     ['ja', 'en', 'ja'], ['日语', 'en', 'ja'], ['auto', 'en', 'en'],
     ['auto', 'und', null], ['auto', 'zz', null], ['auto', 'unknown', null],
@@ -151,6 +241,9 @@ describe('AsrRoundTrip', () => {
     const res = await trip.transcribeAndTranslate(input);
     expect(res.ok).toBe(true);
     if (res.ok) {
+      expect(res.translationStatus).toBe('failed');
+      expect(res.translationError).toContain('pipeline down');
+      expect(res.cues[0].translationError).toContain('pipeline down');
       expect(res.cues[0].text).toBe('Hi.');
       expect(res.cues[0].translation).toBeUndefined();
     }
@@ -189,21 +282,26 @@ describe('AsrRoundTrip', () => {
   });
 
   it('does not failover a transcribe network error', async () => {
+    const current = settings();
+    current.providers.push({ ...provider(), id: 'backup' });
+    current.failoverChain = ['backup'];
+    const primary = vi.fn(async () => { throw new ProviderError('network', 'asr down'); });
+    const backup = vi.fn(async () => ({ text: 'never' }));
+    const translateTexts = vi.fn(async () => ['never']);
     const trip = new AsrRoundTrip({
-      getSettings: async () => settings(),
-      createProvider: (c) =>
-        ({
-          config: c,
-          translateTexts: async (texts) => texts,
-          transcribe: async () => {
-            throw new ProviderError('network', 'asr down');
-          },
-        }) as TranslationProvider,
-      translateTexts: async () => ['nope'],
+      getSettings: async () => current,
+      createProvider: config => ({
+        config, translateTexts, transcribe: config.id === current.activeProviderId ? primary : backup,
+      }),
+      translateTexts,
     });
     const res = await trip.transcribeAndTranslate(input);
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.kind).toBe('network');
+    expect(primary).toHaveBeenCalledExactlyOnceWith(
+      { mime: input.mime, bytes: input.bytes }, expect.any(Object), input.signal);
+    expect(backup).not.toHaveBeenCalled();
+    expect(translateTexts).not.toHaveBeenCalled();
   });
 
   it('emits source-only partials', async () => {

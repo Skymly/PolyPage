@@ -46,7 +46,7 @@ translator.init();
 
 const selectionTranslator = new SelectionTranslator();
 const draftTranslator = new DraftTranslator();
-const subtitleManager = new SubtitleManager();
+const subtitleManager = new SubtitleManager(cancelAsr);
 const asrSession = new AsrSession();
 const imageController = new ImageTranslateController();
 const feedbackMarker = new FeedbackMarker();
@@ -106,6 +106,10 @@ function extendedState(): PageState {
   state.captionlessMedia = subtitleManager.captionlessMediaCount();
   state.asrActive = subtitleManager.asrActive() || asrSession.active;
   state.asrWindow = subtitleManager.asrWindow;
+  state.asrTranslationStatus = subtitleManager.translationStatus;
+  state.asrTranslationError = subtitleManager.translationError;
+  state.mediaInteraction = subtitleManager.interaction;
+  state.exportSource = subtitleManager.exportSource;
   state.ocrPanelText = imageController.panelText();
   return state;
 }
@@ -165,16 +169,22 @@ function cancelAsr(): void {
   scheduleReport();
 }
 
-async function handleTranscribeMedia(force: boolean): Promise<{ ok: boolean; skipped?: string; cancelled?: boolean; error?: string }> {
+async function handleTranscribeMedia(force: boolean, contextSrc?: string): Promise<{ ok: boolean; skipped?: string; cancelled?: boolean; error?: string }> {
+  const context = contextSrc === undefined ? undefined : subtitleManager.takeContextTarget(contextSrc);
+  if (context === null) return { ok:false, error:'无法定位右键点击的媒体，请重试' };
   if (asrSession.inFlight || subtitleManager.asrActive()) {
+    if (context && context !== subtitleManager.asrTargetMedia()) {
+      return { ok:false, error:'请先关闭另一播放器的转写' };
+    }
     cancelAsr();
     return { ok: true, cancelled: true };
   }
   if (!contentSettings?.asrEnabled) return { ok: false, error: '语音转写已关闭' };
   if (!contentSettings.asrSupported) return { ok: false, error: '当前翻译服务不支持转写' };
-  const media = subtitleManager.pickCaptionlessMedia();
+  if (contentSettings.asrTextError) return { ok:false, error:contentSettings.asrTextError };
+  const media = subtitleManager.pickCaptionlessMedia(context);
   if (!media) {
-    if (subtitleManager.mediaForTranscription() && !force) {
+    if ((context || subtitleManager.mediaForTranscription()) && !force) {
       return { ok: true, skipped: 'has-tracks' };
     }
     return { ok: false, error: '无法确定要转写的无字幕媒体，请先点击目标播放器' };
@@ -194,35 +204,38 @@ async function handleTranscribeMedia(force: boolean): Promise<{ ok: boolean; ski
   const { requestId, signal } = asrSession.start();
   scheduleReport();
   try {
-    let captured: { mime: string; bytes: Uint8Array; start: number; duration: number };
+    let captured: Awaited<ReturnType<typeof captureMediaWindow>>;
     try {
-      captured = await captureMediaWindow(media, duration, signal);
+      captured = await captureMediaWindow(media, duration, signal, contentSettings.asrInputFormats);
     } catch (e) {
-      if (isAbortError(e) || signal.aborted) return { ok: true };
+      if (isAbortError(e) || signal.aborted) return { ok: true, cancelled: true };
       return rejectWholeFileFallback(e);
     }
     if (signal.aborted) return { ok: true, cancelled: true };
     if (subtitleManager.asrTargetMedia() !== media) return { ok: false, error: '媒体已切换，请重新转写' };
+    subtitleManager.setAsrClock(captured.start, captured.rate);
     const res = await sendRuntime({
       type: 'asr-start',
       requestId,
       mime: captured.mime,
       base64: bytesToBase64(captured.bytes),
       windowStart: captured.start,
-      windowDuration: captured.duration,
+      windowDuration: captured.duration / captured.rate,
       languageHint: pageLanguageConfident ? pageLanguage ?? undefined : undefined,
     });
     if (signal.aborted) return { ok: true, cancelled: true };
     if (subtitleManager.asrTargetMedia() !== media) return { ok: false, error: '媒体已切换，请重新转写' };
     if (!res?.ok) return { ok: false, error: res && 'error' in res ? res.error : '转写失败' };
     if (!res.cues.length) return { ok: false, error: '没有识别到语音，请检查播放位置后重试' };
-    subtitleManager.applyMemoryCues(
-      media,
+    subtitleManager.translationStatus = res.translationStatus ?? 'complete';
+    subtitleManager.translationError = res.translationError;
+    subtitleManager.applyAsrPartial(
       res.cues.map((c) => ({
         startTime: c.start,
         endTime: c.end,
         text: c.text,
         translation: c.translation,
+        translationError: c.translationError ?? (c.translation?.trim() ? undefined : res.translationError ?? '未返回译文'),
       })),
     );
     subtitleManager.setReplayWindow(captured.start, captured.duration);
@@ -316,7 +329,7 @@ async function handleCommand(cmd: TabCommand): Promise<unknown> {
     case 'wt:collect-export':
       return translator.collectExport();
     case 'wt:export-srt':
-      return { srt: subtitleManager.exportSrt(), title: document.title };
+      return { srt: subtitleManager.exportSrt(), title: document.title, source: subtitleManager.exportSource };
     /* ------------------------------ 3.0 additions ----------------------------- */
     case 'wt:open-pdf-viewer':
       return { ok: true, url: location.href };
@@ -350,7 +363,7 @@ async function handleCommand(cmd: TabCommand): Promise<unknown> {
       return { ok: true, acceptedTasks: translator.startResumeInflight(cmd.tasks) };
     case 'wt:transcribe-media':
       if (translator.blacklisted) return rejectWhenBlacklisted();
-      return handleTranscribeMedia(cmd.force === true);
+      return handleTranscribeMedia(cmd.force === true, cmd.contextSrc);
     case 'wt:replay-asr':
       if (translator.blacklisted) return rejectWhenBlacklisted();
       await subtitleManager.replayAsr();
@@ -492,6 +505,9 @@ function applyLoadedSettings(cs: ContentSettings): boolean {
       // Site-caption rules describe where captions can be found. They do not
       // authorize a network request until the user explicitly starts subtitles.
       subtitleManager.applySelectors(effectiveRule.subtitleSelectors);
+      subtitleManager.setTranslationRevision(cs.subtitleRevision);
+    } else if (cs.asrEnabled) {
+      subtitleManager.disableSubtitles();
     } else {
       subtitleManager.disable();
     }

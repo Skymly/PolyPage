@@ -9,12 +9,13 @@ export interface CueLike {
   text: string;
   /** Seeded for 转写并翻译 memory cues so the layer does not translate-cue. */
   translation?: string;
+  translationError?: string;
 }
 
 /** Late source-only partials must not wipe a cue that already has 译文 (M-50). */
 export function mergeMemoryCues(existing: CueLike[], incoming: CueLike[]): CueLike[] {
   return incoming.map((cue) => {
-    if (cue.translation !== undefined && cue.translation !== '') return cue;
+    if (cue.translationError || (cue.translation !== undefined && cue.translation !== '')) return cue;
     const prev = existing.find((e) => e.startTime === cue.startTime && e.endTime === cue.endTime);
     if (prev?.translation) return { ...cue, translation: prev.translation };
     return cue;

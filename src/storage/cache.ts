@@ -12,7 +12,7 @@
  * 4.2: model / prompt / temperature fingerprint is also in the key (M-24).
  */
 import { CACHE_INDEX_KEY, CACHE_KEY_PREFIX, CACHE_MAX_ENTRIES } from '../shared/constants';
-import type { ThinkingLevel } from '../shared/modelThinking';
+import type { ProviderConfig } from '../shared/types';
 import { hashText } from '../shared/utils';
 import { LocalLru } from './localLru';
 export { applyLruTouch, uniqueKeepOrder } from './localLru';
@@ -24,30 +24,16 @@ interface CacheEntry {
 
 const store = new LocalLru<CacheEntry>(CACHE_INDEX_KEY, CACHE_KEY_PREFIX, CACHE_MAX_ENTRIES);
 
-/** Fingerprint of model settings and prompts (M-24). */
-export function cacheFingerprint(provider: {
-  type?: string;
-  model: string;
-  systemPrompt: string;
-  userPromptTemplate: string;
-  temperature: number;
-  thinkingLevel?: ThinkingLevel;
-  backend?: string;
-  formality?: string;
-}): string {
-  const thinking = provider.thinkingLevel ? `|${provider.thinkingLevel}` : '';
-  return hashText(
-    [
-      provider.type ?? '',
-      provider.model,
-      provider.systemPrompt,
-      provider.userPromptTemplate,
-      provider.temperature,
-      provider.backend ?? '',
-      provider.formality ?? '',
-      thinking,
-    ].join('|'),
-  );
+/**
+ * Scope reuse to the effective model, route and parser. Never persist the
+ * request URL, templates or credentials as metadata. A key rotation alone
+ * does not change a translation. Encode tuple boundaries even inside prompts.
+ */
+export function cacheFingerprint(p: ProviderConfig): string {
+  return hashText(JSON.stringify([
+    p.type, p.baseUrl, p.hostName, p.backend, p.region, p.method, p.bodyTemplate, p.responsePath,
+    p.model, p.systemPrompt, p.userPromptTemplate, p.temperature, p.maxTokens, p.thinkingLevel, p.formality,
+  ]));
 }
 
 /** Cache key independent of element ids: provider + languages + glossary + fingerprint + text. */

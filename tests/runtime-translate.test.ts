@@ -110,7 +110,13 @@ it.each([[0],[1],[0,1]].map(closed=>({closed})))('keeps live ports subscribed wh
   expect(work).toHaveBeenCalledOnce();
   for(const i of closed) controllers[i].abort();
   expect(signal.aborted).toBe(closed.length===2);
-  emit('preview');
+  emit('private draft');
+  emit('</thi');
+  expect(deltas.every(delta => delta.mock.calls.length === 0)).toBe(true);
+  emit('nk>preview');
+  for (const [i, delta] of deltas.entries()) {
+    expect(delta.mock.calls).toEqual(closed.includes(i) ? [] : [['one', 'preview']]);
+  }
   finish();
   const results=await done;
   for(const [i,result] of results.entries()){

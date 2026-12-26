@@ -48,6 +48,8 @@ export function cacheLookupText(item: { text: string; cacheScope?: string }): st
 }
 
 export interface TranslateOptions {
+  /** A prior operation (e.g. local OCR) already established the destinations. */
+  acceptSettings?: (settings: Settings) => boolean;
   /** Skip the 80ms merge window. Does not skip cache / TM / sanitize / failover / stats. */
   immediate?: boolean;
   /** Progress only. Not 译文; not written to cache or TM. */
@@ -101,6 +103,8 @@ function streamSettingsKey(settings: Settings): string {
 }
 
 interface QueueItem {
+  owner: WorkOwner;
+  acceptSettings?: TranslateOptions['acceptSettings'];
   draft?: boolean;
   recordId?: string;
   requestId: number;
@@ -132,6 +136,7 @@ interface FrameWork {
 }
 
 const aborted = (): ItemResult => ({ error: { kind: 'aborted', message: '请求已取消' } });
+const settingsChanged = (): ItemResult => ({ error: { kind: 'config', message: '翻译设置已变更，请确认服务后重试' } });
 const cancelled = (item: QueueItem): boolean => !!(item.frame?.cancelled || item.signal?.aborted);
 
 /** Each port owns its own result and disconnect listener. Only the shared
@@ -166,10 +171,21 @@ class StreamSubscribers {
 interface InflightRequest {
   controller: AbortController;
   frameId?: number;
+  owner: WorkOwner;
 }
 
-function frameCancellationKey(tabId: number, frameId?: number): string {
-  return `${tabId}:${frameId ?? 0}`;
+type WorkOwner = 'page' | 'selection' | 'cue' | 'draft';
+
+// These identifiers are assigned by the page, viewer, selection and cue
+// adapters. Draft indices can overlap with document keys.
+function workOwner(item: PipelineItem): WorkOwner {
+  if (item.draft) return 'draft';
+  if (item.key === 'selection') return 'selection';
+  return item.key ? 'page' : 'cue';
+}
+
+function frameCancellationKey(tabId: number, frameId?: number, owner: WorkOwner = 'page'): string {
+  return `${owner}:${tabId}:${frameId ?? 0}`;
 }
 
 /** Split a pending batch according to the provider that will actually receive it. */
@@ -231,15 +247,16 @@ function splitBatchForProvider(
   return { batches, rejected };
 }
 
-function reuseIdentity(provider: ProviderConfig, item: QueueItem): { fingerprint: string; tmScope: string } {
-  const model = cacheFingerprint(provider);
-  if (!item.contextKey) return { fingerprint: model, tmScope: '' };
-  // The endpoint and HTTP body template determine whether a backend receives
-  // the references. Changing either must retranslate context-sensitive rows.
-  const route = hashText(JSON.stringify([
-    provider.type, provider.baseUrl, provider.backend, provider.method, provider.bodyTemplate, provider.formality,
-  ]));
-  const fingerprint = model + ':' + route + ':' + item.contextKey;
+function reuseIdentity(settings: Settings, provider: ProviderConfig, item: QueueItem) {
+  // Successful backups are cached under the primary. Invalidate that entry if
+  // the configured backup route changes, including for context-free subtitles.
+  const backups = buildFailoverChain(settings, provider.id).map(id => {
+    const config = settings.providers.find(p => p.id === id)!;
+    return [id, cacheFingerprint(config)];
+  });
+  let fingerprint = cacheFingerprint(provider);
+  if (backups.length) fingerprint += ':' + hashText(JSON.stringify(backups));
+  if (item.contextKey) fingerprint += ':' + item.contextKey;
   return { fingerprint, tmScope: provider.id + ':' + fingerprint };
 }
 
@@ -304,6 +321,7 @@ export class TranslationPipeline {
     this.queue.push(...kept);
   }
 
+  /** A document mode change cancels only page work. Navigation uses cancelTab. */
   cancelFrame(tabId: number, frameId?: number): void {
     const key = frameCancellationKey(tabId, frameId);
     const frame = this.frames.get(key);
@@ -312,7 +330,7 @@ export class TranslationPipeline {
     const set = this.inflightByTab.get(tabId);
     if (set) {
       for (const request of set) {
-        if ((request.frameId ?? 0) !== (frameId ?? 0)) continue;
+        if (request.owner !== 'page' || (request.frameId ?? 0) !== (frameId ?? 0)) continue;
         try {
           request.controller.abort();
         } catch {
@@ -323,7 +341,7 @@ export class TranslationPipeline {
     const kept: QueueItem[] = [];
     for (const item of this.queue) {
       if (
-        item.tabId === tabId &&
+        item.owner === 'page' && item.tabId === tabId &&
         (item.frameId ?? 0) === (frameId ?? 0)
       ) {
         item.resolve({ error: { kind: 'aborted', message: '请求已取消' } });
@@ -341,7 +359,7 @@ export class TranslationPipeline {
     const frames = new Map<string, FrameWork>();
     for (const item of items) {
       if (item.tabId === undefined) continue;
-      const key = frameCancellationKey(item.tabId, item.frameId);
+      const key = frameCancellationKey(item.tabId, item.frameId, workOwner(item));
       if (frames.has(key)) continue;
       const frame = this.frames.get(key) ?? { tabId: item.tabId, cancelled: false, refs: 0 };
       frame.refs++;
@@ -359,11 +377,12 @@ export class TranslationPipeline {
 
   private async enqueue(items: PipelineItem[], options: TranslateOptions, frames: Map<string, FrameWork>): Promise<TranslateResults> {
     const settings = await this.deps.getSettings();
+    const accepted = options.acceptSettings?.(settings) ?? true;
     const providerId = settings.activeProviderId;
     const requestId = ++this.requestSeq;
     const streamSettings = options.onDelta ? streamSettingsKey(settings) : undefined;
     const pending = items.map((item, index) => {
-      const frame = item.tabId === undefined ? undefined : frames.get(frameCancellationKey(item.tabId, item.frameId));
+      const frame = item.tabId === undefined ? undefined : frames.get(frameCancellationKey(item.tabId, item.frameId, workOwner(item)));
       const documentContext = boundedDocumentContext(item.documentContext);
       const contextKey = documentContext || item.domain
         ? hashText(JSON.stringify([item.domain, documentContext]))
@@ -375,6 +394,10 @@ export class TranslationPipeline {
           finish(aborted());
           return;
         }
+        if (!accepted) {
+          finish(settingsChanged());
+          return;
+        }
         const onDelta = options.onDelta;
         const delta = (piece: string) => onDelta?.(resultKey, piece);
         const dup =
@@ -384,6 +407,8 @@ export class TranslationPipeline {
           (onDelta ? [...this.streams] : this.queue).find(
             (q) =>
               !cancelled(q) &&
+              q.owner === workOwner(item) &&
+              q.acceptSettings === options.acceptSettings &&
               q.stream === !!onDelta &&
               (q.stream || q.signal === options.signal) &&
               q.tabId === item.tabId &&
@@ -413,6 +438,8 @@ export class TranslationPipeline {
         const subscribers = onDelta ? new StreamSubscribers() : undefined;
         subscribers?.add(delta, finish, options.signal);
         const queued: QueueItem = {
+          owner: workOwner(item),
+          acceptSettings: options.acceptSettings,
           requestId,
           resultKey,
           providerId,
@@ -516,8 +543,9 @@ export class TranslationPipeline {
       }
       if (glossaryKey) item.contextKey += ':' + glossaryKey;
       if (item.stream) item.streamSettings = streamSettings;
+      const isolated = item.acceptSettings || (item.signal && (item.stream || item.tabId === undefined));
       const key = JSON.stringify([item.providerId, item.tabId, item.frameId, item.pageLanguage,
-        item.contextKey, !!item.draft, item.signal && (item.stream || item.tabId === undefined) ? item.requestId : null]);
+        item.contextKey, item.owner, isolated ? item.requestId : null]);
       const list = groups.get(key) ?? [];
       list.push(item);
       groups.set(key, list);
@@ -525,6 +553,11 @@ export class TranslationPipeline {
 
     for (const group of groups.values()) {
       try {
+        const guard = group[0].acceptSettings;
+        if (guard && !guard(settings)) {
+          for (const item of group) item.resolve(settingsChanged());
+          continue;
+        }
         this.jobs.push(...await this.jobsForGroup(settings, group));
       } catch {
         for (const item of group) item.resolve({ error: { kind: 'config', message: '无法准备翻译请求，请检查设置' } });
@@ -558,7 +591,7 @@ export class TranslationPipeline {
     const source = ctx.sourceLanguage;
     const target = ctx.targetLanguage;
     const requestLanguages = { sourceLanguage: source, targetLanguage: target };
-    const { fingerprint, tmScope } = reuseIdentity(provider, group[0]);
+    const { fingerprint, tmScope } = reuseIdentity(settings, provider, group[0]);
 
     let hits = new Map<string, string>();
     if (settings.cacheEnabled && persistSanitizedOutput(settings)) {
@@ -653,6 +686,12 @@ export class TranslationPipeline {
     const schedule = (items: QueueItem[], run: () => Promise<void>) => {
       jobs.push(async () => {
         try {
+          const guard = items[0].acceptSettings;
+          if (guard && !guard(await this.deps.getSettings(true))) {
+            for (const item of items) item.resolve(settingsChanged());
+            await this.completeBatch(items, groupTabId, groupFrameId);
+            return;
+          }
           await run();
         } catch {
           for (const item of items) item.resolve({ error: { kind: 'unknown', message: '翻译请求异常结束，请重试' } });
@@ -706,7 +745,7 @@ export class TranslationPipeline {
       }
       const provider = attempts[i];
       const failed: QueueItem[] = [];
-      let firstError: { kind: ErrorKind; message: string } | null = null;
+      let succeeded = 0;
       const plan = splitBatchForProvider(settings, provider, remaining, requestLanguages);
       if (plan.rejected.length > 0) {
         await this.resolveBatchRejected(plan.rejected, tabId, frameId);
@@ -727,45 +766,31 @@ export class TranslationPipeline {
           i > 0 ? provider.name : undefined,
           requestLanguages,
         );
-        if (error) {
-          failed.push(...subBatch);
-          firstError ??= error;
+        if (!error) {
+          succeeded += subBatch.length;
+          continue;
         }
-      }
-      if (failed.length === 0) {
-        if (i > 0) {
+        if (cancelled(subBatch[0])) {
+          this.resolveBatchAborted(subBatch, tabId);
+          continue;
+        }
+        if (i + 1 < attempts.length && failoverEligible(error.kind, provider.type)) {
+          failed.push(...subBatch);
           await this.deps.logError?.(
             'failover',
-            'unknown',
-            `故障转移成功：${primary.name} → ${provider.name}`,
+            error.kind,
+            'Provider "' + provider.name + '" 失败（' + error.kind + '），尝试链条下一个服务',
             provider.id,
           );
+          continue;
         }
-        return;
+        for (const item of subBatch) item.resolve({ error });
+        await this.completeBatch(subBatch, tabId, frameId);
+        await this.deps.logError?.('background', error.kind, 'Provider "' + provider.name + '": ' + error.message, provider.id);
       }
-      if (cancelled(failed[0])) {
-        this.resolveBatchAborted(failed, tabId);
-        return;
+      if (i > 0 && succeeded > 0) {
+        await this.deps.logError?.('failover', 'unknown', '故障转移成功：' + primary.name + ' → ' + provider.name, provider.id);
       }
-      const error = firstError!;
-      const eligible = failoverEligible(error.kind, provider.type);
-      if (!eligible || i === attempts.length - 1) {
-        for (const item of failed) item.resolve({ error: { kind: error.kind, message: error.message } });
-        await this.completeBatch(failed, tabId, frameId);
-        await this.deps.logError?.(
-          'background',
-          error.kind,
-          `Provider "${provider.name}": ${error.message}`,
-          provider.id,
-        );
-        return;
-      }
-      await this.deps.logError?.(
-        'failover',
-        error.kind,
-        `Provider "${provider.name}" 失败（${error.kind}），尝试链条下一个服务`,
-        provider.id,
-      );
       remaining = failed;
     }
   }
@@ -794,7 +819,7 @@ export class TranslationPipeline {
     }
     const started = Date.now();
     const controller = new AbortController();
-    this.registerInflight(tabId, frameId, controller);
+    this.registerInflight(tabId, frameId, controller, batch[0].owner);
     const onExternal = (): void => controller.abort();
     const extras = [...new Set(batch.map((b) => b.signal).filter((s): s is AbortSignal => !!s))];
     for (const extra of extras) extra.addEventListener('abort', onExternal);
@@ -810,7 +835,7 @@ export class TranslationPipeline {
       }
       const cacheId = cacheOwnerId ?? providerConfig.id;
       const cacheOwner = settings.providers.find((p) => p.id === cacheId) ?? providerConfig;
-      const { fingerprint, tmScope } = reuseIdentity(cacheOwner, batch[0]);
+      const { fingerprint, tmScope } = reuseIdentity(settings, cacheOwner, batch[0]);
       const translated = await instance.translateTexts(texts, ctx, controller.signal);
       if (controller.signal.aborted) throw new ProviderError('aborted', '请求已取消');
       const successes: { body: string; cacheText: string; translated: string }[] = [];
@@ -966,7 +991,7 @@ export class TranslationPipeline {
     }
     const started = Date.now();
     const controller = new AbortController();
-    this.registerInflight(item.tabId, item.frameId, controller);
+    this.registerInflight(item.tabId, item.frameId, controller, item.owner);
     const onExternal = (): void => controller.abort();
     item.signal?.addEventListener('abort', onExternal);
     try {
@@ -979,12 +1004,12 @@ export class TranslationPipeline {
         return { kind: 'config', message: budget.reason ?? '请求超过服务上限' };
       }
       const cacheOwner = settings.providers.find((p) => p.id === cacheOwnerId) ?? providerConfig;
-      const { fingerprint, tmScope } = reuseIdentity(cacheOwner, item);
+      const { fingerprint, tmScope } = reuseIdentity(settings, cacheOwner, item);
       let full: string;
       const streaming = providerSupportsStreaming(instance);
-      // Selection previews wait for a known answer boundary. The existing
-      // hover path also holds incomplete tags and never emits a corrective append.
-      const deltaFilter = emitDeltas ? createThinkDeltaFilter(item.key !== 'selection') : null;
+      // Both previews are append-only. An unmarked draft cannot be retracted
+      // when an orphan </think> arrives, so wait for a boundary or final result.
+      const deltaFilter = emitDeltas ? createThinkDeltaFilter(false) : null;
       const pushDelta = (delta: string, separatedReasoning?: boolean): void => {
         if (!deltaFilter || controller.signal.aborted) return;
         const piece = deltaFilter(delta, separatedReasoning);
@@ -1093,6 +1118,7 @@ export class TranslationPipeline {
     tabId: number | undefined,
     frameId: number | undefined,
     controller: AbortController,
+    owner: WorkOwner,
   ): void {
     if (tabId === undefined) return;
     let set = this.inflightByTab.get(tabId);
@@ -1100,7 +1126,7 @@ export class TranslationPipeline {
       set = new Set();
       this.inflightByTab.set(tabId, set);
     }
-    set.add({ controller, frameId });
+    set.add({ controller, frameId, owner });
   }
 
   private unregisterInflight(

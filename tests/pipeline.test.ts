@@ -288,8 +288,8 @@ describe('TranslationPipeline', () => {
     for (const i of closed) controllers[i].abort();
     expect(calls[0].signal.aborted).toBe(closed.length===2);
     expect(calls[1].signal.aborted).toBe(false);
-    calls[0].emit('progress');
-    calls[1].emit('sibling');
+    calls[0].emit('<think></think>progress');
+    calls[1].emit('<think></think>sibling');
     for(const call of calls) call.finish();
     const settled=await Promise.all(results);
     for(let i=0;i<3;i++) {
@@ -433,7 +433,7 @@ describe('TranslationPipeline', () => {
         fake(config, {
           translateTexts: async (texts) => {
             calls.push(texts);
-            return texts.map((value) => `译:${value.slice(0, 3)}`);
+            return texts.map((value) => `译:${value.slice(-3)}`);
           },
         }),
     });
@@ -445,7 +445,7 @@ describe('TranslationPipeline', () => {
       { immediate: true },
     );
     expect(calls).toEqual([[text], [`${text}尾`]]);
-    expect(result.results).toEqual({ first: '译:汉汉汉', second: '译:汉汉汉' });
+    expect(result.results).toEqual({ first: '译:汉汉汉', second: '译:汉汉尾' });
   });
 
   it('rechecks contextual results when the custom backend starts accepting glossary data', async () => {
@@ -484,7 +484,8 @@ describe('TranslationPipeline', () => {
 
   it('TM hit skips the Provider and counts onTmHit', async () => {
     const tm = new TranslationMemory(new MemoryTmStore(), 100);
-    await tm.remember([{ source: 'Hello, world!', target: '你好，世界' }], 'English|简体中文');
+    await tm.remember([{ source: 'Hello, world!', target: '你好，世界' }], 'English|简体中文',
+      100, 0, 'a:' + cacheFingerprint(settings().providers[0]));
     let hits = 0;
     const calls: string[][] = [];
     const pipeline = makePipeline(
@@ -612,7 +613,8 @@ describe('TranslationPipeline', () => {
     const fresh = { key: 'fresh', text: 'A new sentence to verify that clean writes resume.' };
     const items = [cached, remembered];
     await seed(cache, s, cached.text, '缓存译文');
-    await tm.remember([{ source: remembered.text, target: '记忆译文' }], 'English|简体中文');
+    await tm.remember([{ source: remembered.text, target: '记忆译文' }], 'English|简体中文',
+      100, 0, 'a:' + cacheFingerprint(s.providers[0]));
     const oldTm = await readTm();
     const writeCache = vi.spyOn(cache, 'put');
     const writeTm = vi.spyOn(tm, 'remember');
@@ -844,14 +846,14 @@ describe('TranslationPipeline', () => {
       a: (c) =>
         fake(c, {
           translateStream: async (_text, onDelta) => {
-            onDelta('半');
+            onDelta('<think></think>半');
             throw new ProviderError('network', 'cut');
           },
         }),
       b: (c) =>
         fake(c, {
           translateStream: async (_text, onDelta) => {
-            onDelta('不该出现');
+            onDelta('<think></think>不该出现');
             return '完整译文';
           },
         }),
@@ -937,7 +939,7 @@ describe('TranslationPipeline', () => {
           postMessage({ id, method }: { id: number; method: string }) {
             calls.push(method);
             const send = (delta: string) => deliver({ jsonrpc: '2.0', method: 'translate.delta', params: { id, delta } });
-            send('首');
+            send('<think></think>首');
             if (success) {
               send('尾');
               deliver({ jsonrpc: '2.0', id, result: { translation: '首尾' } });
@@ -953,15 +955,15 @@ describe('TranslationPipeline', () => {
       } else {
         vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
           calls.push(JSON.parse(String(init.body)).stream ? 'translate.stream' : 'translate');
-          if (success) return streamReply(['首', '尾']);
-          if (ending === 'eof') return streamReply(['首'], '');
-          if (ending === 'error') return streamReply(['首'], 'data: {"error":{"message":"failed"}}\n\ndata: [DONE]\n\n');
+          if (success) return streamReply(['<think></think>首', '尾']);
+          if (ending === 'eof') return streamReply(['<think></think>首'], '');
+          if (ending === 'error') return streamReply(['<think></think>首'], 'data: {"error":{"message":"failed"}}\n\ndata: [DONE]\n\n');
           let first = true;
           return new Response(new ReadableStream<Uint8Array>({
             pull(controller) {
               if (!first) return controller.error(new TypeError('connection closed'));
               first = false;
-              controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"首"}}]}\n\n'));
+              controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"<think></think>首"}}]}\n\n'));
             },
           }));
         }));
@@ -1711,11 +1713,11 @@ describe('TranslationPipeline', () => {
     expect(calls).toEqual([[body]]);
     expect(inflight).toEqual([{ key: 'p1-0', text: `${scopeA}${body}` }]);
 
-    const tmHits = await tm.lookup([{ key: 'body', text: body }], 'English|简体中文');
+    const tmHits = await tm.lookup([{ key: 'body', text: body }], 'English|简体中文', 0, 'a:' + fp);
     expect(tmHits.get('body')).toBe(`译:${body}`);
     const tmPrefixed = await tm.lookup(
       [{ key: 'scoped', text: `${scopeA}${body}` }],
-      'English|简体中文',
+      'English|简体中文', 0, 'a:' + fp,
     );
     expect(tmPrefixed.size).toBe(0);
 
@@ -1789,5 +1791,126 @@ describe('TranslationPipeline', () => {
     );
     expect(scopedHit.results['p1-0c']).toBe(`译:${body}`);
     expect(cacheCalls).toEqual([]);
+  });
+});
+
+
+describe('translation reuse and per-item decisions', () => {
+  it.each([true, false])('scopes every route, parser and document change with cache=%s', async cacheEnabled => {
+    const origin = { ...provider('a','A'), type: 'custom-http' as const, responsePath: 'wrong' };
+    const s = settings({ cacheEnabled, translationMemory: { enabled: !cacheEnabled, maxEntries: 50 } }, [origin]);
+    const store = new MemoryTmStore();
+    const tm = new TranslationMemory(store);
+    const text = 'The same source sentence.';
+    await tm.remember([{ source: text, target: 'legacy' }], 'English|简体中文');
+    let calls = 0;
+    const pipeline = makePipeline(s, { a: c => fake(c, { translateTexts: async () => [String(++calls)] }) }, { tm });
+    async function lookup(config: ProviderConfig, section?: string) {
+      s.providers = [config];
+      return (await pipeline.translate([{ key: 'k', text, documentContext: section ? { section } : undefined }],
+        { immediate: true })).results.k;
+    }
+    const fixed = { ...origin, responsePath: 'right' };
+    const next = { ...fixed, baseUrl: origin.baseUrl + '?deployment=2' };
+    const moved = { ...next, baseUrl: 'https://second.example.test/api' };
+    expect(await lookup(origin)).toBe('1');
+    expect(await lookup(origin)).toBe('1');
+    expect(await lookup(fixed)).toBe('2');
+    expect(await lookup(next)).toBe('3');
+    expect(await lookup(moved)).toBe('4');
+    expect(await lookup(moved, 'A')).toBe('5');
+    expect(await lookup({ ...moved, responsePath: 'other' }, 'A')).toBe('6');
+    expect(await lookup(moved, 'A')).toBe('5');
+    expect(await lookup({ ...fixed, apiKey: 'updated-secret' })).toBe('2');
+    expect(await lookup(origin)).toBe('1');
+    expect(calls).toBe(6);
+    const rows = await store.getAll();
+    expect(rows.some(row => row.target === 'legacy')).toBe(true);
+    expect(JSON.stringify(rows)).not.toMatch(/deployment|example.test|updated-secret/);
+  });
+
+  it.each([false, true])('retries only the eligible split even if order is reversed=%s', async reverse => {
+    const s = settings({ failoverChain: ['b','c'] }, [provider('a','A'),
+      { ...provider('b','B'), maxBatchItems: 1 }, provider('c','C')]);
+    const last = vi.fn(async (texts: string[]) => texts.map(text => 'C:' + text));
+    const pipeline = makePipeline(s, {
+      a: c => fake(c, { translateTexts: async () => { throw new ProviderError('server','down'); } }),
+      b: c => fake(c, { translateTexts: async ([text]) => {
+        if (text === 'first') throw new ProviderError('network','retry');
+        if (text === 'second') throw new ProviderError('invalid_response','malformed');
+        if (text === 'third') throw new ProviderError('quota','no quota');
+        return ['ok'];
+      } }),
+      c: c => fake(c, { translateTexts: last }),
+    });
+    const items = ['first','second','third','fourth'].map(key => ({ key, text: key }));
+    const result = await pipeline.translate(reverse ? items.reverse() : items, { immediate: true });
+    expect(last.mock.calls.map(([texts]) => texts)).toEqual([['first']]);
+    expect(result.results).toEqual({ first: 'C:first', fourth: 'ok' });
+    expect(result.errors).toEqual({
+      second: { kind: 'invalid_response', message: 'malformed' }, third: { kind: 'quota', message: 'no quota' },
+    });
+  });
+
+  it.each(['hover','selection'])('withholds an orphan reasoning prefix on %s', async key => {
+    const preview: string[] = [];
+    const pipeline = makePipeline(settings(), { a: c => fake(c, { translateStream: async (_, send) => {
+      for (const part of ['private draft\n', '</th', 'ink>', '答', '案']) send(part);
+      return 'private draft\n</think>答案';
+    } }) });
+    const answer = await pipeline.translate([{ key, text: 'source' }],
+      { immediate: true, onDelta: (_, piece) => preview.push(piece) });
+    expect(preview).toEqual(['答', '案']);
+    expect(answer.results[key]).toBe('答案');
+  });
+});
+
+describe('page cancellation ownership', () => {
+  it.each(['cue', 'selection', 'draft', 'stream'])('keeps a same-frame %s request alive', async kind => {
+    const pending = new Map<string, { signal: AbortSignal; finish: () => void }>();
+    function hold(key: string, signal: AbortSignal) {
+      return new Promise<string>((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new ProviderError('aborted','cancelled')));
+        pending.set(key, { signal, finish: () => resolve('ok') });
+      });
+    }
+    const pipeline = makePipeline(settings(), {}, { createProvider: config => ({
+      config,
+      translateTexts: async ([text], _ctx, signal) => [await hold(text, signal)],
+      translateStream: async (text, _ctx, _emit, signal) => hold(text, signal),
+    }) });
+    const frame = { tabId: 12, frameId: 2 };
+    const page = pipeline.translate([{ ...frame, key: 'wt-1', text: 'page' }], { immediate: true });
+    const other = pipeline.translate([{ ...frame, text: 'other',
+      key: kind === 'cue' ? undefined : kind === 'draft' ? '0' : 'selection', draft: kind === 'draft' }],
+      { immediate: true, onDelta: kind === 'stream' ? vi.fn() : undefined });
+    await vi.waitFor(() => expect(pending.size).toBe(2));
+    pipeline.cancelFrame(12, 2);
+    expect(pending.get('page')!.signal.aborted).toBe(true);
+    expect(pending.get('other')!.signal.aborted).toBe(false);
+    pending.get('other')!.finish();
+    expect((await page).errors['wt-1'].kind).toBe('aborted');
+    expect(Object.values((await other).results)).toEqual(['ok']);
+  });
+
+  it('separates queued page, cue and selection in one flush and cancels all on tab removal', async () => {
+    const sent: string[][] = [];
+    const p = makePipeline(settings(), { a: c => fake(c, { translateTexts: async texts => {
+      sent.push(texts);
+      return texts.map(t => 'ok:' + t);
+    } }) });
+    const request = () => p.translate([{ key: 'page', text: 'page', tabId: 9 },
+      { key: 'selection', text: 'picked', tabId: 9 }, { text: 'cue', tabId: 9 }]);
+    const pending = request();
+    await Promise.resolve();
+    p.cancelFrame(9, 0);
+    const result = await pending;
+    expect(result.errors.page.kind).toBe('aborted');
+    expect(result.results.selection).toBe('ok:picked');
+    expect(sent).toEqual([['picked'], ['cue']]);
+    const next = request();
+    p.cancelTab(9);
+    expect(Object.values((await next).errors).map(e => e.kind)).toEqual(['aborted','aborted','aborted']);
+    expect(sent).toHaveLength(2);
   });
 });

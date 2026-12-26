@@ -190,8 +190,14 @@ try {
     const seen=()=>page.eval('globalThis.seen',{contextId});
     await wait(()=>streams.length>index);
     const current=streams[index];
-    current.delta('streamed prefix text for two subscribers. ');
+    // A standalone closing tag ends a qwen3 draft. Same-line mentions
+    // are literal text in the final hygiene pass (M-79).
+    current.delta('private draft\n</thi');
+    current.delta('nk>streamed prefix text for two subscribers. ');
     await wait(async()=> (await seen()).every(msgs=>msgs.some(m=>m.type==='delta')));
+    for (const frames of await seen()) {
+      assert.deepEqual(frames.map(m => m.delta), ['streamed prefix text for two subscribers. ']);
+    }
     await page.eval(`${JSON.stringify(close)}.forEach(i=>pair[i].disconnect())`,{contextId});
     if(close.length===2) await wait(()=>current.closed);
     else {
@@ -220,6 +226,8 @@ try {
     const pending = stream();
     await wait(() => streams.length > index);
     const current = streams[index];
+    // Signal the dedicated reasoning channel before testing stream endings.
+    current.res.write('data: {"choices":[{"delta":{"reasoning_content":"private draft"}}]}\n\n');
     current.delta('首');
     if (ending === 'read') {
       // Wait until the client actually observed the first delta before interrupting the body.

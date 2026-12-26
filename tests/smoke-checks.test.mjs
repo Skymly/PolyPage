@@ -1,6 +1,6 @@
 import { afterAll, expect, it } from 'vitest';
 import { createServer } from 'node:http';
-import { activeSmokeHost, asrPath, autoTranslationComplete, cueComplete, fixtureReady, hoverComplete, hoverSentence, recoveredPdf,
+import { assertHeldPage, assertResumeDelivery, pageTaskSnapshot, activeSmokeHost, asrPath, autoTranslationComplete, cueComplete, fixtureReady, hoverComplete, hoverSentence, recoveredPdf,
   replyToAsr, smokeHosts, syntheticVideo, tmComplete, tmHit, tmSentence } from '../scripts/smoke-checks.mjs';
 import { normalizeSettings } from '../src/storage/settings';
 
@@ -25,14 +25,18 @@ it('stops before browser startup if the synthetic WebM cannot be generated', () 
 it('requires the automatic page translation to use the provider target in the actual request', () => {
   const state = { pageLanguage:'en', active:true, autoSkipped:false, translated:4, pending:0, failed:0 };
   const hits = ['Heading','First','Second','Third'].map(text => ({ text, target:'Chinese' }));
-  expect(autoTranslationComplete(state,hits,'First')).toBe(true);
+  const expected = hits.map(h => h.text);
+  expect(autoTranslationComplete(state,hits,expected)).toBe(true);
+  expect(autoTranslationComplete(state,[...hits].reverse(),expected)).toBe(true);
+  expect(autoTranslationComplete(state, Array(4).fill(hits[1]), expected)).toBe(false);
+  expect(autoTranslationComplete(state, [hits[0],hits[1],hits[1],hits[3]], expected)).toBe(false);
   for (const change of [{active:false},{autoSkipped:true},{translated:3},{failed:1},{pending:1}]) {
-    expect(autoTranslationComplete({...state,...change},hits,'First')).toBe(false);
+    expect(autoTranslationComplete({...state,...change},hits,expected)).toBe(false);
   }
   for (const wrong of [[],hits.slice(1),[...hits,hits[0]],hits.map(h => ({...h,target:'English'}))]) {
-    expect(autoTranslationComplete(state,wrong,'First')).toBe(false);
+    expect(autoTranslationComplete(state,wrong,expected)).toBe(false);
   }
-  expect(autoTranslationComplete(state,hits,'Other')).toBe(false);
+  expect(autoTranslationComplete(state,hits,[...expected.slice(0,3),'Other'])).toBe(false);
 });
 
 it('waits for the new fixture tab to report its own initial scan before translating', () => {
@@ -89,8 +93,8 @@ it('cannot pass a natural PDF completion or a different recovery task', () => {
   }
 });
 
-const accepted=[];
-const server=createServer((req,res)=>replyToAsr(req,res,bytes=>accepted.push(bytes)));
+const uploads={attempts:0,accepted:[]};
+const server=createServer((req,res)=>replyToAsr(req,res,uploads));
 afterAll(()=>{server.closeAllConnections();server.close();});
 it('rejects malformed requests at the actual ASR loopback handler', async () => {
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -109,12 +113,50 @@ it('rejects malformed requests at the actual ASR loopback handler', async () => 
     [url+'?x=1',post(form())], ...[{file:undefined},{file:'fake'},{file:new File([],'a.webm',{type:'audio/webm'})},
       {model:undefined},{model:'wrong'},{response_format:'json'},{'timestamp_granularities[]':'word'}]
       .map(changes=>[url,post(form(changes))])]) {
+    const before=uploads.attempts;
     const r=await fetch(addr,options);
+    expect(uploads.attempts).toBe(before + 1);
+    expect(uploads.accepted).toEqual([]);
     expect(r.status).toBeGreaterThanOrEqual(400);
     expect(await r.text()).not.toContain('Hello from ASR');
   }
-  expect(accepted).toEqual([]);
+  expect(uploads.attempts).toBe(12);
+  expect(uploads.accepted).toEqual([]);
   const r=await fetch(url,post(form()));
   expect((await r.json()).text).toBe('Hello from ASR');
-  expect(accepted).toEqual([data]);
+  expect(uploads.attempts).toBe(13);
+  expect(uploads.accepted).toEqual([data]);
+});
+
+it('requires a successful command and actual pending requests before cancellation', () => {
+  const texts = ['Title', 'First', 'Second', 'Third'];
+  const ok = { ok:true };
+  const attempt = { texts, held:true, interrupted:false };
+  assertHeldPage(ok, [attempt], texts);
+  for (const response of [undefined, { ok:false }]) {
+    expect(() => assertHeldPage(response, [attempt], texts)).toThrow();
+  }
+  for (const invalid of [[], [{ ...attempt, held:false }], [{ ...attempt, interrupted:true }],
+    [{ ...attempt, texts:['Title','First','First','Third'] }], [attempt,attempt]]) {
+    expect(() => assertHeldPage(ok, invalid, texts)).toThrow();
+  }
+});
+
+it('links one restart message to each original in-flight record in frame zero', () => {
+  const nodes = [{ key:'a', textHash:'h1' }, { key:'b', textHash:'h2' }];
+  const url = 'https://example.test/doc';
+  const rows = nodes.map(({ key, textHash }, i) => ({
+    taskKey:key, textHash, tabId:1, frameId:0, pageUrl:url, state:'inflight', recordId:String(i + 1),
+  }));
+  const snapshot = records => pageTaskSnapshot(nodes, records, 1, url);
+  const expected = snapshot(rows);
+  assertResumeDelivery([[expected[1],expected[0]]], expected);
+  for (const bad of [{ frameId:1 }, { tabId:2 }, { pageUrl:url + '2' }, { state:'done' },
+    { taskKey:'old' }, { textHash:'wrong' }, { recordId:'2' }]) {
+    expect(() => snapshot([{ ...rows[0], ...bad },rows[1]])).toThrow();
+  }
+  for (const missing of [[], [expected, expected], [[expected[0]]], [[expected[0], expected[0]]],
+    [[expected[0], { ...expected[1], textHash:'stale' }]], [[expected[0], { ...expected[1], recordId:'3' }]]]) {
+    expect(() => assertResumeDelivery(missing, expected)).toThrow();
+  }
 });

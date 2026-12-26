@@ -8,13 +8,29 @@ import { readFile } from 'node:fs/promises';
 import { openFixtureBrowser } from './chromium-fixture.mjs';
 import { openLiveOptions } from './live-settings.mjs';
 import { background, withProbes } from './fixtures/browser-probes.mjs';
+import { asrPath, replyToAsr, syntheticVideo } from './smoke-checks.mjs';
 import { textPdf } from './fixtures/text-pdf.mjs';
 
 const hello = await readFile(new URL('./fixtures/hello-world.png', import.meta.url));
 let calls = 0;
+const uploads = {attempts:0, accepted:[]};
+const clip = syntheticVideo(process.env.FFMPEG_PATH || 'ffmpeg');
 let held = 0, interrupted = 0;
 const heldTexts = [];
 const server = createServer(async (req, res) => {
+  if (req.url === asrPath) return replyToAsr(req, res, uploads);
+  if (req.url === '/v1/chat/completions') {
+    calls++;
+    req.resume();
+    res.writeHead(200, { 'content-type':'application/json' });
+    res.end(JSON.stringify({choices:[{message:{content:'测试转写'}}]}));
+    return;
+  }
+  if (req.url === '/tone.webm') {
+    res.writeHead(200, { 'content-type':'video/webm', 'content-length':clip.length });
+    res.end(clip);
+    return;
+  }
   if (req.url === '/auto.pdf') {
     res.writeHead(200, { 'content-type': 'application/pdf', 'cache-control': 'no-store' });
     res.end(textPdf());
@@ -172,6 +188,39 @@ try {
   })()`));
   assert.ok(frameId > 0);
 
+  // A missing blacklist guard must not pass because a page lacks playable media
+  // or the configured provider has no transcription endpoint.
+  const asr = { ...baseSettings, providers:[{
+    id:'fixture', type:'openai-compatible', enabled:true, name:'ASR fixture',
+    sourceLanguage:'en', targetLanguage:'简体中文', baseUrl:origin+'/v1',
+    model:'fixture-text', transcriptionModel:'whisper-1', supportsAsr:true, apiKey:'fixture',
+  }], asr:{enabled:true,confirmFull:false} };
+  await save(asr);
+  await page.eval(`document.body.insertAdjacentHTML('beforeend','<video id="control" preload="auto" src="/tone.webm"></video>');
+    control.volume=0;control.playbackRate=2;void 0`);
+  await until('playable clip', () => page.eval('control.readyState>=3'));
+  const context = await page.contentWorld();
+  await page.eval(`globalThis.captureCount=0; const capture=HTMLMediaElement.prototype.captureStream;
+    HTMLMediaElement.prototype.captureStream=function(){captureCount++;return capture.call(this)};void 0`,{contextId:context});
+  const allowed = await command('wt:transcribe-media');
+  assert.equal(allowed.ok, true, allowed.error);
+  assert.equal(uploads.attempts,1);
+  assert.equal(uploads.accepted.length,1);
+  assert.ok((await state()).asrWindow);
+  assert.equal((await command('wt:transcribe-media')).cancelled,true);
+  await page.eval('control.currentTime=0;control.pause()');
+  await save({...asr, blacklist:['127.0.0.1']});
+  await until('same media blocked', async () => (await state()).blacklisted && await page.eval('control.readyState>=3 && !control.seeking'));
+  const blocked = await command('wt:transcribe-media');
+  assert.equal(blocked.ok,false);
+  assert.equal(blocked.error,'当前网站已列入黑名单，入口已停用');
+  assert.equal(await page.eval('captureCount',{contextId:context}),1);
+  assert.equal(uploads.attempts,1);
+  assert.equal(uploads.accepted.length,1);
+  console.log('ASR same-page control: allowed 1 capture, 1/1 upload, blocked 0 additional captures or attempts.');
+  await page.eval('control.remove()');
+  await save(baseSettings);
+  await until('top enabled', async () => !(await state()).blacklisted);
   const beforePage = calls;
   await command('wt:translate');
   await until('allowed page translation', () => calls > beforePage);
@@ -197,7 +246,7 @@ try {
   };
   // A content frame can have in-flight cue work without any page paragraphs
   // pending. Exercise the background boundary independently of the tab UI.
-  const contextId = await page.contentWorld();
+  const contextId = context;
   const fromFrame = expression => page.eval(expression, {contextId});
   await fromFrame(`globalThis.heldCues = Array.from({length: 5}, (_, i) =>
     chrome.runtime.sendMessage({type:'translate-cue',text:'Held cue '+i})); void 0`);
@@ -222,6 +271,7 @@ try {
   ]) {
     const response = await command(type, type === 'wt:translate-image' ? { url: `${origin}/hello-world.png` } : {});
     assert.equal(response?.ok, false, `${type} must be blocked`);
+    if (type === 'wt:transcribe-media') assert.equal(response.error,'当前网站已列入黑名单，入口已停用');
   }
   const frameResponse = await command('wt:translate', {}, frameId);
   assert.equal(frameResponse?.ok, false);

@@ -28,8 +28,10 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_GATEWAY_EXE, ensurePublishedGateway } from './ensure-gateway-publish.mjs';
 import { openFixtureBrowser } from './chromium-fixture.mjs';
-import { activeSmokeHost, autoTranslationComplete, cueComplete, fixtureReady, hoverComplete, hoverSentence, recoveredPdf, replyToAsr,
+import { assertHeldPage, assertResumeDelivery, pageTaskSnapshot, activeSmokeHost, autoTranslationComplete, cueComplete, fixtureReady, hoverComplete, hoverSentence, recoveredPdf, replyToAsr,
   smokeHosts, syntheticVideo, tmComplete, tmHit, tmSentence } from './smoke-checks.mjs';
+import { hashText } from './shared-source.mjs';
+import { taskRows } from './fixtures/browser-probes.mjs';
 import { hasThinkResidue } from './translation-output-check.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -67,11 +69,13 @@ const P1 = 'The quick brown fox jumps over the lazy dog near the river bank.';
 const P2 = 'Machine learning models require large amounts of training data.';
 const P3 = 'Open source software has changed the way companies build products.';
 
+const heading = 'A test article heading long enough to translate';
+const pageTexts = [heading, P1, P2, P3];
 const testPage = `<!doctype html>
 <html><head><meta charset="utf-8"><title>Smoke</title></head>
 <body>
   <article>
-    <h1>A test article heading long enough to translate</h1>
+    <h1>${heading}</h1>
     <p id="p1">${P1}</p>
     <p id="p2">${P2}</p>
     <p id="p3">${P3}</p>
@@ -341,15 +345,16 @@ function startMockApi() {
   let requests = 0;
   let sseRequests = 0;
   let visionRequests = 0;
-  const audio = [];
+  const uploads = { attempts: 0, accepted: [] };
   const history = [];
+  const web = { hold: false, attempts: [] };
   let pending = 0;
   const hover = Promise.withResolvers();
   const pdf = { target: 'The bilingual reader extracts text layers page by page.', held: false,
     interrupted: false, replayed: 0, enabled: false };
   const server = createServer((req, res) => {
     if (!['/v1/chat/completions', '/custom-translate', '/slow-translate'].includes(req.url)) {
-      return void replyToAsr(req, res, bytes => audio.push(bytes));
+      return void replyToAsr(req, res, uploads);
     }
     if (req.method !== 'POST') return res.writeHead(405).end();
     pending++;
@@ -370,6 +375,12 @@ function startMockApi() {
       // 2.0: deliberately slow endpoint for the cancel-on-restore phase.
       if ((req.url ?? '').startsWith('/slow-translate')) {
         const slowTexts = Array.isArray(parsed.q) ? parsed.q : [];
+        if (slowTexts.some(text => pageTexts.includes(text))) {
+          const attempt = { texts: slowTexts, held: web.hold, interrupted: false };
+          web.attempts.push(attempt);
+          res.once('close', () => { attempt.interrupted = !res.writableEnded; });
+          if (attempt.held) return; // Only a disconnect can finish this request.
+        }
         if (pdf.enabled && slowTexts.some(t => t.startsWith(pdf.target))) {
           if (!pdf.held) {
             pdf.held = true;
@@ -446,13 +457,19 @@ function startMockApi() {
         const full = translations[0];
         // Emit in growing chunks so the smoke test can observe increments.
         const chunks = [full.slice(0, 6), full.slice(6, 20), full.slice(20)];
-        if (texts[0] === selectionText) chunks.unshift('fixture reasoning', '\n</thi', 'nk>');
+        const firstAnswer = chunks[0];
+        if (texts[0] === selectionText || texts[0] === hoverSentence) {
+          chunks.unshift('fixture reasoning', '\n</thi', 'nk>');
+        } else {
+          // A distinct reasoning channel gives the append-only preview a safe boundary.
+          res.write('data: {"choices":[{"delta":{"reasoning_content":"private draft"}}]}\n\n');
+        }
         for (const chunk of chunks) {
           if (chunk === '') continue;
           res.write(
             `data: ${JSON.stringify({ choices: [{ delta: { content: chunk } }] })}\n\n`,
           );
-          if (texts[0] === hoverSentence && chunk === chunks[0]) await hover.promise;
+          if (texts[0] === hoverSentence && chunk === firstAnswer) await hover.promise;
           await sleep(40);
         }
         res.write('data: [DONE]\n\n');
@@ -471,9 +488,9 @@ function startMockApi() {
         count: () => requests,
         sseCount: () => sseRequests,
         visionCount: () => visionRequests,
-        asrCount: () => audio.length,
+        uploads,
         pending: () => pending,
-        audio, history, hover, pdf,
+        history, hover, pdf, web,
       }),
     );
   });
@@ -1575,11 +1592,27 @@ try {
     ],
   });
   check('slow provider saved', await saveSettingsThroughExtension(slowSettings));
-  await page.eval(`location.reload()`);
-  await sleep(1200);
-  await ext.eval(sendToTabWithUrl(pageUrl, `{ type: 'wt:translate' }`), 5000);
-  await sleep(400); // batch now in flight against the 2s-slow endpoint
-  await ext.eval(sendToTabWithUrl(pageUrl, `{ type: 'wt:restore' }`), 5000);
+  const slowTab = await ext.eval(`chrome.tabs.query({}).then(t => t.find(x => x.url === ${JSON.stringify(pageUrl)}).id)`);
+  const readWebRows = () => ext.eval('(' + taskRows + ')(' + slowTab + ')');
+  async function holdPageRequests() {
+    await reloadForLanguageCheck(page, pageUrl, 'fresh page scan', s => s.total === 4 && !s.active, 10000);
+    mock.web.attempts.length = 0;
+    mock.web.hold = true;
+    const started = await ext.eval(sendToTabWithUrl(pageUrl, "{ type: 'wt:translate' }", true));
+    assert.equal(started?.ok, true);
+    await until('four actual pending HTTP texts', () => mock.web.attempts.flatMap(a => a.texts).length >= 4);
+    const held = mock.web.attempts.slice();
+    assertHeldPage(started, held, pageTexts);
+    mock.web.hold = false;
+    return held;
+  }
+  const cancelled = await holdPageRequests();
+  const restored = await ext.eval(sendToTabWithUrl(pageUrl, "{ type: 'wt:restore' }", true));
+  assert.equal(restored?.ok, true);
+  await until('restore closed every pending response', () => cancelled.every(a => a.interrupted));
+  await until('cancelled task records cleared', async () => !(await readWebRows()).length);
+  check('restore stopped every held HTTP request before it could answer', cancelled.every(a => a.interrupted),
+    JSON.stringify(cancelled));
 
   // Watch the whole slow window: no bilingual block may ever appear.
   let maxBlocksDuringSlowWindow = 0;
@@ -1630,7 +1663,7 @@ try {
     s => s.translated === 4 && s.pending === 0, 6000);
   const guardRequests = mock.history.slice(guardHistory);
   check('global English default does not override provider Chinese',
-    autoTranslationComplete(translatedState, guardRequests, P1) && mock.count() > guardCalls,
+    autoTranslationComplete(translatedState, guardRequests, pageTexts) && mock.count() > guardCalls,
     JSON.stringify({targets:guardRequests.map(r => r.target), count:guardRequests.length}));
   await ext.eval(sendToTabWithUrl(pageUrl, `{type:'wt:restore'}`));
   const beforeSkip = mock.count();
@@ -1968,8 +2001,8 @@ try {
   );
   check(
     'tracked 3.0 video does not auto-ASR',
-    mock.asrCount() === 0,
-    `asr=${mock.asrCount()}`,
+    mock.uploads.attempts === 0 && mock.uploads.accepted.length === 0,
+    `attempts=${mock.uploads.attempts} accepted=${mock.uploads.accepted.length}`,
   );
   await closePage(browserCdp, videoUrl);
   videoClient.close();
@@ -1995,18 +2028,20 @@ try {
     return { duration:video.duration, tracks };
   })()`);
   assert.ok(media.duration >= 7 && media.duration < 7.1 && media.tracks.includes('audio') && media.tracks.includes('video'), JSON.stringify(media));
-  const asrBefore = mock.asrCount();
+  const asrBefore = mock.uploads.accepted.length;
+  const attemptsBefore = mock.uploads.attempts;
+  assert.equal(attemptsBefore, 0, 'No upload before starting transcription');
   const asrRes = await ext.eval(sendToTabWithUrl(asrUrl, `{ type: 'wt:transcribe-media' }`), 25000);
   check('captionless wt:transcribe-media returns ok', asrRes?.ok === true, JSON.stringify(asrRes));
   assert.equal((await ext.eval(sendToTabWithUrl(asrUrl, `{ type: 'wt:replay-asr' }`))).ok, true);
   const asrCue = await waitForCue(asrClient, 'Hello from ASR');
-  const recording = mock.audio[asrBefore];
+  const recording = mock.uploads.accepted[asrBefore];
   assert.ok(recording?.length > 1000 && !recording.equals(clipWebm));
   console.log('  Synthetic media:', media, 'recorded bytes:', recording.length);
   check(
     'captionless video mock /audio/transcriptions called exactly once',
-    mock.asrCount() === asrBefore + 1,
-    `asr=${mock.asrCount()} before=${asrBefore}`,
+    mock.uploads.attempts === attemptsBefore + 1 && mock.uploads.accepted.length === asrBefore + 1,
+    `attempts=${mock.uploads.attempts} accepted=${mock.uploads.accepted.length}`,
   );
   check(
     'captionless ASR injects bilingual memory cues',
@@ -2018,6 +2053,8 @@ try {
     'ASR close leaves zero residue',
     (await asrClient.eval(`document.querySelector('.wt-subtitle-host') === null`)) === true,
   );
+  assert.equal(mock.uploads.attempts, 1, 'No repeat upload after replay or close');
+  assert.equal(mock.uploads.accepted.length, 1);
   await closePage(browserCdp, asrUrl);
   asrClient.close();
 
@@ -2119,27 +2156,46 @@ try {
   // Translate against the 2s-slow endpoint, kill the service worker mid-flight,
   // wake it back up, and assert the persisted task table recovers everything.
   check('slow provider saved for resume test', await saveSettingsThroughExtension(slowSettings));
-  await page.eval(`location.reload()`);
-  await sleep(1200);
-  await ext.eval(sendToTabWithUrl(pageUrl, `{ type: 'wt:translate' }`), 5000);
-  await sleep(500); // tasks now recorded in-flight against the slow endpoint
-
+  const heldWeb = await holdPageRequests();
+  const content = await browserCdp.attach(page.targetId);
+  const contextId = await content.contentWorld();
+  const isolatedEval = expression => content.eval(expression, { contextId });
+  await isolatedEval(`
+    globalThis.recoveries = [];
+    chrome.runtime.onMessage.addListener(m => {
+      if (m.type === 'wt:resume-inflight') recoveries.push(m.tasks);
+    });`);
+  const sourceNodes = await page.eval(`[...document.querySelectorAll('article h1,article p')].map(n => ({
+    key: n.dataset.wtId, text: n.textContent,
+  }))`);
+  assert.deepEqual(sourceNodes.map(n => n.text), pageTexts);
+  const pendingRows = await readWebRows();
+  assert.equal(pendingRows.length, 4);
+  const expectedTasks = pageTaskSnapshot(
+    sourceNodes.map(({ key, text }) => ({ key, textHash: hashText(text) })), pendingRows, slowTab, pageUrl,
+  );
   const webRestart = await restartWorker(isExtensionWorker);
   check('service worker terminated and distinct instance reachable', webRestart.oldGone && webRestart.newId !== webRestart.oldId);
 
-  let resumeBlocks = [];
-  for (let i = 0; i < 50; i++) {
-    resumeBlocks = await page.eval(
-      `[...document.querySelectorAll('.wt-bilingual-block')].map((b) => b.textContent)`,
-    );
-    if (resumeBlocks.length >= 4 && resumeBlocks.every((t) => t.includes('[slow]'))) break;
-    await sleep(500);
-  }
-  check(
-    'resume: in-flight tasks recovered after SW restart',
-    resumeBlocks.length >= 4 && resumeBlocks.every((t) => t.includes('[slow]')),
-    JSON.stringify(resumeBlocks),
-  );
+  await until('old web requests interrupted', () => heldWeb.every(a => a.interrupted));
+  await until('resume delivery to original frame', () => isolatedEval('recoveries.length'));
+  await until('all resumed paragraphs done', async () => {
+    const state = await ext.eval(sendToTabWithUrl(pageUrl, "{type:'wt:get-state'}", true));
+    return state.translated === 4 && !state.pending && !state.failed && !(await readWebRows()).length;
+  }, 12000);
+  const messages = await isolatedEval('recoveries');
+  assertResumeDelivery(messages, expectedTasks);
+  const replay = mock.web.attempts.filter(a => !a.held);
+  assert.deepEqual(replay.flatMap(a => a.texts).sort(), [...pageTexts].sort());
+  const resumeBlocks = await page.eval(`[...document.querySelectorAll('article h1,article p')].map(n => {
+    const block = n.nextElementSibling;
+    return block?.matches('.wt-bilingual-block') && block.dataset.wtId === n.dataset.wtId && block.textContent;
+  })`);
+  assert.deepEqual(resumeBlocks, pageTexts.map(text => '[slow] ' + text));
+  check('resume: in-flight tasks recovered after SW restart', heldWeb.every(a => a.interrupted) &&
+    replay.every(a => !a.interrupted) && await page.eval("document.querySelectorAll('.wt-bilingual-block').length") === 4,
+    JSON.stringify({ messages, resumeBlocks }));
+  await content.close();
 
   /* PDF viewer resume (M-03): extension pages have no content script. */
   mock.pdf.enabled = true;

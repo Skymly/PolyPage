@@ -38,3 +38,23 @@ it.each(['normal', 'error', 'timeout', 'already exited'])('uses only the origina
     expect(readFileSync(`scripts/${file}.mjs`, 'utf8')).not.toMatch(/netstat|taskkill|process\.kill\(/i);
   }
 });
+
+it.each([false,true])('waits for stdio close even after exit (exited before close call=%s)', async early => {
+  const child = fake(123, 456);
+  const owner = ownChild(child);
+  const request = vi.fn();
+  const done = vi.fn();
+  const exit = () => { child.exitCode = 0; child.emit('exit', 0); };
+  if (early) exit();
+  const closing = owner.close(request, 1).then(done);
+  await Promise.resolve();
+  if (!early) exit();
+  owner.terminate();
+  await new Promise(resolve => setTimeout(resolve, 12));
+  expect(request).toHaveBeenCalledTimes(early ? 0 : 1);
+  expect(child.kill).not.toHaveBeenCalled();
+  expect(done).not.toHaveBeenCalled();
+  child.emit('close', 0);
+  await closing;
+  expect(done).toHaveBeenCalledOnce();
+});

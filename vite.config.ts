@@ -23,7 +23,7 @@ export default defineConfig({
       { test: { name: 'build', include: [packageBuild], sequence: { groupOrder: 1 } } },
       { test: {
         name: 'main',
-        exclude: [...configDefaults.exclude, vendorSync, packageBuild],
+        exclude: [...configDefaults.exclude, '.scratch/**', vendorSync, packageBuild],
         sequence: { groupOrder: 2 },
       } },
     ],

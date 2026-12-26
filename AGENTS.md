@@ -13,7 +13,7 @@ npm run firefox:gateway -- --missing --offline-pdf --offline-ocr --storage-probe
 npm run firefox:gateway -- --fixture-host
 ```
 
-- CI (`.github/workflows/ci.yml`, `.github/workflows/browser-validation.yml`) runs on Windows with Node 24 and the .NET 10 SDK (gateway and tests target `net10.0`).
+- Windows CI (`.github/workflows/ci.yml`) tests Node 22.12.0 and 24. Browser validation (`.github/workflows/browser-validation.yml`) uses Node 24. Both workflows use the .NET 10 SDK (gateway and tests target `net10.0`).
 - Firefox `--missing` expects exit 3 with `fallbackVerified=true`. On Windows `--fixture-host` expects exit 0 with `fixtureVerified=true`. Full `npm run smoke` and `npm run verify:all` register and remove a test gateway. Use those only on disposable Windows runners authorized for registry changes.
 
 ## Architecture & Invariants

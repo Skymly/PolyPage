@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -43,7 +44,8 @@ export function syntheticVideo(ffmpeg) {
 }
 
 /** Handle the actual HTTP request, preserving binary bytes when parsing multipart. */
-export async function replyToAsr(req, res, accepted) {
+export async function replyToAsr(req, res, uploads) {
+  uploads.attempts++;
   const fail = status => res.writeHead(status).end('invalid smoke upload');
   if (req.url !== asrPath) return fail(404);
   if (req.method !== 'POST') return fail(405);
@@ -69,7 +71,7 @@ export async function replyToAsr(req, res, accepted) {
       !(file instanceof File) || !file.name || !/^audio\/webm\b/i.test(file.type) || !file.size) return fail(400);
   const bytes = Buffer.from(await file.arrayBuffer());
   if (bytes.length <= 39 || bytes.readUInt32BE() !== 0x1a45dfa3 || !bytes.includes('A_OPUS')) return fail(400);
-  accepted(bytes);
+  uploads.accepted.push(bytes);
   const text = 'Hello from ASR';
   return res.writeHead(200, { 'Content-Type': 'application/json' })
     .end(JSON.stringify({ text, segments: [{ start: 0, end: 2, text }] }));
@@ -87,10 +89,11 @@ export function tmComplete(text, state, pending) {
     state.pending === 0 && state.failed === 0 && pending === 0;
 }
 
-export function autoTranslationComplete(state, requests, paragraph) {
+export function autoTranslationComplete(state, requests, paragraphs) {
   return state?.pageLanguage === 'en' && state.active === true && state.autoSkipped === false &&
     state.translated === 4 && state.failed === 0 && state.pending === 0 &&
-    requests.length === 4 && requests.some(entry => entry.text === paragraph) &&
+    requests.length === 4 && paragraphs.length === 4 && new Set(paragraphs).size === 4 &&
+    paragraphs.every(text => requests.filter(entry => entry.text === text).length === 1) &&
     requests.every(entry => entry.target === 'Chinese');
 }
 
@@ -114,4 +117,30 @@ export function recoveredPdf({ oldId, newId, oldGone, interrupted, replayed, sav
   return !!oldId && !!newId && newId !== oldId && oldGone && interrupted && replayed === 1 &&
     !!saved?.textHash && saved.key === 'p1-0' && resumed?.some(t =>
       t.key === saved.key && t.textHash === saved.textHash) && final === `[slow] ${saved.text}`;
+}
+
+export function assertHeldPage(command, attempts, texts) {
+  assert.equal(command?.ok, true);
+  assert.ok(attempts.length && texts.length);
+  assert.deepEqual(attempts.flatMap(a => a.texts).sort(), [...texts].sort());
+  assert.ok(attempts.every(a => a.held === true && !a.interrupted));
+}
+
+export function pageTaskSnapshot(nodes, rows, tabId, pageUrl) {
+  assert.equal(rows.length, nodes.length);
+  const tasks = nodes.map(({ key, textHash }) => {
+    const row = rows.find(r => r.tabId === tabId && r.frameId === 0 && r.pageUrl === pageUrl &&
+      r.state === 'inflight' && r.taskKey === key && r.textHash === textHash);
+    assert.ok(key && textHash && row?.recordId, 'Missing original page task ' + key);
+    return { key, textHash, recordId: row.recordId };
+  });
+  assert.equal(new Set(tasks.map(t => t.recordId)).size, nodes.length);
+  return tasks;
+}
+
+export function assertResumeDelivery(messages, tasks) {
+  assert.ok(tasks.length);
+  assert.equal(messages.length, 1);
+  const byKey = (a, b) => a.key.localeCompare(b.key);
+  assert.deepEqual([...messages[0]].sort(byKey), [...tasks].sort(byKey));
 }

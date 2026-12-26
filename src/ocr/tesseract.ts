@@ -3,7 +3,7 @@
  * text translation pipeline (two-step). recognize() fills only `text`;
  * the background calls translateTexts afterwards.
  *
- * WASM / core scripts load via dynamic import of vendored files (never
+ * WASM / core scripts load through a packaged Worker (never
  * inlined into content.js). Tests inject a recognizer stub so the two-step
  * contract does not need a real WASM runtime.
  */
@@ -12,7 +12,8 @@ import { ProviderError } from '../providers/provider';
 import type { TranslationContext } from '../providers/provider';
 import type { ImageInput, OcrEngine } from './engine';
 import type { OcrResult, OcrSegment } from '../shared/types';
-import { resolveTesseractRuntime, resolveCreateWorker } from '../shared/tesseractRuntime';
+import { resolveTesseractRuntime } from '../shared/tesseractRuntime';
+import { decodeDataUrl } from './imagePrep';
 
 export interface TessLineBox {
   text: string;
@@ -55,101 +56,131 @@ export interface TessJsWorker {
   terminate(): Promise<void> | Promise<unknown>;
 }
 
-/** Reuse one tesseract worker per language; abort drops it so cancelled work cannot complete into cache (M-58). */
+const RECOGNITION_TIMEOUT = 90_000;
+
+/** One active recognition owns the worker, including startup and language loading. */
 export class TessWorkerPool {
   private current: { lang: string; worker: TessJsWorker } | null = null;
+  private tail = Promise.resolve();
+  private active?: AbortController;
 
-  constructor(private readonly createWorker: (lang: string) => Promise<TessJsWorker>) {}
+  constructor(private readonly createWorker: (lang: string, signal: AbortSignal) => Promise<TessJsWorker>) {}
 
   async drop(): Promise<void> {
+    this.active?.abort(new ProviderError('aborted', '已取消'));
+    await this.discard();
+  }
+
+  private async discard(): Promise<void> {
     const cur = this.current;
     this.current = null;
     if (cur) await cur.worker.terminate();
   }
 
-  async recognize(
-    lang: string,
-    dataUrl: string,
-    signal: AbortSignal,
-  ): Promise<{ text: string; lines?: TessLineBox[] }> {
+  async recognize(lang: string, dataUrl: string, signal: AbortSignal): Promise<{ text: string; lines?: TessLineBox[] }> {
     if (signal.aborted) throw new ProviderError('aborted', '已取消');
-    const worker = await this.ensure(lang);
-    if (signal.aborted) {
-      await this.drop();
-      throw new ProviderError('aborted', '已取消');
-    }
-    return await new Promise<{ text: string; lines?: TessLineBox[] }>((resolve, reject) => {
-      const failAbort = () => reject(new ProviderError('aborted', '已取消'));
-      const onAbort = () => {
-        void this.drop();
-        failAbort();
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
-      worker.recognize(dataUrl, {}, { text: true, blocks: true }).then(
-        ({ data }) => {
-          signal.removeEventListener('abort', onAbort);
-          if (signal.aborted) {
-            failAbort();
-            return;
-          }
-          resolve({ text: data?.text ?? '', lines: pageLines(data) });
-        },
-        (err) => {
-          signal.removeEventListener('abort', onAbort);
-          if (signal.aborted) {
-            failAbort();
-            return;
-          }
-          const message = err instanceof Error ? err.message : String(err);
-          reject(new ProviderError('invalid_response', `Tesseract 识别失败: ${message}`));
-        },
-      );
+    const task = new AbortController();
+    const abort = () => task.abort(new ProviderError('aborted', '已取消'));
+    const interrupted = new Promise<never>((_, reject) => {
+      task.signal.addEventListener('abort', () => reject(task.signal.reason), { once: true });
     });
+    signal.addEventListener('abort', abort, { once: true });
+    const job = this.tail.then(async () => {
+      task.signal.throwIfAborted();
+      this.active = task;
+      const timer = setTimeout(() => task.abort(new ProviderError('invalid_response', 'Tesseract 识别超时')), RECOGNITION_TIMEOUT);
+      try {
+        return await Promise.race([this.run(lang, dataUrl, task.signal), interrupted]);
+      } catch (error) {
+        await this.discard();
+        if (error instanceof ProviderError) throw error;
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new ProviderError('invalid_response', `Tesseract 识别失败: ${reason}`);
+      } finally {
+        clearTimeout(timer);
+        this.active = undefined;
+      }
+    });
+    this.tail = job.then(() => undefined, () => undefined);
+    // A waiting caller can cancel immediately without affecting the active task.
+    return Promise.race([job, interrupted]).finally(() => signal.removeEventListener('abort', abort));
   }
 
-  private async ensure(lang: string): Promise<TessJsWorker> {
-    if (this.current?.lang === lang) return this.current.worker;
-    await this.drop();
-    const worker = await this.createWorker(lang);
-    this.current = { lang, worker };
-    return worker;
+  private async run(lang: string, dataUrl: string, signal: AbortSignal) {
+    if (this.current?.lang !== lang) {
+      await this.discard();
+      signal.throwIfAborted();
+      const worker = await this.createWorker(lang, signal);
+      if (signal.aborted) {
+        await worker.terminate();
+        throw signal.reason;
+      }
+      this.current = { lang, worker };
+    }
+    const { data } = await this.current.worker.recognize(dataUrl, {}, { text: true, blocks: true });
+    return { text: data?.text ?? '', lines: pageLines(data) };
   }
 }
 
-const defaultPool = new TessWorkerPool(async (lang) => {
-  if (typeof chrome === 'undefined' || !chrome.runtime?.getURL) {
-    throw new ProviderError('config', 'Tesseract WASM 只能在扩展后台加载');
-  }
+// Tesseract.js 7's createWorker promise can stay pending on loadLanguage
+// rejection. Own the packaged worker from its first command so initialization
+// errors, cancellation and timeouts can terminate it as well as settle the job.
+const defaultPool = new TessWorkerPool(async (lang, signal) => {
   const vendor = (name: string) => chrome.runtime.getURL(`vendor/${name}`);
-  let createWorker: (typeof import('tesseract.js'))['createWorker'];
-  try {
-    const mod = await import(/* @vite-ignore */ vendor('tesseract.esm.min.js'));
-    createWorker = resolveCreateWorker(mod);
-  } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
-    throw new ProviderError('config', `Tesseract WASM 加载失败: ${message}`);
+  const worker = new Worker(vendor('tesseract-worker.min.js'));
+  const diagnostics = globalThis as unknown as { __ppTessLog?: unknown; __ppTessErr?: string };
+  let sequence = 0;
+  let rejectPending: ((error: Error) => void) | undefined;
+  function command<T>(action: string, payload: object): Promise<T> {
+    const jobId = `ocr-${++sequence}`;
+    return new Promise<T>((resolve, reject) => {
+      rejectPending = reject;
+      worker.onerror = event => reject(new Error(event.message));
+      worker.onmessageerror = () => reject(new Error('Tesseract 消息无法读取'));
+      worker.onmessage = ({ data }) => {
+        if (data?.jobId !== jobId || data.action !== action) return;
+        if (data.status === 'progress') diagnostics.__ppTessLog = data.data;
+        if (data.status === 'resolve') resolve(data.data);
+        if (data.status === 'reject') reject(new Error(String(data.data)));
+      };
+      worker.postMessage({ workerId: 'ocr', jobId, action, payload });
+    }).finally(() => {
+      worker.onerror = worker.onmessage = worker.onmessageerror = null;
+      rejectPending = undefined;
+    });
   }
-  const tessGlobal = globalThis as unknown as { __ppTessLog?: unknown; __ppTessErr?: string };
-  return createWorker(lang, 1, {
-    workerPath: vendor('tesseract-worker.min.js'),
-    corePath: vendor('tesseract-core-simd-lstm.wasm.js'),
-    langPath: vendor('tessdata'),
-    workerBlobURL: false,
-    gzip: false,
-    // Both modes in v7 read the verified packs seeded by OcrPackManager.
-    // Only the manager should write or delete those IndexedDB entries.
-    cacheMethod: 'readOnly',
-    errorHandler: (err) => {
-      tessGlobal.__ppTessErr = err instanceof Error ? err.message : String(err);
-    },
-    logger: (m) => {
-      tessGlobal.__ppTessLog = m;
-    },
-  });
+  const terminate = () => {
+    worker.terminate();
+    rejectPending?.(new ProviderError('aborted', '已取消'));
+  };
+  signal.addEventListener('abort', terminate, { once: true });
+  try {
+    await command('load', { options: { lstmOnly: true, corePath: vendor('tesseract-core-simd-lstm.wasm.js') } });
+    signal.throwIfAborted();
+    await command('loadLanguage', {
+      langs: lang,
+      // Only OcrPackManager writes the verified language bytes into IndexedDB.
+      options: { langPath: vendor('tessdata'), gzip: false, cacheMethod: 'readOnly', lstmOnly: true },
+    });
+    signal.throwIfAborted();
+    await command('initialize', { langs: lang, oem: 1, config: {} });
+    signal.throwIfAborted();
+    return {
+      async recognize(dataUrl, options, output) {
+        const image = new Uint8Array(decodeDataUrl(dataUrl).buffer);
+        const data = await command<TessPage>('recognize', { image, options, output });
+        return { data };
+      },
+      async terminate() { terminate(); },
+    };
+  } catch (error) {
+    if (signal.aborted) throw signal.reason;
+    terminate();
+    diagnostics.__ppTessErr = error instanceof Error ? error.message : String(error);
+    throw new ProviderError('config', 'Tesseract 语言或识别引擎加载失败，请检查语言包并重试');
+  } finally {
+    signal.removeEventListener('abort', terminate);
+  }
 });
 
 export class TesseractEngine implements OcrEngine {
@@ -196,11 +227,10 @@ export class TesseractEngine implements OcrEngine {
 }
 
 /**
- * Production recognizer: dynamically import vendored tesseract.js and point
- * it at locally packaged worker / core / traineddata (spec 4.0 §7.1).
+ * Production recognizer: use locally packaged worker / core / traineddata (spec 4.0 §7.1).
  *
  * Chrome service workers cannot `new Worker`. Firefox event pages can.
- * When Worker is missing, Chrome offscreen documents run createWorker.
+ * When Worker is missing, Chrome offscreen documents run recognition.
  */
 async function loadVendoredRecognizer(
   input: { dataUrl: string; langs: string[] },
@@ -220,7 +250,7 @@ async function loadVendoredRecognizer(
 }
 
 async function ensureOffscreenDocument(): Promise<void> {
-  if (await chrome.offscreen.hasDocument()) return;
+  if (await chrome.offscreen.hasDocument?.()) return;
   try {
     await chrome.offscreen.createDocument({
       url: 'offscreen/offscreen.html',
@@ -245,28 +275,23 @@ async function recognizeViaOffscreen(
   await ensureOffscreenDocument();
   if (signal.aborted) throw new ProviderError('aborted', '已取消');
   const requestId = `tess-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-  const request = sendRecognizeToOffscreen(input, requestId, signal);
+  const controller = new AbortController();
   const response = await new Promise<{ ok?: boolean; text?: string; lines?: TessLineBox[]; error?: string } | undefined>(
     (resolve, reject) => {
-      const timer = setTimeout(() => reject(new ProviderError('invalid_response', 'Tesseract 识别超时')), 90_000);
-      const onAbort = () => {
+      const cleanup = () => {
         clearTimeout(timer);
-        void chrome.runtime.sendMessage({ type: 'tesseract-abort', requestId }).catch(() => undefined);
-        reject(new ProviderError('aborted', '已取消'));
+        signal.removeEventListener('abort', onAbort);
       };
+      const cancel = (reason: ProviderError) => {
+        cleanup();
+        controller.abort();
+        reject(reason);
+        void chrome.runtime.sendMessage({ type: 'tesseract-abort', requestId }).catch(() => undefined);
+      };
+      const onAbort = () => cancel(new ProviderError('aborted', '已取消'));
+      const timer = setTimeout(() => cancel(new ProviderError('invalid_response', 'Tesseract 识别超时')), RECOGNITION_TIMEOUT);
       signal.addEventListener('abort', onAbort, { once: true });
-      request.then(
-        (value) => {
-          clearTimeout(timer);
-          signal.removeEventListener('abort', onAbort);
-          resolve(value);
-        },
-        (err) => {
-          clearTimeout(timer);
-          signal.removeEventListener('abort', onAbort);
-          reject(err);
-        },
-      );
+      sendRecognizeToOffscreen(input, requestId, controller.signal).finally(cleanup).then(resolve, reject);
     },
   );
   if (!response?.ok) {
@@ -303,7 +328,7 @@ async function sendRecognizeToOffscreen(
 }
 
 /**
- * Direct tesseract.js createWorker path. Used by Firefox event pages and by
+ * Direct Tesseract.js worker path. Used by Firefox event pages and by
  * the Chrome offscreen document (both expose Worker).
  */
 export async function runVendoredCreateWorker(

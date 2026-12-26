@@ -106,6 +106,44 @@ try {
   }
   assert.deepEqual(await sw.eval('languages'),[['eng','chi_sim'],['eng','chi_sim']]);
   console.log('Invalid packs excluded before first real Worker run; HELLO WORLD twice.');
+
+  // Hold the hash of a verified snapshot until deletion can race the seed.
+  // Stop at the worker boundary because this catalog uses synthetic bytes.
+  assert.ok((await download('jpn')).ok);
+  await sw.eval(`(() => {
+    const digest = crypto.subtle.digest.bind(crypto.subtle);
+    crypto.subtle.digest = async (algorithm, bytes) => {
+      if (bytes.byteLength === 8 && new TextDecoder().decode(bytes) === 'test-jpn') {
+        await new Promise(resolve => { globalThis.releaseDigest = resolve; });
+      }
+      return digest(algorithm, bytes);
+    };
+    const original = chrome.runtime.sendMessage.bind(chrome.runtime);
+    chrome.runtime.sendMessage = (msg, ...args) => msg.type === 'tesseract-recognize'
+      ? Promise.resolve({ ok: true, text: 'HELLO WORLD' }) : original(msg, ...args);
+  })()`);
+  const recognizing = send({type:'ocr-request',requestId:'race',url:'data:image/png;base64,'+png.toString('base64')});
+  const end = Date.now() + 5000;
+  while (!await sw.eval('!!globalThis.releaseDigest')) {
+    assert.ok(Date.now() < end, 'Recognition did not verify the Japanese pack');
+    await sleep(25);
+  }
+  const removal = remove('jpn');
+  await Promise.race([removal, sleep(500)]);
+  await sw.eval('releaseDigest()');
+  const [deleted, read] = await Promise.all([removal, recognizing]);
+  assert.ok(deleted.ok, deleted.error);
+  assert.ok(read.ok, read.error);
+  assert.equal(await opts.eval(`new Promise((resolve, reject) => {
+    const r = indexedDB.open('keyval-store');
+    r.onsuccess = () => {
+      const db = r.result, tx = db.transaction('keyval');
+      const file = tx.objectStore('keyval').get('./jpn.traineddata');
+      tx.oncomplete = () => { db.close(); resolve(file.result?.byteLength ?? 0); };
+      tx.onabort = () => reject(tx.error);
+    };
+  })`), 0, 'A verification started before deletion must not restore deleted bytes');
+  console.log('Concurrent removal cleared the verified snapshot from the Worker cache.');
 } finally {
   await browser?.close();
   await rm(temp,{recursive:true,force:true,maxRetries:5,retryDelay:120});

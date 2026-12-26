@@ -523,11 +523,7 @@
 
         <section id="imagetranslate" class="card">
           <h2>图片文字翻译（OCR）</h2>
-          <p class="hint">
-            只在用户点击时翻译图片（右键菜单 / 悬停按钮），绝不自动扫描页面图片。图片会降采样后
-            发送给多模态视觉模型；费用与隐私由用户每次点击掌控。需要支持视觉的翻译服务
-            （当前为 OpenAI-compatible 多模态）。
-          </p>
+          <p class="hint">网页图片只在你点击右键菜单或悬停按钮后处理。<span id="img-route" aria-live="polite"></span></p>
           <div class="field-row">
             <label class="checkbox"><input type="checkbox" id="img-enabled" /> 启用图片翻译</label>
           </div>
@@ -541,7 +537,7 @@
           </div>
           <div class="field-row">
             <label for="img-engine">识别引擎</label>
-            <select id="img-engine">
+            <select id="img-engine" aria-describedby="img-route">
               <option value="llm-vision">llm-vision（多模态一步翻译）</option>
               <option value="tesseract-wasm">tesseract-wasm（本地 OCR，WASM）</option>
             </select>

@@ -71,7 +71,11 @@ export async function checkVision(options, url) {
   const result = await options.eval(`chrome.runtime.sendMessage({
     type:'ocr-request', requestId:'mm-live', url:${JSON.stringify(url)}, naturalWidth:360, naturalHeight:80
   })`, { timeoutMs: 120000 });
-  if (!result?.ok || !result.segments.some(s => /HELLO/i.test(s.text) && s.translation?.trim())) {
+  if (!result?.ok || !Array.isArray(result.segments) ||
+      !result.segments.some(s => /HELLO/i.test(s?.text)) ||
+      !result.segments.every(s => typeof s?.translation === 'string' &&
+        /\p{Script=Han}/u.test(s.translation) && !/(?:HELLO|WORLD)/i.test(s.translation) &&
+        !hasThinkResidue(s.translation))) {
     throw new Error(`OCR missing recognized text or translation (${result?.kind ?? 'invalid output'})`);
   }
   return result.segments;

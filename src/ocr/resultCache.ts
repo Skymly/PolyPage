@@ -2,7 +2,7 @@
  * OCR 往返 result cache. Not the translation-pipeline cache: stored values
  * are segment lists, not 译文 strings.
  */
-import { OCR_CACHE_INDEX_KEY, OCR_CACHE_KEY_PREFIX, OCR_CACHE_MAX_ENTRIES } from '../shared/constants';
+import { DEFAULT_IMAGE_MAX_EDGE_PX, OCR_CACHE_INDEX_KEY, OCR_CACHE_KEY_PREFIX, OCR_CACHE_MAX_ENTRIES } from '../shared/constants';
 import { hashText } from '../shared/utils';
 import type { OcrSegment } from '../shared/types';
 import { LocalLru } from '../storage/localLru';
@@ -14,6 +14,11 @@ export interface OcrCacheKeyParts {
   targetLanguage: string;
   glossaryVersion: number;
   identity: string;
+  maxEdgePx?: number;
+  providerFingerprint?: string;
+  fallbackFingerprints?: [string, string][];
+  glossaryFingerprint?: string;
+  sanitize?: { stripThink?: boolean; stripCodeFences?: boolean };
   /** Distinguishes local recognition from OCR followed by translation. */
   translationMode?: 'ocr-only' | 'translated';
   /** Provider model or an empty value for local OCR. */
@@ -31,6 +36,12 @@ export function buildOcrCacheKey(parts: OcrCacheKeyParts): string {
       targetLanguage: parts.targetLanguage,
       glossaryVersion: parts.glossaryVersion,
       identity: parts.identity,
+      maxEdgePx: parts.maxEdgePx ?? DEFAULT_IMAGE_MAX_EDGE_PX,
+      providerFingerprint: parts.providerFingerprint ?? '',
+      fallbackFingerprints: parts.fallbackFingerprints ?? [],
+      glossaryFingerprint: parts.glossaryFingerprint ?? '',
+      stripThink: parts.sanitize?.stripThink !== false,
+      stripCodeFences: parts.sanitize?.stripCodeFences === true,
       translationMode: parts.translationMode ?? 'translated',
       model: parts.model ?? '',
       recognitionLanguages: [...new Set(parts.recognitionLanguages ?? [])].sort(),

@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { defaultSettings, defaultProvider, IMAGE_MAX_BYTES } from '../src/shared/constants';
+import { defaultSettings, defaultProvider, IMAGE_MAX_BYTES, MAX_CONCURRENT_REQUESTS } from '../src/shared/constants';
 import { ProviderError } from '../src/providers/provider';
 import { MemoryTranslationCache } from '../src/storage/cache';
 import { MemoryTmStore, TranslationMemory } from '../src/storage/tm';
@@ -9,7 +9,7 @@ import { OcrRoundTrip } from '../src/ocr/roundtrip';
 import { MemoryOcrCache } from '../src/ocr/resultCache';
 import { decodeDataUrl } from '../src/ocr/imagePrep';
 import { parseVisionResponse } from '../src/ocr/llm-vision';
-import type { ProviderConfig } from '../src/shared/types';
+import type { ProviderConfig, Settings } from '../src/shared/types';
 
 const signal = new AbortController().signal;
 const input = { signal, url:'data:image/png;base64,AA==' };
@@ -69,6 +69,98 @@ it('preserves each OCR source, box, translation and error across the production 
     {text:'Charlie',translation:'丙',bbox:{x0:20,x1:160,y0:120,y1:168}},
   ]);
   expect(response).toMatchObject({translationStatus:'partial'});
+});
+
+it('never sends a recognized line to a newly selected service or poisons the original image cache', async () => {
+  const s = settings();
+  s.providers[0].targetLanguage = '中文';
+  s.providers[1].targetLanguage = 'Français';
+  let active = 'a';
+  let change = true;
+  const requests: string[] = [];
+  const deps = {
+    getSettings: async () => ({ ...s, activeProviderId: active }),
+    createProvider: (config: ProviderConfig) => ({
+      config,
+      translateTexts: async () => {
+        requests.push(config.id);
+        return [config.id === 'a' ? '你好' : 'Bonjour'];
+      },
+    }),
+  };
+  const pipeline = new TranslationPipeline({ ...deps, cache: new MemoryTranslationCache(), tm: new TranslationMemory(new MemoryTmStore()) });
+  const trip = new OcrRoundTrip({
+    ...deps, cache: new MemoryOcrCache(), prepareDataUrl: async () => input.url,
+    createEngine: id => ({ id, recognize: async () => {
+      if (change) active = 'b';
+      return { engine: id, segments: [{ text: 'Hello', translation: '' }] };
+    } }),
+    translateTexts: async ([text], signal, acceptSettings) => {
+      const result = await pipeline.translate([{ key: 'ocr', text }], { immediate: true, signal, acceptSettings });
+      return [result.results.ocr ?? ''];
+    },
+  });
+  const switched = await trip.recognize(input);
+  active = 'a';
+  change = false;
+  const again = await trip.recognize(input);
+  expect({ switched, again, requests }).toMatchObject({
+    switched: { ok: false, kind: 'config', error: expect.stringContaining('重试') },
+    again: { ok: true, cached: false, segments: [{ translation: '你好' }] },
+    requests: ['a'],
+  });
+});
+
+it('keeps guarded OCR requests independent of identical text with a different or absent guard', async () => {
+  const s = settings();
+  s.cacheEnabled = false;
+  const translateTexts = vi.fn(async () => ['translated']);
+  const pipeline = new TranslationPipeline({
+    getSettings: async force => force ? { ...s, defaultTargetLanguage: 'changed' } : s,
+    createProvider: config => ({ config, translateTexts }),
+    cache: new MemoryTranslationCache(), tm: new TranslationMemory(new MemoryTmStore()),
+  });
+  const items = [{ key: 'same', text: 'common line' }];
+  const results = await Promise.all([
+    pipeline.translate(items),
+    pipeline.translate(items, { acceptSettings: (c: Settings) => c.defaultTargetLanguage === s.defaultTargetLanguage }),
+    pipeline.translate(items, { acceptSettings: (c: Settings) => c.activeProviderId === 'a' }),
+  ]);
+  expect(results).toMatchObject([
+    { results: { same: 'translated' } },
+    { errors: { same: { kind: 'config', message: expect.stringContaining('重试') } } },
+    { results: { same: 'translated' } },
+  ]);
+  expect(translateTexts).toHaveBeenCalledTimes(2);
+});
+
+it('checks the OCR destination again when a queued job finally gets a free request slot', async () => {
+  let current = settings();
+  current.cacheEnabled = false;
+  const sent: string[] = [];
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  const pipeline = new TranslationPipeline({
+    getSettings: async () => current,
+    createProvider: config => ({ config, translateTexts: async texts => {
+      sent.push(...texts);
+      await barrier;
+      return texts.map(() => 'translated');
+    } }),
+    cache: new MemoryTranslationCache(), tm: new TranslationMemory(new MemoryTmStore()),
+  });
+  const pending = Array.from({ length: MAX_CONCURRENT_REQUESTS }, (_, index) =>
+    pipeline.translate([{ text: 'busy ' + index }], { immediate: true }));
+  await vi.waitFor(() => expect(sent.length).toBe(MAX_CONCURRENT_REQUESTS));
+  const queued = pipeline.translate([{ text: 'private OCR', key: 'ocr' }], {
+    immediate: true, acceptSettings: (s: Settings) => s.activeProviderId === 'a',
+  });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  current = { ...current, activeProviderId: 'b' };
+  release();
+  await Promise.all(pending);
+  expect(await queued).toMatchObject({ errors: { ocr: { kind: 'config' } } });
+  expect(sent).not.toContain('private OCR');
 });
 
 it('isolates ASR and vision failures while a capable second provider takes over text',async()=>{

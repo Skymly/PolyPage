@@ -104,7 +104,7 @@ describe('parseVisionResponse', () => {
   });
 
   it('attributes malformed JSON to invalid_response', () => {
-    const cases = ['', 'no json here', '[{"text": ', '[]', '[{"translation":"only"}]'];
+    const cases = ['', 'no json here', '[{"text": ', '[{"text":}]', '[]', '[{"translation":"only"}]'];
     for (const bad of cases) {
       try {
         parseVisionResponse(bad);
@@ -112,6 +112,7 @@ describe('parseVisionResponse', () => {
       } catch (e) {
         expect(e).toBeInstanceOf(ProviderError);
         expect((e as ProviderError).kind).toBe('invalid_response');
+        if (bad === '[{"text":}]') expect((e as ProviderError).message).toContain('JSON 无法解析');
       }
     }
   });

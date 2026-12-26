@@ -8,7 +8,7 @@ import type { ErrorKind, ProviderConfig, TranslateResults, TranslationItem } fro
 import { ChromeTranslationCache } from '../storage/cache';
 import { IdbTmStore, TranslationMemory } from '../storage/tm';
 import { effectiveLanguages } from '../translation/context';
-import { TranslationPipeline } from '../translation/pipeline';
+import { TranslationPipeline, type TranslateOptions } from '../translation/pipeline';
 import { logError, recordStat } from './diagnostics';
 import { getSettings, senderIsBlacklisted } from './settingsState';
 import { completeTasks, recordInflight } from './tabState';
@@ -137,9 +137,11 @@ function pipelineTextTranslationResult(
   };
 }
 
-export async function translateMediaTexts(texts: string[], prefix: 'ocr' | 'asr', signal?: AbortSignal) {
+export async function translateMediaTexts(
+  texts: string[], prefix: 'ocr' | 'asr', signal?: AbortSignal, acceptSettings?: TranslateOptions['acceptSettings'],
+) {
   const items = texts.map((text, i) => ({ text, key: prefix + '-' + i }));
-  const result = await pipeline.translate(items, { immediate: true, signal });
+  const result = await pipeline.translate(items, { immediate: true, signal, acceptSettings });
   return pipelineTextTranslationResult(prefix, texts, result);
 }
 

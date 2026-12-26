@@ -41,18 +41,24 @@ describe('offscreen OCR queue', () => {
             })
           : Promise.resolve({ text: 'SECOND' }),
     );
-    const send = (message: unknown): Promise<unknown> =>
-      new Promise((resolve) => {
-        listener(message, {}, resolve);
-      });
+    const send = (message: unknown): Promise<unknown> => {
+      let reply!: (response: unknown) => void;
+      const response = new Promise(resolve => { reply = resolve; });
+      expect(listener(message, {}, reply), 'keep the async response channel open').toBe(true);
+      return response;
+    };
 
     const first = send({ type: 'tesseract-recognize', requestId: 'r1', dataUrl: 'first', langs: ['eng'] });
     await firstStartedAt;
     const second = send({ type: 'tesseract-recognize', requestId: 'r2', dataUrl: 'second', langs: ['eng'] });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(runVendoredCreateWorker).toHaveBeenCalledTimes(1);
+    expect(runVendoredCreateWorker.mock.calls[0][0].dataUrl).toBe('first');
     listener({ type: 'tesseract-abort', requestId: 'r1' }, {}, () => undefined);
 
     await expect(first).resolves.toEqual({ ok: false, error: '已取消' });
     await expect(second).resolves.toEqual({ ok: true, text: 'SECOND', lines: undefined });
     expect(runVendoredCreateWorker).toHaveBeenCalledTimes(2);
+    expect(runVendoredCreateWorker.mock.calls[1][0].dataUrl).toBe('second');
   });
 });

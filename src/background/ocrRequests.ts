@@ -25,7 +25,7 @@ const ocrRoundTrip = new OcrRoundTrip({
   getSettings,
   cache: new ChromeOcrCache(),
   createProvider,
-  translateTexts: (texts, signal) => translateMediaTexts(texts, 'ocr', signal),
+  translateTexts: (texts, signal, acceptSettings) => translateMediaTexts(texts, 'ocr', signal, acceptSettings),
   prepareTesseractLangs: async (tessLangs, extraLangs) => {
     const resolved = await ocrPacks.prepare(tessLangs, extraLangs);
     const skipped = ocrMissingPackMessage(resolved.missing);

@@ -347,10 +347,16 @@ export class OcrPackManager {
     this.progress.delete(id);
   }
 
+  private serialize<T>(op: () => Promise<T>): Promise<T> {
+    const work = this.writes.then(op);
+    this.writes = work.then(() => undefined, () => undefined);
+    return work;
+  }
+
   /** Downloads run concurrently. Serialize publication and restore the old
    * file if the separate settings store rejects an enable/disable change. */
   private commit(id: string, pack?: StoredOcrPack): Promise<void> {
-    const work = this.writes.then(async () => {
+    return this.serialize(async () => {
       const previous = await this.store.get(id);
       if (pack) await this.store.put(pack);
       else await this.store.delete(id);
@@ -363,12 +369,13 @@ export class OcrPackManager {
         throw error;
       }
     });
-    this.writes = work.catch(() => undefined);
-    return work;
   }
 
-  async getReady(id: string): Promise<StoredOcrPack | undefined> {
-    await this.writes;
+  getReady(id: string): Promise<StoredOcrPack | undefined> {
+    return this.serialize(() => this.readVerified(id));
+  }
+
+  private async readVerified(id: string): Promise<StoredOcrPack | undefined> {
     const pack = await this.store.get(id);
     if (!pack) return undefined;
     const meta = this.meta(id);
@@ -391,10 +398,14 @@ export class OcrPackManager {
     const ready: string[] = [];
     for (const id of new Set([...requested, ...extraLangs])) {
       if (!this.meta(id)) continue;
-      const pack = await this.getReady(id);
-      if (!pack) continue;
-      await seedTesseractLangCache(id, pack.data);
-      ready.push(id);
+      // A removal during verification must also clear this seed. Keep both
+      // operations in the publication queue so stale bytes cannot reappear.
+      await this.serialize(async () => {
+        const pack = await this.readVerified(id);
+        if (!pack) return;
+        await seedTesseractLangCache(id, pack.data);
+        ready.push(id);
+      });
     }
     return resolveTessLangs(requested, extraLangs, ready);
   }

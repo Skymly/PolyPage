@@ -163,6 +163,12 @@ function collectGeneral(): void {
 
 /* --------------------------- 3.0 media sections ------------------------------ */
 
+function renderOcrDisclosure(): void {
+  $('img-route').textContent = $<HTMLSelectElement>('img-engine').value === 'tesseract-wasm'
+    ? 'Tesseract 在本机识别图片，图片不会发送给翻译服务。当前翻译服务未配置或已停用时，仅识别文字。启用并配置服务后，识别出的文字会发送给当前翻译服务。若翻译失败，文字还可能发送给故障转移链或本机网关配置的回退服务。'
+    : '图片会发送给当前支持视觉的翻译服务，一次完成识别和翻译。超过最大边长的图片会先在本机缩小。图片不会发送给文字回退服务。';
+}
+
 function renderMediaSections(): void {
   if (!draft) return;
   $<HTMLInputElement>('pdf-enabled').checked = draft.pdfViewer.enabled;
@@ -175,6 +181,7 @@ function renderMediaSections(): void {
   $<HTMLInputElement>('img-enabled').checked = draft.imageTranslate.enabled;
   $<HTMLSelectElement>('img-trigger').value = draft.imageTranslate.trigger;
   $<HTMLSelectElement>('img-engine').value = draft.imageTranslate.engine;
+  renderOcrDisclosure();
   $<HTMLInputElement>('img-maxedge').value = String(draft.imageTranslate.maxEdgePx);
   $<HTMLInputElement>('img-overlay').checked = draft.imageOverlay.enabled;
   $<HTMLInputElement>('sub-enabled').checked = draft.subtitles.enabled;
@@ -1748,6 +1755,7 @@ async function init(): Promise<void> {
   });
 
   /* 3.0 wiring: media sections + feedback log. */
+  $<HTMLSelectElement>('img-engine').addEventListener('change', renderOcrDisclosure);
   $<HTMLInputElement>('pdf-autoopen').addEventListener('change', (e) => {
     void onAutoOpenChange((e.target as HTMLInputElement).checked);
   });

@@ -10,6 +10,8 @@ import type { OcrEngine } from './engine';
 import { LlmVisionEngine } from './llm-vision';
 import { TesseractEngine } from './tesseract';
 import { buildOcrCacheKey } from './resultCache';
+import { cacheFingerprint } from '../storage/cache';
+import { hashText } from '../shared/utils';
 import type { OcrResultCache } from './resultCache';
 import { defaultFetchImage, defaultPrepareImage, sha256Hex } from './imagePrep';
 import type { PreparedImage } from './imagePrep';
@@ -24,7 +26,7 @@ import type {
 } from '../shared/types';
 import { providerSupportsVision, ProviderError, toProviderError } from '../providers/provider';
 import type { TranslationContext, TranslationProvider } from '../providers/provider';
-import { buildContext, effectiveLanguages, isProviderConfigured } from '../translation/context';
+import { buildContext, buildFailoverChain, effectiveLanguages, isProviderConfigured } from '../translation/context';
 import type { OcrResponse } from '../messaging/messages';
 
 export interface OcrRecognizeInput {
@@ -40,7 +42,7 @@ export interface OcrRoundTripDeps {
   cache: OcrResultCache;
   createProvider: (config: ProviderConfig) => TranslationProvider;
   /** Tesseract two-step only. Production wraps 翻译管线 with immediate: true. */
-  translateTexts: (texts: string[], signal: AbortSignal) => Promise<string[] | {
+  translateTexts: (texts: string[], signal: AbortSignal, acceptSettings: (settings: Settings) => boolean) => Promise<string[] | {
     translations: string[];
     errors?: Array<{ index: number; kind?: ErrorKind; message: string }>;
     actualProviderId?: string;
@@ -72,8 +74,8 @@ function sanitizeSegmentTranslation(text: string, settings: Settings): string {
 
 function ocrSegmentsCacheable(segments: OcrSegment[], allowOcrOnly: boolean): boolean {
   if (segments.length === 0) return false;
-  if (allowOcrOnly) return segments.every((s) => s.text.trim() !== '');
-  return segments.every((s) => s.text.trim() === '' || s.translation.trim() !== '');
+  return segments.every(s => s.text.trim() !== '' && !s.translationError &&
+    (allowOcrOnly ? !s.translation : s.translation.trim() !== ''));
 }
 
 interface TextTranslationOutcome {
@@ -134,6 +136,16 @@ function scaleSegmentBox(
 /** Sentinel cache provider when tesseract runs without a configured Provider (M-89). */
 export const OCR_LOCAL_CACHE_PROVIDER = 'ocr-local';
 
+// In memory only. Compare the complete destinations (including credentials)
+// so a change while recognizing cannot redirect an image or its text.
+function recognitionSettings(settings: Settings): string {
+  const id = settings.activeProviderId;
+  const route = [id, ...buildFailoverChain(settings, id)].map(key => settings.providers.find(p => p.id === key));
+  return JSON.stringify([id, route, settings.defaultSourceLanguage, settings.defaultTargetLanguage,
+    settings.imageTranslate, settings.ocrPacks, settings.glossaryVersion, settings.glossary,
+    settings.outputSanitize, settings.cacheEnabled, settings.translationMemory, settings.blacklist]);
+}
+
 export async function resolveOcrCacheIdentity(
   input: { cacheIdentity?: string; url: string; naturalWidth?: number; naturalHeight?: number },
   buffer: ArrayBuffer,
@@ -151,6 +163,13 @@ export class OcrRoundTrip {
 
   async recognize(input: OcrRecognizeInput): Promise<OcrResponse> {
     const settings = await this.deps.getSettings(true);
+    const initial = recognitionSettings(settings);
+    const acceptSettings = (current: Settings) => recognitionSettings(current) === initial;
+    const verifySettings = async () => {
+      const current = await this.deps.getSettings(true);
+      input.signal.throwIfAborted();
+      if (!acceptSettings(current)) throw new ProviderError('config', '识别期间设置已变更，请确认服务后重试');
+    };
     if (input.signal.aborted) return { ok: false, kind: 'aborted', error: '已取消' };
     if (!settings.imageTranslate.enabled) {
       return { ok: false, kind: 'config', error: '图片翻译已在设置中关闭' };
@@ -210,8 +229,16 @@ export class OcrRoundTrip {
       }
       const recognitionLanguages = engineId === 'tesseract-wasm' ? [...new Set(tessLangs)].sort() : [];
       const cacheModel = recognitionOnly ? '' : provider?.model.trim() ?? '';
-      const buildCacheKey = () => buildOcrCacheKey({
+      const cacheKey = buildOcrCacheKey({
         providerId: cacheProviderId,
+        providerFingerprint: !recognitionOnly && provider ? cacheFingerprint(provider) : '',
+        fallbackFingerprints: !recognitionOnly && !needsVision
+          ? buildFailoverChain(settings, cacheProviderId).map(id =>
+            [id, cacheFingerprint(settings.providers.find(p => p.id === id)!)])
+          : [],
+        maxEdgePx: settings.imageTranslate.maxEdgePx,
+        glossaryFingerprint: settings.glossary.length ? hashText(JSON.stringify(settings.glossary)) : '',
+        sanitize: recognitionOnly ? undefined : sanitizeOptionsFromSettings(settings),
         engineId,
         sourceLanguage: source,
         targetLanguage: target,
@@ -222,25 +249,26 @@ export class OcrRoundTrip {
         recognitionLanguages,
       });
 
-      if (settings.cacheEnabled && cacheProviderId) {
+      const canCache = settings.cacheEnabled && cacheProviderId && (recognitionOnly || persistSanitizedOutput(settings));
+      if (canCache) {
         try {
-          const cached = await this.deps.cache.get(buildCacheKey());
+          const cached = await this.deps.cache.get(cacheKey);
           if (input.signal.aborted) return { ok: false, kind: 'aborted', error: '已取消' };
           if (cached) {
             const cachedSegments = cached.map((seg) => ({
               ...seg,
               translation: sanitizeSegmentTranslation(seg.translation || '', settings),
             }));
-            const cachedStatus = translationStatus(cachedSegments, recognitionOnly);
-            return {
-              ok: true,
-              segments: cachedSegments,
-              cached: true,
-              recognitionOnly,
-              engine: engineId,
-              translationStatus: cachedStatus,
-              ...(cachedStatus === 'failed' ? { translationError: '缓存译文为空，请重试翻译' } : {}),
-            };
+            if (ocrSegmentsCacheable(cachedSegments, recognitionOnly)) {
+              return {
+                ok: true,
+                segments: cachedSegments,
+                cached: true,
+                recognitionOnly,
+                engine: engineId,
+                translationStatus: translationStatus(cachedSegments, recognitionOnly),
+              };
+            }
           }
         } catch {
           /* fall through */
@@ -266,6 +294,7 @@ export class OcrRoundTrip {
           };
 
       input.signal.throwIfAborted();
+      if (needsVision) await verifySettings();
       const engine = (this.deps.createEngine ?? defaultCreateEngine)(engineId, tessLangs, instance);
       const recognitionStart = performance.now();
       const result = await engine.recognize({ dataUrl: prepared.dataUrl }, ctx, input.signal);
@@ -280,8 +309,9 @@ export class OcrRoundTrip {
       if (engine.id === 'tesseract-wasm' && instance && provider) {
         const texts = segments.map((s) => s.text);
         if (texts.length > 0) {
+          await verifySettings();
           try {
-            const translatedResult = await this.deps.translateTexts(texts, input.signal);
+            const translatedResult = await this.deps.translateTexts(texts, input.signal, acceptSettings);
             if (input.signal.aborted) throw new ProviderError('aborted', '已取消');
             const outcome = normalizeTextTranslationOutcome(texts, translatedResult);
             translationErrors = outcome.errors;
@@ -335,10 +365,10 @@ export class OcrRoundTrip {
         this.deps.recordStat?.(provider.id, true, Date.now() - started);
       }
 
-      if (settings.cacheEnabled && persistSanitizedOutput(settings) && cacheProviderId && ocrSegmentsCacheable(segments, engineId === 'tesseract-wasm' && !instance)) {
+      if (canCache && ocrSegmentsCacheable(segments, recognitionOnly)) {
         if (input.signal.aborted) throw new ProviderError('aborted', '已取消');
         try {
-          await this.deps.cache.put(buildCacheKey(), segments);
+          await this.deps.cache.put(cacheKey, segments);
         } catch {
           /* cache best-effort */
         }

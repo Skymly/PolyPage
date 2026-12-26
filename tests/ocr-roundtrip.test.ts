@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { defaultProvider, defaultSettings } from '../src/shared/constants';
 import type { ProviderConfig, Settings } from '../src/shared/types';
 import { MemoryOcrCache, buildOcrCacheKey } from '../src/ocr/resultCache';
+import { cacheFingerprint } from '../src/storage/cache';
 import { OcrRoundTrip, OCR_LOCAL_CACHE_PROVIDER, resolveOcrCacheIdentity } from '../src/ocr/roundtrip';
 import type { OcrEngine } from '../src/ocr/engine';
 import { ProviderError } from '../src/providers/provider';
@@ -132,6 +133,35 @@ describe('OcrRoundTrip', () => {
     expect(engineCalls.length).toBe(1);
   });
 
+  it('reprocesses the same image after changing only the edge limit or only the endpoint', async () => {
+    const s = settings();
+    const prepared: number[] = [];
+    const { trip, engineCalls } = make(s, {
+      prepareDataUrl: async (_buffer, _mime, edge) => {
+        prepared.push(edge);
+        return 'data:image/png;base64,AA';
+      },
+    });
+    const hits: boolean[] = [];
+    const run = async () => {
+      const res = await trip.recognize(input);
+      expect(res.ok).toBe(true);
+      if (res.ok) hits.push(res.cached);
+    };
+    await run();
+    s.imageTranslate.maxEdgePx = 8192;
+    await run();
+    s.providers[0].baseUrl = 'https://different.test/v1';
+    await run();
+    s.providers[0].apiKey = 'rotated';
+    s.providers[0].headers.Authorization = 'other';
+    await run();
+    expect({ hits, prepared, engineCalls }).toEqual({
+      hits: [false, false, false, true], prepared: [4096, 8192, 8192],
+      engineCalls: ['llm-vision', 'llm-vision', 'llm-vision'],
+    });
+  });
+
   it('vision without a Provider fails; tesseract does OCR-only', async () => {
     const vision = make(
       settings({ activeProviderId: '', providers: [], imageTranslate: { ...defaultSettings().imageTranslate, engine: 'llm-vision', enabled: true } }),
@@ -186,7 +216,7 @@ describe('OcrRoundTrip', () => {
     expect(engineCalls.length).toBe(2);
   });
 
-  it('re-sanitizes OCR cache hits (M-33)', async () => {
+  it('re-sanitizes usable cache hits and retries when cleanup empties a translation (M-33)', async () => {
     const bytes = new Uint8Array([1, 2, 3]);
     const { sha256Hex } = await import('../src/ocr/imagePrep');
     const hash = await sha256Hex(bytes.buffer);
@@ -198,16 +228,32 @@ describe('OcrRoundTrip', () => {
       targetLanguage: '简体中文',
       glossaryVersion: 0,
       identity: `img|${hash}`,
+      providerFingerprint: cacheFingerprint(provider()),
       translationMode: 'translated',
       model: 'gpt-4o-mini',
       recognitionLanguages: [],
     });
-    await cache.put(key, [{ text: 'HELLO', translation: '<think>stale</think>' }]);
+    await cache.put(key, [{ text: 'HELLO', translation: '<think>stale</think>可用' }]);
     const { trip, engineCalls } = make(settings(), { cache });
     const res = await trip.recognize(input);
     expect(res.ok && res.cached).toBe(true);
-    if (res.ok) expect(res.segments[0].translation).toBe('');
+    if (res.ok) expect(res.segments[0].translation).toBe('可用');
     expect(engineCalls.length).toBe(0);
+    await cache.put(key, [{ text: 'HELLO', translation: '<think>stale</think>' }]);
+    expect(await trip.recognize(input)).toMatchObject({ ok: true, cached: false, segments: [{ translation: '你好' }] });
+    expect(await trip.recognize(input)).toMatchObject({ ok: true, cached: true, segments: [{ translation: '你好' }] });
+    expect(engineCalls).toHaveLength(1);
+  });
+
+  it('does not read or replace cleaned OCR translations while output cleanup is disabled', async () => {
+    const s = settings();
+    const { trip, engineCalls } = make(s, { engineSegments: [{ text: 'A', translation: '<think>x</think>译文' }] });
+    expect(await trip.recognize(input)).toMatchObject({ cached: false, segments: [{ translation: '译文' }] });
+    s.outputSanitize.enabled = false;
+    expect(await trip.recognize(input)).toMatchObject({ cached: false, segments: [{ translation: '<think>x</think>译文' }] });
+    s.outputSanitize.enabled = true;
+    expect(await trip.recognize(input)).toMatchObject({ cached: true, segments: [{ translation: '译文' }] });
+    expect(engineCalls).toHaveLength(2);
   });
 
   it('tesseract two-step uses translateTexts, vision does not', async () => {
@@ -247,6 +293,7 @@ describe('OcrRoundTrip', () => {
     expect(rec.ok).toBe(true);
     const identity = `img|${hash}`;
     const primaryKey = buildOcrCacheKey({
+      providerFingerprint: cacheFingerprint(primary),
       providerId: 'a',
       engineId: 'tesseract-wasm',
       sourceLanguage: 'English',
@@ -258,6 +305,7 @@ describe('OcrRoundTrip', () => {
       recognitionLanguages: ['eng', 'chi_sim'],
     });
     const fallbackKey = buildOcrCacheKey({
+      providerFingerprint: cacheFingerprint(fallback),
       providerId: 'b',
       engineId: 'tesseract-wasm',
       sourceLanguage: 'English',
@@ -290,8 +338,14 @@ describe('OcrRoundTrip', () => {
     expect(buildOcrCacheKey({
       ...base,
       translationMode: 'ocr-only',
-      model: '',
+      model: 'vision-1',
       recognitionLanguages: ['eng', 'chi_sim'],
+    })).not.toBe(translated);
+    expect(buildOcrCacheKey({
+      ...base,
+      translationMode: 'translated',
+      model: 'vision-1',
+      recognitionLanguages: ['eng'],
     })).not.toBe(translated);
     expect(buildOcrCacheKey({
       ...base,
@@ -305,6 +359,26 @@ describe('OcrRoundTrip', () => {
       model: 'vision-1',
       recognitionLanguages: ['chi_sim', 'eng'],
     })).toBe(translated);
+  });
+
+  it('reruns recognition only for a different language set or translation mode', async () => {
+    const s = settings();
+    s.imageTranslate.engine = 'tesseract-wasm';
+    const calls: string[] = [];
+    const { trip, translateCalls } = make(s, {
+      createEngine: (id, langs) => fakeEngine(id, [{ text: langs.join('+'), translation: '' }], calls),
+    });
+    s.imageTranslate.tessLangs = ['eng', 'chi_sim'];
+    expect(await trip.recognize(input)).toMatchObject({ cached: false, segments: [{ translation: '译:eng+chi_sim' }] });
+    s.imageTranslate.tessLangs = ['chi_sim', 'eng'];
+    expect(await trip.recognize(input)).toMatchObject({ cached: true, segments: [{ translation: '译:eng+chi_sim' }] });
+    s.imageTranslate.tessLangs = ['eng'];
+    expect(await trip.recognize(input)).toMatchObject({ cached: false, segments: [{ translation: '译:eng' }] });
+    s.providers[0].enabled = false;
+    expect(await trip.recognize(input)).toMatchObject({ cached: false, recognitionOnly: true, segments: [{ text: 'eng', translation: '' }] });
+    expect(await trip.recognize(input)).toMatchObject({ cached: true, recognitionOnly: true, segments: [{ text: 'eng', translation: '' }] });
+    expect(calls).toHaveLength(3);
+    expect(translateCalls).toEqual([['eng+chi_sim'], ['eng']]);
   });
 
   it('restores OCR boxes to the original image after downsampling', async () => {
@@ -440,6 +514,7 @@ describe('OcrRoundTrip', () => {
       targetLanguage: '简体中文',
       glossaryVersion: 0,
       identity: 'pdf|p1|s0',
+      providerFingerprint: cacheFingerprint(provider()),
       translationMode: 'translated',
       model: 'gpt-4o-mini',
       recognitionLanguages: [],

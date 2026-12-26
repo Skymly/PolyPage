@@ -25,28 +25,26 @@ export async function extractPageTextThenCleanup(
   page: PdfPageHandle,
   toLines: (items: unknown[]) => PdfLine[],
 ): Promise<{ lines: PdfLine[]; pageHeight: number }> {
-  const pageHeight = page.getViewport({ scale: 1 }).height;
-  let lines: PdfLine[] = [];
   try {
+    const pageHeight = page.getViewport({ scale: 1 }).height;
     const content = await page.getTextContent();
-    lines = toLines(content.items);
-  } catch {
-    lines = [];
+    return { lines: toLines(content.items), pageHeight };
   } finally {
     cleanupPdfPage(page);
   }
-  return { lines, pageHeight };
 }
 
 export function releaseOffscreenPage(page: {
   canvas: { width: number; height: number };
   pdfPage: { cleanup?: () => void } | null;
   rendered: boolean;
+  renderFailed?: boolean;
   renderGen?: number;
 }): void {
   blankCanvas(page.canvas);
   cleanupPdfPage(page.pdfPage);
   page.pdfPage = null;
   page.rendered = false;
+  page.renderFailed = false;
   page.renderGen = (page.renderGen ?? 0) + 1;
 }

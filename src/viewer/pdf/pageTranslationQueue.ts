@@ -30,7 +30,6 @@ export class PageTranslationQueue<TPage, TItem> {
   }
 
   enqueue(page: TPage, includeOffscreen = false, subset?: TItem[]): void {
-    if (this.active.has(page)) return;
     const existing = this.queued.find((job) => job.page === page);
     if (existing) {
       existing.includeOffscreen ||= includeOffscreen;
@@ -45,8 +44,11 @@ export class PageTranslationQueue<TPage, TItem> {
 
   drain(): void {
     while (this.active.size < Math.max(1, Math.floor(this.limit())) && this.queued.length > 0) {
-      const job = this.queued.shift()!;
-      if (this.active.has(job.page)) continue;
+      // A retry can arrive while a later batch is still in flight. Merge
+      // those requests, but let other pages use the remaining slots.
+      const next = this.queued.findIndex(job => !this.active.has(job.page));
+      if (next === -1) return;
+      const [job] = this.queued.splice(next, 1);
       this.active.add(job.page);
       void this.run(job).finally(() => {
         this.active.delete(job.page);

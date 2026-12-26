@@ -36,7 +36,7 @@ html, body { margin: 0; padding: 0; background: #525659; font-family: system-ui,
 .para:hover .mark-btn { display: block; }
 .para .mark-btn:hover { color: #b91c1c; border-color: #f1c2c2; }
 
-.scanned-hint {
+.scanned-hint, .extraction-hint {
   margin-top: 10px; padding: 12px; border: 1px dashed #d1a13e; border-radius: 6px;
   color: #8a6d1a; background: #fff8e6; font-size: 13px;
 }
@@ -47,6 +47,11 @@ html, body { margin: 0; padding: 0; background: #525659; font-family: system-ui,
 .ocr-page-btn:hover:not(:disabled) { background: #fff3cc; }
 .ocr-page-btn:disabled { opacity: .6; cursor: not-allowed; }
 .ocr-page-error { margin-top: 8px; color: #b91c1c; }
+.render-error, .page-error {
+  padding: 8px 12px; border: 1px solid #b91c1c; border-radius: 6px;
+  background: #fff; color: #b91c1c; cursor: pointer;
+}
+.render-error { position: absolute; top: 12px; left: 12px; z-index: 1; }
 .fatal {
   max-width: 720px; margin: 60px auto; padding: 24px; background: #fff;
   border-radius: 8px; color: #b91c1c; font-size: 14px; line-height: 1.8;
@@ -76,5 +81,5 @@ html, body { margin: 0; padding: 0; background: #525659; font-family: system-ui,
   #document { max-width: 1620px; }
   .page { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 14px; align-items: start; }
   .page .paras { border-top: 0; border-left: 1px solid #e5e7eb; margin: 0; padding: 0 0 0 10px; }
-  .page .scanned-hint { grid-column: 2; grid-row: 1; }
+  .page .scanned-hint, .page .extraction-hint { grid-column: 2; grid-row: 1; }
 }

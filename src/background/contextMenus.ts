@@ -109,16 +109,14 @@ export function registerContextMenus(): void {
       } else if (info.menuItemId === MENU_TRANSCRIBE_MEDIA) {
         await sendTabCommand(tab.id, { type: 'wt:transcribe-media' }, { frameId: MEDIA_COMMAND_FRAME_ID });
       } else if (info.menuItemId === MENU_OPEN_PDF) {
-        const url =
-          typeof info.linkUrl === 'string' && info.linkUrl !== ''
-            ? info.linkUrl
-            : info.pageUrl ?? tab.url ?? '';
+        const frameId = contextMenuFrameId(info.frameId);
+        const url = info.linkUrl || (frameId === 0 ? info.pageUrl ?? tab.url : info.frameUrl) || '';
         if (url === '') return;
         // Content script may confirm/normalize the URL (page context).
         let target = url;
         if (!looksLikePdfUrl(url) && typeof info.linkUrl !== 'string') {
           try {
-            const res = await sendTabCommand(tab.id, { type: 'wt:open-pdf-viewer' });
+            const res = await sendTabCommand(tab.id, { type: 'wt:open-pdf-viewer' }, { frameId });
             if (res?.url) target = res.url;
           } catch {
             /* no content script — use the raw URL */

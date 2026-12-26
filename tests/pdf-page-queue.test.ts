@@ -48,6 +48,31 @@ describe('PageTranslationQueue', () => {
     expect(peak).toBe(1);
   });
 
+  it('defers one broad retry until the active page finishes without blocking other pages', async () => {
+    const gate = deferred();
+    const jobs: Array<{ page: number; includeOffscreen: boolean; subset?: string[] }> = [];
+    const queue = new PageTranslationQueue<number, string>(() => 2, async job => {
+      jobs.push(job);
+      if (jobs.length === 1) await gate.promise;
+    });
+    queue.enqueue(1, false, ['p0']);
+    queue.drain();
+    queue.enqueue(1, true);
+    queue.enqueue(1, true);
+    queue.enqueue(1, false, ['p1']);
+    queue.enqueue(2);
+    queue.drain();
+    expect(jobs.map(job => job.page)).toEqual([1, 2]);
+    expect(queue.activeCount).toBe(2);
+    gate.resolve();
+    await gate.promise;
+    await Promise.resolve();
+    expect(jobs).toHaveLength(3);
+    expect(jobs[2]).toEqual({ page: 1, includeOffscreen: true, subset: undefined });
+    await Promise.resolve();
+    expect(queue.activeCount).toBe(0);
+  });
+
   it('merges repeated jobs for a page without losing a broader retry', () => {
     const jobs: Array<{ page: number; includeOffscreen: boolean; subset?: string[] }> = [];
     const queue = new PageTranslationQueue<number, string>(

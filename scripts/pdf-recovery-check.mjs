@@ -5,7 +5,7 @@ import { openFixtureBrowser } from './chromium-fixture.mjs';
 import { openLiveOptions } from './live-settings.mjs';
 import { textPdf } from './fixtures/text-pdf.mjs';
 import { taskRows, restartBackground, until } from './fixtures/browser-probes.mjs';
-import { hashText } from '../src/shared/utils.ts';
+import { hashText } from './shared-source.mjs';
 
 const browser = await openFixtureBrowser();
 const url = `chrome-extension://${browser.extensionId}/viewer/pdf-viewer.html`;

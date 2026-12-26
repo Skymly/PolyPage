@@ -50,10 +50,16 @@ describe('extractPageTextThenCleanup (M-65)', () => {
     expect(cleanupCount()).toBe(1);
   });
 
-  it('still cleanup when getTextContent throws', async () => {
+  it('propagates text extraction errors after cleanup instead of reporting a scanned page', async () => {
     const { page, cleanupCount } = fakePage({ throwOnText: true });
-    const result = await extractPageTextThenCleanup(page, () => []);
-    expect(result.lines).toEqual([]);
+    await expect(extractPageTextThenCleanup(page, () => [])).rejects.toThrow('text layer missing');
+    expect(cleanupCount()).toBe(1);
+  });
+
+  it('returns no lines only when the page was successfully read as empty', async () => {
+    const { page, cleanupCount } = fakePage();
+    page.getTextContent = async () => ({ items: [] });
+    expect((await extractPageTextThenCleanup(page, () => [])).lines).toEqual([]);
     expect(cleanupCount()).toBe(1);
   });
 });
@@ -62,12 +68,13 @@ describe('releaseOffscreenPage (M-65)', () => {
   it('blanks the canvas, cleanup the page, and marks unrendered', () => {
     const { page, cleanupCount } = fakePage();
     const canvas = { width: 800, height: 1000 };
-    const state = { canvas, pdfPage: page, rendered: true, renderGen: 0 };
+    const state = { canvas, pdfPage: page, rendered: true, renderFailed: true, renderGen: 0 };
     releaseOffscreenPage(state);
     expect(canvas.width).toBe(0);
     expect(canvas.height).toBe(0);
     expect(state.pdfPage).toBeNull();
     expect(state.rendered).toBe(false);
+    expect(state.renderFailed).toBe(false);
     expect(state.renderGen).toBe(1);
     expect(cleanupCount()).toBe(1);
   });

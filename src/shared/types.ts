@@ -455,6 +455,7 @@ export interface ViewerSettings {
   imageTranslate: {
     maxEdgePx: number;
     engine: OcrEngineId;
+    ocrProbing?: boolean;
     ocrAvailable: boolean;
     ocrUnavailableReason?: string | null;
   };

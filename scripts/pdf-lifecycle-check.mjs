@@ -5,7 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { openFixtureBrowser } from './chromium-fixture.mjs';
 import { openLiveOptions } from './live-settings.mjs';
 import { textPdf } from './fixtures/text-pdf.mjs';
-import { hashText } from '../src/shared/utils.ts';
+import { hashText } from './shared-source.mjs';
 
 const browser = await openFixtureBrowser();
 const root = `chrome-extension://${browser.extensionId}/`;
@@ -74,7 +74,11 @@ async function prepare(data,phase) {
       }
       done({results,errors});
     };
-    if(phase==='mode' || phase==='initial') held.push(reply);
+    if (phase==='retry') {
+      if (trace.batches.length===1) reply(true);
+      else if (trace.batches.length===2) held.push(reply);
+      else reply();
+    } else if(phase==='mode' || phase==='initial') held.push(reply);
     else if(phase!=='resume' && trace.batches.length===1) globalThis.complete=reply;
     else reply();
   };
@@ -156,6 +160,26 @@ try {
     await browser.send('Target.closeTarget',{targetId:p.targetId});
   }
   console.log('PDF resume: only p1-0 / p1-8 sent on reentry; wrong hash, failures and completed paragraphs excluded.');
+  const retry = await open('retry');
+  await until(retry, "held.length === 1 && document.querySelectorAll('.dst.error').length === 8");
+  await retry.eval("document.querySelector('#retry-btn').click();document.querySelector('#retry-btn').click()");
+  assert.equal(await retry.eval('trace.batches.length'), 2);
+  await retry.eval('held.shift()()');
+  await until(retry, "document.querySelectorAll('.dst:not(.error):not(.pending)').length === 9");
+  const firstEight = Array.from({length:8}, (_,i) => 'p1-' + i);
+  assert.deepEqual(await retry.eval('trace.batches.map(batch=>batch.map(i=>i.key))'), [firstEight, ['p1-8'], firstEight]);
+  await browser.send('Target.closeTarget', {targetId:retry.targetId});
+  console.log('PDF retry: 8 failures retried once after the ninth paragraph finished.');
+
+  const stopped = await open('retry');
+  await until(stopped, "held.length === 1 && document.querySelectorAll('.dst.error').length === 8");
+  await stopped.eval(`document.querySelector('#retry-btn').click();
+    const select = document.querySelector('#mode-select');
+    select.value = 'original'; select.dispatchEvent(new Event('change')); held.shift()()`);
+  await stopped.eval('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(true))))');
+  assert.deepEqual(await stopped.eval("[trace.batches.length,document.querySelector('#retry-btn').disabled]"), [2,true]);
+  await browser.send('Target.closeTarget', {targetId:stopped.targetId});
+
   const page=await open('scroll');
   await page.eval('visible(-1,2,3,4)');
   await until(page,"typeof paint==='function'");
@@ -168,9 +192,26 @@ try {
   assert.deepEqual(trace.errors,[]);
   assert.equal(trace.render.some(n=>n===3 || n===4),false);
   assert.ok(await page.eval(`document.querySelector('[data-page="2"] canvas').height>300`));
-  const keys=trace.batches.flat().map(x=>x.key);
+  const items=trace.batches.flat();
+  const keys=items.map(x=>x.key);
   assert.equal(new Set(keys).size,keys.length);
   assert.ok(!keys.some(k=>/^p[34]-/.test(k)));
+  const expectedKeys = [...firstEight];
+  for (const number of [2, 6]) {
+    const rows = await page.eval(`Array.from(document.querySelectorAll('[data-page="${number}"] .para'), row => {
+      const dst = row.querySelector('.dst');
+      return [row.querySelector('.src').textContent, dst.textContent, dst.matches('.pending,.error')];
+    })`);
+    assert.equal(rows.length, 9);
+    for (let i = 0; i < 9; i++) {
+      const key = `p${number}-${i}`;
+      const text = `Reader test page ${number} paragraph ${i}.`;
+      expectedKeys.push(key);
+      assert.deepEqual(rows[i], [text, '译文：' + text, false], key);
+      assert.equal(items.find(item => item.key === key)?.text, text, key);
+    }
+  }
+  assert.deepEqual(keys.sort(), expectedKeys.sort());
   console.log('PDF scroll: real rendering paused on page 2; renders',trace.render,'unique submissions',keys.length);
   for(const phase of ['hide','normal']) {
     const p=await open(phase);

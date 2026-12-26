@@ -26,6 +26,7 @@ it('retains separate settings, export and media failures across live polls and c
       },
     },
     runtime: {
+      getManifest: () => ({ version: '9.8.7' }),
       sendMessage(msg: { type: string }, done: (v: unknown) => void) {
         if (msg.type === 'get-settings-summary') done({ providerConfigured: false, asrEnabled: true, asrSupported: true });
         else if (msg.type === 'get-frame-states') done({ frames: [] });
@@ -35,6 +36,7 @@ it('retains separate settings, export and media failures across live polls and c
   });
   await import('../src/popup/main');
   await vi.advanceTimersByTimeAsync(0);
+  expect(document.querySelector('.version')!.textContent).toBe('v9.8.7');
   const click = (id: string) => document.getElementById(id)!.click();
   const notice = document.getElementById('info-error')!;
   expect(notice.textContent).toContain('尚未配置');

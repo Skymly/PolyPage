@@ -222,8 +222,17 @@ chrome.runtime.onMessage.addListener(
               sendResponse({ ok: false, error: PRIVILEGED_SETTINGS_DENIED });
               break;
             }
-            const s = await getSettings();
-            const caps = activeProviderCapabilities(s);
+            let s = await getSettings();
+            let caps = activeProviderCapabilities(s);
+            // Let the reader paint immediately. A follow-up request joins the
+            // current probe and reads the active route again after it settles.
+            if (message.waitForGateway && caps.gatewayProbe === 'unprobed') {
+              await ensureGatewayProbed(s, refreshGatewaySurfaces);
+              s = await getSettings();
+              caps = activeProviderCapabilities(s);
+            }
+            const ocrProbing = s.pdfViewer.scannedPageOcr && s.imageTranslate.enabled &&
+              s.imageTranslate.engine === 'llm-vision' && caps.gatewayProbe === 'unprobed';
             const tessRuntime = tesseractRuntimeAvailable();
             sendResponse({
               pdfViewer: {
@@ -236,13 +245,14 @@ chrome.runtime.onMessage.addListener(
               imageTranslate: {
                 maxEdgePx: s.imageTranslate.maxEdgePx,
                 engine: s.imageTranslate.engine,
+                ocrProbing,
                 ocrAvailable: computeOcrAvailable(
                   s.imageTranslate.enabled,
                   s.imageTranslate.engine,
                   caps.vision,
                   tessRuntime,
                 ),
-                ocrUnavailableReason: ocrUnavailableReason(
+                ocrUnavailableReason: ocrProbing ? null : ocrUnavailableReason(
                   s.imageTranslate.enabled,
                   s.imageTranslate.engine,
                   caps.vision,

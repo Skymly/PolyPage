@@ -19,6 +19,11 @@ let requests = 0;
 let serviceGate;
 const contexts = new Map();
 const server = createServer(async (req, res) => {
+  if (req.url === '/ordinary') {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<!doctype html><p id="ordinary">An ordinary page for a local reading check.</p>');
+    return;
+  }
   if (req.url === '/reading.pdf') {
     res.writeHead(200, { 'Content-Type': 'application/pdf' });
     res.end(bytes);
@@ -73,6 +78,38 @@ function measureFrames() {
   requestAnimationFrame(measure);
 }
 
+async function clickVisible(page, selector) {
+  const point = await page.eval(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el?.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})) return null;
+    el.scrollIntoView({block:'center'});
+    const rect = el.getBoundingClientRect();
+    const x = rect.left + rect.width/2, y = rect.top + rect.height/2;
+    return rect.width && rect.height && el.contains(document.elementFromPoint(x,y)) ? {x,y} : null;
+  })()`);
+  assert.ok(point, selector + ' must be visible and receive pointer input');
+  for (const type of ['mousePressed', 'mouseReleased']) {
+    await page.send('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 });
+  }
+}
+
+async function openLocalReader(browser, config, base, origin) {
+  const url = origin + '/ordinary';
+  const web = await browser.page(url);
+  await until(() => web.eval("document.querySelector('#ordinary')?.textContent"), 'ordinary web page');
+  assert.equal(await config.eval('chrome.tabs.query({active:true,currentWindow:true}).then(([t])=>t.url)'), url);
+  await config.eval('chrome.action.openPopup()');
+  const findTarget = async path => (await browser.send('Target.getTargets')).targetInfos.find(t => t.url === base + path);
+  const target = await until(() => findTarget('/popup/popup.html'), 'extension action popup');
+  const popup = await browser.attach(target.targetId);
+  await until(() => popup.eval("document.querySelector('#info-progress')?.textContent.includes('共识别')"), 'live ordinary tab state');
+  assert.equal(await popup.eval("document.querySelector('#btn-open-pdf').getClientRects().length"), 0);
+  assert.ok(await popup.eval("document.querySelector('.version').textContent === 'v' + chrome.runtime.getManifest().version"));
+  await clickVisible(popup, '#open-local-pdf');
+  const reader = await until(() => findTarget('/viewer/pdf-viewer.html'), 'local reader opened from popup');
+  return browser.attach(reader.targetId);
+}
+
 let browser;
 try {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -109,9 +146,8 @@ try {
   }
 
   if (!process.argv.includes('--baseline')) {
-    const popup = await browser.page(base + '/popup/popup.html');
-    const href = await until(() => popup.eval('document.querySelector("#open-local-pdf")?.href'), 'popup file entry');
-    const page = await browser.page(href);
+    const page = await openLocalReader(browser, config, base, origin);
+    const href = base + '/viewer/pdf-viewer.html';
     // Wait for the viewer module to install its change listener. A DOM node id
     // obtained during parsing can be invalidated by DOM.documentUpdated.
     const objectId = await until(async () => {
@@ -122,6 +158,10 @@ try {
       return result.objectId;
     }, 'ready local PDF input');
     try {
+      await page.send('Page.setInterceptFileChooserDialog', { enabled: true });
+      await page.eval("document.querySelector('#local-file').addEventListener('click', e => {window.fileClick = e.isTrusted})");
+      await clickVisible(page, 'label.file-picker');
+      assert.equal(await page.eval('window.fileClick'), true);
       await page.send('DOM.setFileInputFiles', { objectId, files: [pdfPath] });
     } finally {
       await page.send('Runtime.releaseObject', { objectId });

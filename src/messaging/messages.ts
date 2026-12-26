@@ -92,7 +92,7 @@ export type RuntimeMessage =
   | { type: 'get-full-settings'; v?: number }
   | { type: 'save-settings'; v?: number; settings: unknown; baseSettings?: unknown; replaceAll?: boolean }
   | { type: 'set-selection-translate'; v?: number; enabled: boolean }
-  | { type: 'get-viewer-settings'; v?: number }
+  | { type: 'get-viewer-settings'; v?: number; waitForGateway?: boolean }
   | { type: 'test-provider'; v?: number; provider: ProviderConfig }
   | { type: 'list-provider-models'; v?: number; provider: ProviderConfig }
   | { type: 'opencode-go-quota'; v?: number; providerId: string; apiKey: string; refresh?: boolean }

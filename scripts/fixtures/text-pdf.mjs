@@ -49,6 +49,24 @@ export function layoutPdf() {
   return assemble(objects, 0);
 }
 
+// The scan has a transparency group without a bounding box. The text document
+// has a damaged reference to its language metadata. Both still open in PDF.js.
+export function viewerFixturePdf(kind) {
+  const badText = kind === 'text-error';
+  const stream = badText ? 'BT /F1 12 Tf 50 690 Td (Readable canvas.) Tj ET' : '/Scan Do';
+  const image = '0 0 30 30 re f';
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R' + (badText ? ' /Lang 6 1 R' : '') + ' >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> /XObject << /Scan 7 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+    '(en)',
+    `<< /Type /XObject /Subtype /Form /Group << /S /Transparency >> ${kind === 'render-error' ? '' : '/BBox [0 0 40 40]'} /Length ${image.length} >>\nstream\n${image}\nendstream`,
+  ];
+  return assemble(objects, 0);
+}
+
 function assemble(objects, targetSize) {
   let file = '%PDF-1.4\n';
   const offsets = objects.map((body, i) => {

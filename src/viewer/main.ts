@@ -11,7 +11,7 @@
  */
 import { protocolVersionOk, sendRuntime, VIEWER_RESUME_TYPE } from '../messaging/messages';
 import { PDF_FETCH_TIMEOUT_MS, PDF_MAX_BYTES } from '../shared/constants';
-import type { PdfViewerMode, ResumeTask } from '../shared/types';
+import type { PdfViewerMode, ResumeTask, ViewerSettings } from '../shared/types';
 import { openPdfDocument } from './pdf/loader';
 import type { PdfDocumentLike, PdfPageLike } from './pdf/loader';
 import {
@@ -91,9 +91,11 @@ interface PageState {
   loaded: boolean;
   paragraphs: ParaState[];
   scanned: boolean;
+  extractionError?: string;
   container: HTMLElement;
   canvas: HTMLCanvasElement;
   rendered: boolean;
+  renderFailed: boolean;
   rendering?: Promise<void>;
   workStarted: boolean;
   renderGen: number;
@@ -105,6 +107,7 @@ interface PageState {
 }
 
 let mode: ViewerMode = 'bilingual';
+let modeSelected = false;
 const pages: PageState[] = [];
 const pagesByNumber = new Map<number, PageState>();
 /** Kept so off-screen pages can re-getPage after cleanup (M-65). */
@@ -238,14 +241,11 @@ async function main(file?: File): Promise<void> {
   const settings = await sendRuntime({ type: 'get-viewer-settings' });
   maxConcurrentPages = settings.pdfViewer.maxConcurrentPages;
   skipHeadersFooters = settings.pdfViewer.skipHeadersFooters;
-  scannedPageOcr = settings.pdfViewer.scannedPageOcr;
   layoutPreset = settings.pdfViewer.layoutPreset ?? 'auto';
-  maxEdgePx = settings.imageTranslate.maxEdgePx;
-  ocrEngineId = settings.imageTranslate.engine;
-  scannedOcrAvailable = settings.imageTranslate.ocrAvailable;
-  scannedOcrUnavailableReason = settings.imageTranslate.ocrUnavailableReason ?? null;
-  mode = settings.pdfViewer.defaultMode;
-  modeSelect.value = mode;
+  if (!modeSelected) {
+    mode = settings.pdfViewer.defaultMode;
+    modeSelect.value = mode;
+  }
 
   let doc: PdfDocumentLike;
   let fetched: { bytes: ArrayBuffer; etag: string | null; lastModified: string | null };
@@ -283,6 +283,7 @@ async function main(file?: File): Promise<void> {
     headerHash: hh,
   });
   pdfDoc = doc;
+  void applyOcrSettings(settings);
   documentTitle = fileName;
   const metadata = doc.getMetadata().then(({ info }) => {
     if (typeof info?.Title === 'string' && info.Title.trim()) documentTitle = info.Title.trim();
@@ -390,6 +391,7 @@ async function buildPages(doc: PdfDocumentLike, metadata: Promise<void>): Promis
         releaseOffscreenPage(page);
       }
     }
+    updateCurrentPage();
     scheduleVisible();
   }, { rootMargin: '400px 0px' });
   translateWork.signal.addEventListener('abort', () => io.disconnect(), { once: true });
@@ -414,7 +416,7 @@ async function buildPages(doc: PdfDocumentLike, metadata: Promise<void>): Promis
     parent.appendChild(container);
     const page: PageState = {
       index, loaded: false, pdfPage: null, paragraphs: [], scanned: false,
-      canvas, container, rendered: false, workStarted: false, renderGen: 0, busy: false, wanted: false,
+      canvas, container, rendered: false, renderFailed: false, workStarted: false, renderGen: 0, busy: false, wanted: false,
     };
     pages.push(page);
     pagesByNumber.set(index, page);
@@ -459,7 +461,9 @@ async function buildPages(doc: PdfDocumentLike, metadata: Promise<void>): Promis
     for (let start = 2; start <= doc.numPages; start += groupSize) {
       const group = document.createElement('div');
       group.dataset.start = String(start);
-      group.style.height = `${height * Math.min(groupSize, doc.numPages - start + 1)}px`;
+      const count = Math.min(groupSize, doc.numPages - start + 1);
+      group.dataset.count = String(count);
+      group.style.height = `${height * count}px`;
       groups.set(start, group);
       fragment.appendChild(group);
       groupObserver.observe(group);
@@ -490,9 +494,24 @@ async function buildPages(doc: PdfDocumentLike, metadata: Promise<void>): Promis
 
 function updateCurrentPage(): void {
   const belowToolbar = $('toolbar').getBoundingClientRect().bottom + 25;
-  const visible = [...candidates].filter((p) => p.container.getBoundingClientRect().bottom >= belowToolbar);
-  visible.sort((a, b) => a.index - b.index);
-  if (visible.length) currentPage = visible[0].index;
+  // Hit-test the actual viewport. The observer also tracks a prefetch margin
+  // and can still describe the previous viewport during a rapid scroll.
+  const x = document.documentElement.clientWidth / 2;
+  for (const y of [belowToolbar, belowToolbar + 24]) {
+    const hit = document.elementFromPoint(x, y);
+    const page = hit?.closest<HTMLElement>('.page');
+    if (page) {
+      currentPage = Number(page.dataset.page);
+      break;
+    }
+    const group = hit?.closest<HTMLElement>('[data-start]');
+    if (group && !group.hasChildNodes()) {
+      const rect = group.getBoundingClientRect();
+      const offset = Math.floor((y - rect.top) * Number(group.dataset.count) / rect.height);
+      currentPage = Number(group.dataset.start) + offset;
+      break;
+    }
+  }
   if (document.activeElement !== pageNumberEl) pageNumberEl.value = String(currentPage);
   syncLayoutControl();
 }
@@ -505,7 +524,7 @@ function syncLayoutControl(): void {
 
 function scheduleVisible(): void {
   if (translateWork.signal.aborted) return;
-  const pending = [...candidates].filter((p) => p.wanted && !p.busy && (!p.rendered || !p.workStarted));
+  const pending = [...candidates].filter((p) => p.wanted && !p.busy && ((!p.rendered && !p.renderFailed) || !p.workStarted));
   pending.sort((a, b) => Math.abs(a.index - currentPage) - Math.abs(b.index - currentPage));
   for (const page of pending) {
     if (activeCount >= maxConcurrentPages) break;
@@ -552,14 +571,19 @@ function drainTranslationQueue(): void {
 async function workPage(page: PageState): Promise<void> {
   if (!page.wanted || translateWork.signal.aborted) return;
   const gen = page.renderGen;
-  if (!page.rendered) {
-    try { await renderPage(page); } catch {
-      // Keep an extracted-text fallback and avoid repeated render attempts while visible.
-      if (page.renderGen === gen) page.rendered = true;
-    }
+  if (!page.rendered && !page.renderFailed) {
+    try { await renderPage(page); } catch { /* extracted text can still be read */ }
   }
   if (page.renderGen !== gen || !page.wanted || page.workStarted) return;
-  await loadParagraphs(page);
+  try {
+    await loadParagraphs(page);
+  } catch (error) {
+    if (!page.rendered) throw error;
+    // The canvas is readable. Keep manual OCR available alongside a retry
+    // without misreporting a broken text layer as a scanned page.
+    page.extractionError = error instanceof Error ? error.message : String(error);
+  }
+  page.container.querySelector('.page-error')?.remove();
   if (!page.wanted) return;
   page.workStarted = true;
   ensureParasDom(page);
@@ -570,7 +594,24 @@ async function workPage(page: PageState): Promise<void> {
 function renderPage(page: PageState): Promise<void> {
   // The same canvas may also be requested by scanned-page OCR. A second
   // pdf.js render must wait for the first task to settle, even after reentry.
-  return page.rendering ??= drawPage(page, page.renderGen).finally(() => { page.rendering = undefined; });
+  if (page.rendering) return page.rendering;
+  const gen = page.renderGen;
+  page.rendered = false;
+  page.rendering = drawPage(page, gen).catch((error: unknown) => {
+    if (gen === page.renderGen) {
+      page.renderFailed = true;
+      let notice = page.container.querySelector<HTMLButtonElement>('.render-error');
+      if (!notice) {
+        notice = document.createElement('button');
+        notice.className = 'render-error';
+        notice.onclick = () => { void renderPage(page).catch(() => undefined); };
+        page.canvas.parentElement!.appendChild(notice);
+      }
+      notice.textContent = `页面绘制失败，点击重试（${error instanceof Error ? error.message : error}）`;
+    }
+    throw error;
+  }).finally(() => { page.rendering = undefined; });
+  return page.rendering;
 }
 
 async function drawPage(page: PageState, gen: number): Promise<void> {
@@ -598,6 +639,8 @@ async function drawPage(page: PageState, gen: number): Promise<void> {
     await pdfPage.render({ canvasContext: ctx, viewport }).promise;
     if (page.renderGen !== gen) return;
     page.rendered = true;
+    page.renderFailed = false;
+    page.container.querySelector('.render-error')?.remove();
     if (page.loaded) placeSourceLinks(page);
   } finally {
     cleanupPdfPage(pdfPage);
@@ -610,7 +653,8 @@ async function drawPage(page: PageState, gen: number): Promise<void> {
 const CHUNK = 8;
 
 async function translatePage(page: PageState, includeOffscreen = false, subset = page.paragraphs): Promise<void> {
-  if (translateWork.signal.aborted || (!includeOffscreen && (!page.wanted || mode === 'original'))) return;
+  const allowed = () => mode !== 'original' && (page.wanted || includeOffscreen);
+  if (translateWork.signal.aborted || !allowed()) return;
   const paragraphs = page.paragraphs;
   if (page.scanned) {
     showScannedHint(page);
@@ -623,7 +667,7 @@ async function translatePage(page: PageState, includeOffscreen = false, subset =
 
   for (let i = 0; i < todo.length; i += CHUNK) {
     if (page.paragraphs !== paragraphs || pdfTranslateAborted(translateWork.signal)) return;
-    if ((!page.wanted || mode === 'original') && !includeOffscreen) return;
+    if (!allowed()) return;
     const chunk = todo.slice(i, i + CHUNK);
     const ready = chunk.filter((p) => p.status === 'idle' || p.status === 'error');
     if (!ready.length) continue;
@@ -784,6 +828,10 @@ function placeSourceLinks(page: PageState): void {
 }
 
 function ensureParasDom(page: PageState): void {
+  if (page.extractionError) {
+    showScannedHint(page);
+    return;
+  }
   const existing = page.container.querySelector('.paras');
   if (keepExistingParas(existing, page.scanned, page.paragraphs)) return;
   existing?.remove();
@@ -834,15 +882,60 @@ function ensureParasDom(page: PageState): void {
   });
 }
 
+async function applyOcrSettings(settings: ViewerSettings): Promise<void> {
+  if (settings.imageTranslate.ocrProbing) {
+    scannedOcrAvailable = false;
+    scannedOcrUnavailableReason = '正在检测当前服务的视觉识别能力…';
+    try {
+      do {
+        settings = await sendRuntime({ type: 'get-viewer-settings', waitForGateway: true });
+        if (translateWork.signal.aborted) return;
+        // A backend switch during the probe can give us a different pending route.
+      } while (settings.imageTranslate.ocrProbing);
+    } catch {
+      scannedOcrUnavailableReason = '无法确认当前服务的视觉识别能力，请重新打开文档。';
+      refreshScannedHints();
+      return;
+    }
+  }
+  scannedPageOcr = settings.pdfViewer.scannedPageOcr;
+  maxEdgePx = settings.imageTranslate.maxEdgePx;
+  ocrEngineId = settings.imageTranslate.engine;
+  scannedOcrAvailable = settings.imageTranslate.ocrAvailable;
+  scannedOcrUnavailableReason = settings.imageTranslate.ocrUnavailableReason ?? null;
+  refreshScannedHints();
+}
+
+function refreshScannedHints(): void {
+  for (const page of pages) {
+    if ((!page.scanned && !page.extractionError) || !page.workStarted) continue;
+    page.container.querySelector('.scanned-hint,.extraction-hint')?.remove();
+    showScannedHint(page);
+  }
+}
+
 function showScannedHint(page: PageState): void {
-  if (page.container.querySelector('.scanned-hint')) return;
+  if (page.container.querySelector('.scanned-hint,.extraction-hint')) return;
   const hint = document.createElement('div');
-  hint.className = 'scanned-hint';
+  hint.className = page.extractionError ? 'extraction-hint' : 'scanned-hint';
+  if (page.extractionError) {
+    const retry = document.createElement('button');
+    retry.className = 'page-error';
+    retry.textContent = `文本提取失败，点击重试（${page.extractionError}）`;
+    retry.onclick = () => {
+      hint.remove();
+      page.extractionError = undefined;
+      page.workStarted = false;
+      scheduleVisible();
+    };
+    hint.appendChild(retry);
+  }
   const text = document.createElement('div');
   const canRecognize = scannedPageOcr && scannedOcrAvailable;
-  text.textContent = canRecognize
-    ? '此页没有文本层（可能是扫描图片）。点击「识别本页」将该页渲染为图片后走当前 OCR 引擎。'
-    : `此页没有文本层（可能是扫描图片）。${scannedOcrUnavailableReason ?? '扫描页识别已在设置中关闭。'}`;
+  const status = page.extractionError ? '' : '此页没有文本层（可能是扫描图片）。';
+  text.textContent = status + (canRecognize
+    ? '点击「识别本页」将该页渲染为图片后走当前 OCR 引擎。'
+    : scannedOcrUnavailableReason ?? '扫描页识别已在设置中关闭。');
   hint.appendChild(text);
   if (canRecognize) {
     const btn = document.createElement('button');
@@ -868,12 +961,15 @@ async function recognizeScannedPage(
     );
     if (!ok) return;
   }
+  const retry = hint.querySelector<HTMLButtonElement>('.page-error');
+  if (retry) retry.disabled = true;
   btn.disabled = true;
   btn.textContent = '识别中…';
   const requestId = `pdfocr-${page.index}-${Date.now()}`;
   try {
-    if (!page.rendered || page.canvas.width === 0) await renderPage(page);
-    if (translateWork.signal.aborted || !page.wanted || !page.rendered) throw new Error('页面已离开视口，请重试');
+    if (!page.rendered || !page.canvas.width || !page.canvas.height) await renderPage(page);
+    if (translateWork.signal.aborted || !page.wanted) throw new Error('页面已离开视口，请重试');
+    if (!page.rendered || !page.canvas.width || !page.canvas.height) throw new Error('页面绘制未完成，请重试');
     const dataUrl = canvasToOcrDataUrl(page.canvas, maxEdgePx);
     const imageHash = imageHashFromDataUrl(dataUrl);
     const cacheIdentity = scannedPageCacheText(fingerprint, page.index, imageHash, ocrEngineId);
@@ -889,7 +985,7 @@ async function recognizeScannedPage(
       throw new Error(res && 'error' in res ? res.error : '识别失败');
     }
     if (!hasScannedOcrSegments(res.segments)) {
-      page.scanned = true;
+      page.scanned = !page.extractionError;
       page.paragraphs = [];
       page.container.querySelector('.paras')?.remove();
       let empty = hint.querySelector('.ocr-page-empty') as HTMLElement | null;
@@ -910,6 +1006,8 @@ async function recognizeScannedPage(
       el: null,
     }));
     page.scanned = false;
+    page.loaded = true;
+    page.extractionError = undefined;
     hint.remove();
     page.container.querySelector('.paras')?.remove();
     for (const para of page.paragraphs) para.el = null;
@@ -928,6 +1026,7 @@ async function recognizeScannedPage(
     btn.disabled = false;
     btn.textContent = '识别本页';
   } finally {
+    if (retry) retry.disabled = false;
     pendingOcr.delete(requestId);
   }
 }
@@ -1041,7 +1140,7 @@ function updateProgress(): void {
   if (failed > 0) text += `，失败 ${failed}`;
   if (scannedPages > 0) text += `，扫描页 ${scannedPages}`;
   progressEl.textContent = text;
-  retryBtn.disabled = failed === 0;
+  retryBtn.disabled = mode === 'original' || failed === 0;
   if (progressTimer !== null) return;
   progressTimer = window.setTimeout(() => {
     progressTimer = null;
@@ -1071,10 +1170,12 @@ pageLayout.addEventListener('change', () => {
 });
 
 modeSelect.addEventListener('change', () => {
+  modeSelected = true;
   const next = modeSelect.value as ViewerMode;
   mode = next;
   hideTooltip();
   rerenderAll();
+  if (pdfDoc) updateProgress();
   scheduleVisible();
 });
 
@@ -1096,6 +1197,7 @@ window.addEventListener('scroll', () => {
 exportBtn.addEventListener('click', () => {
   if (!pdfDoc) return;
   const onlyCurrent = $<HTMLSelectElement>('export-range').value === 'page';
+  if (onlyCurrent) updateCurrentPage();
   const first = onlyCurrent ? currentPage : 1;
   const last = onlyCurrent ? currentPage : pdfDoc.numPages;
   const html = bilingualPdfHtml(documentTitle, first, last, (n) => pagesByNumber.get(n));

@@ -334,10 +334,11 @@ function renderMediaRow(state: PageState | null, frames: FrameStateEntry[]): voi
   const asrBtn = $<HTMLButtonElement>('btn-transcribe');
   const hint = $<HTMLDivElement>('media-hint');
 
-  const pdfVisible = pdfEntryVisible(activeTabUrl, lastSummary?.pdfViewerEnabled ?? true);
+  const readerEnabled = lastSummary?.pdfViewerEnabled ?? false;
+  const pdfVisible = pdfEntryVisible(activeTabUrl, readerEnabled);
   pdfBtn.classList.toggle('hidden', !pdfVisible);
   const localPdf = $<HTMLAnchorElement>('open-local-pdf');
-  localPdf.classList.toggle('hidden', !pdfVisible);
+  localPdf.classList.toggle('hidden', !readerEnabled);
 
   const candidates = frames.filter(f => canTranslateSubtitles(f.state));
   const subtitleFrame = candidates.find(f => f.frameId === MEDIA_COMMAND_FRAME_ID) ??
@@ -395,6 +396,7 @@ async function detectPdfTab(): Promise<void> {
 /* ---------------------------------- main ------------------------------------- */
 
 async function main(): Promise<void> {
+  $('version').textContent = `v${chrome.runtime.getManifest().version}`;
   await loadSummary();
   buildModeList();
   await resolveActiveTab();

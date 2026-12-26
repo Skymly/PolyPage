@@ -47,7 +47,7 @@ export interface PdfOutlineEntry {
 
 interface PdfJsModule {
   GlobalWorkerOptions: { workerSrc: string };
-  getDocument(params: PdfDocumentOptions): { promise: Promise<PdfDocumentLike> };
+  getDocument(params: PdfDocumentOptions): { promise: Promise<PdfDocumentLike>; destroy(): Promise<void> };
 }
 
 export interface PdfDocumentOptions {
@@ -89,5 +89,12 @@ export function loadPdfJs(): Promise<PdfJsModule> {
 /** Open a document from raw bytes. */
 export async function openPdfDocument(data: ArrayBuffer): Promise<PdfDocumentLike> {
   const pdfjs = await loadPdfJs();
-  return pdfjs.getDocument(pdfDocumentOptions(data, chrome.runtime.getURL('vendor'))).promise;
+  const task = pdfjs.getDocument(pdfDocumentOptions(data, chrome.runtime.getURL('vendor')));
+  try {
+    return await task.promise;
+  } catch (error) {
+    // A failed task still owns its worker, even though there is no document.
+    try { await task.destroy(); } catch { /* preserve the parse failure */ }
+    throw error;
+  }
 }

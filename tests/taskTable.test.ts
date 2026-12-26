@@ -196,10 +196,38 @@ describe('resume payload URL filter (M-16)', () => {
 
   it('keeps equal task keys and hashes separate for each frame after restart', async () => {
     const { table } = makeTable();
-    await table.markInflight(1, 0, [{ key: 'same', text: 'top document' }], 'https://example.com');
-    await table.markInflight(1, 3, [{ key: 'same', text: 'iframe document' }], 'https://example.com');
+    await table.markInflight(1, 0, [{ key: 'same', text: 'identical' }], 'https://example.com');
+    await table.markInflight(1, 3, [{ key: 'same', text: 'identical' }], 'https://example.com');
     const payloads = resumePayloadsByFrame(await table.listInflight(), 'https://example.com');
-    expect(payloads.get(0)).toEqual([{ key: 'same', textHash: hashText('top document') }]);
-    expect(payloads.get(3)).toEqual([{ key: 'same', textHash: hashText('iframe document') }]);
+    expect(payloads.get(0)).toEqual([{ key: 'same', textHash: hashText('identical') }]);
+    expect(payloads.get(3)).toEqual([{ key: 'same', textHash: hashText('identical') }]);
+    const before = await table.listInflight();
+    expect(before.map(r => r.frameId)).toEqual([0, 3]);
+    await table.acknowledge([before[0]], { ok: true, acceptedTasks: payloads.get(0) });
+    expect(await table.listInflight()).toEqual([before[1]]);
   });
+});
+
+it('returns ownership of committed rows even if the optional pruning read fails', async () => {
+  const { table, store } = makeTable();
+  const read = store.getAll.bind(store);
+  store.getAll = async () => { throw Error('temporary read failure'); };
+  const ids = await table.markInflight(8, 3, [{ key: 'a', text: 'first' }, { key: 'b', text: 'second' }]);
+  expect(ids).toHaveLength(2);
+  store.getAll = read;
+  await table.markDone(8, ['a','b'], 3, ids);
+  expect(await new TaskTable(store).listRecoverable()).toEqual([]);
+});
+
+it('rolls back a partially written batch and preserves pre-existing rows', async () => {
+  const { table, store } = makeTable();
+  const [old] = await table.markInflight(8, 0, [{ key: 'a', text: 'before' }]);
+  const add = store.add.bind(store);
+  store.add = async row => {
+    if (row.taskKey === 'b') throw Error('storage full');
+    await add(row);
+  };
+  await expect(table.markInflight(8, 0, [{key:'a',text:'first'}, {key:'b',text:'second'}]))
+    .rejects.toThrow('storage full');
+  expect((await new TaskTable(store).listRecoverable()).map(r => r.recordId)).toEqual([old]);
 });

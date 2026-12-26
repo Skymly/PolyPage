@@ -17,6 +17,8 @@ import type { ResumeReply, ResumeTask, TaskRecord } from '../shared/types';
 import { hashText } from '../shared/utils';
 
 export interface TaskStore {
+  /** All rows in one transaction. Legacy injected stores can implement add alone. */
+  addMany?(records: TaskRecord[]): Promise<void>;
   add(record: TaskRecord): Promise<void>;
   deleteMany(match: (rec: TaskRecord) => boolean): Promise<void>;
   getAll(): Promise<TaskRecord[]>;
@@ -77,7 +79,16 @@ export class IdbTaskStore implements TaskStore {
         new Promise<T>((resolve, reject) => {
           const tx = db.transaction('tasks', mode);
           const store = tx.objectStore('tasks');
-          const request = fn(store);
+          let request: IDBRequest<T> | void;
+          try {
+            request = fn(store);
+          } catch (error) {
+            // Synchronous failures (e.g. DataCloneError) do not abort an IDB
+            // transaction automatically. Roll back earlier queued writes too.
+            tx.abort();
+            reject(error);
+            return;
+          }
           let result: T;
           if (request) {
             request.onsuccess = () => {
@@ -92,8 +103,12 @@ export class IdbTaskStore implements TaskStore {
   }
 
   async add(record: TaskRecord): Promise<void> {
-    await this.withStore('readwrite', (store) => {
-      store.add({ ...record });
+    await this.addMany([record]);
+  }
+
+  async addMany(records: TaskRecord[]): Promise<void> {
+    await this.withStore('readwrite', store => {
+      for (const record of records) store.add({ ...record });
     });
   }
 
@@ -135,23 +150,29 @@ export class TaskTable {
     pageUrl?: string,
   ): Promise<string[]> {
     const ts = Date.now();
-    const ids: string[] = [];
-    for (const item of items) {
-      const recordId = this.generation + ++this.sequence;
-      await this.store.add({
-        recordId,
-        tabId,
-        frameId,
-        taskKey: item.key,
-        textHash: hashText(item.text),
-        ...(pageUrl ? { pageUrl } : {}),
-        state: 'inflight',
-        ts,
-      });
-      ids.push(recordId);
+    const records = items.map(item => ({
+      recordId: this.generation + ++this.sequence,
+      tabId,
+      frameId,
+      taskKey: item.key,
+      textHash: hashText(item.text),
+      ...(pageUrl ? { pageUrl } : {}),
+      state: 'inflight' as const,
+      ts,
+    }));
+    if (this.store.addMany) {
+      await this.store.addMany(records);
+    } else {
+      try {
+        for (const row of records) await this.store.add(row);
+      } catch (error) {
+        await this.removeRecords(records);
+        throw error;
+      }
     }
-    await this.prune();
-    return ids;
+    // Eviction is independent of assigning completion tokens to committed rows.
+    await this.prune().catch(() => undefined);
+    return records.map(row => row.recordId);
   }
 
   /** Delete completed tasks (idempotent: absent records are fine). */

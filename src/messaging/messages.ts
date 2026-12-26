@@ -276,7 +276,7 @@ export type TabCommand =
   /** 3.0 (pillar H): repeat the last selection translation (Alt+Q). */
   | { type: 'wt:repeat-selection'; v?: number }
   /** 3.0 (pillar H): re-submit persisted in-flight tasks after SW restart. */
-  | { type: 'wt:resume-inflight'; v?: number; tasks: Array<{ key: string; textHash: string }> }
+  | { type: 'wt:resume-inflight'; v?: number; tasks: ResumeTask[] }
   | { type: 'wt:transcribe-media'; v?: number; force?: boolean }
   | { type: 'wt:replay-asr'; v?: number }
   | { type: 'wt:asr-partial'; v?: number; requestId?: string; cues: Array<{ start: number; end: number; text: string }> }

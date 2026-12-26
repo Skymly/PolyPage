@@ -11,11 +11,6 @@ export function isExtensionViewerUrl(url: string | undefined): boolean {
   return url.startsWith('chrome-extension://') || url.startsWith('moz-extension://');
 }
 
-/** Drop records only when the tab is gone or the resume command was accepted. */
-export function shouldDropInflightAfterAttempt(tabExists: boolean, delivered: boolean): boolean {
-  return !tabExists || delivered;
-}
-
 /**
  * Prefer the browser-provided sender tab. Extension pages such as the PDF
  * viewer have no sender.tab, so their explicit tabId remains the fallback.
@@ -36,16 +31,4 @@ export function translationIdentity(
     tabId: tabIdForTranslate(messageTabId, senderTabId),
     frameId: senderFrameId,
   };
-}
-
-export async function settleInflightAfterAttempt(
-  tabExists: boolean,
-  delivered: boolean,
-  remove: () => Promise<void>,
-): Promise<'removed' | 'kept'> {
-  if (shouldDropInflightAfterAttempt(tabExists, delivered)) {
-    await remove();
-    return 'removed';
-  }
-  return 'kept';
 }

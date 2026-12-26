@@ -33,6 +33,22 @@ describe('resumeInflight textHash (M-16)', () => {
     expect(calls).toBe(0);
   });
 
+  it('rejects a formerly matching receipt before the next DOM scan', async () => {
+    document.body.innerHTML = '<article><p>' + ORIGINAL + '</p></article>';
+    const translator = new PageTranslator({ translateItems: async () => {
+      throw new Error('must not dispatch stale text');
+    } });
+    translator.scan();
+    const node = document.querySelector('p')!;
+    const receipt = { key: node.getAttribute(DATA_ATTR)!, textHash: hashText(ORIGINAL), recordId: 'r42' };
+    node.textContent = 'Another item in the virtual list.';
+    expect(translator.startResumeInflight([receipt])).toEqual([]);
+    node.textContent = ORIGINAL;
+    node.remove();
+    expect(translator.startResumeInflight([receipt])).toEqual([]);
+    expect(translator.active).toBe(false);
+  });
+
   it('re-submits when the hash matches the current node', async () => {
     document.body.innerHTML = `<article><p id="p1">${ORIGINAL}</p></article>`;
     let calls = 0;

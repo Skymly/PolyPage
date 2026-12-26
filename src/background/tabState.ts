@@ -5,9 +5,9 @@ import type { FrameStateEntry, PageState } from '../shared/types';
 import { IdbTaskStore, resumePayloadForTab, resumeRecordsByFrame, TaskTable } from '../storage/taskTable';
 import { isExtensionViewerUrl, tabIdForTranslate } from './recoverInflight';
 
-/** Resume task table (spec 3.0 §8.4). Falls back to in-memory when IndexedDB
- *  is unavailable (never blocks translation). */
+/** Persistence is best-effort and never blocks translation on storage errors. */
 const taskTable = new TaskTable(new IdbTaskStore());
+const pendingReads = new Map<number, Set<object>>();
 
 export async function completeTasks(
   tabId: number | undefined,
@@ -30,13 +30,19 @@ export async function recordInflight(
 ) {
   if (tabId === undefined || items.length === 0) return;
   try {
-    let pageUrl: string | undefined;
+    // Navigation invalidates outstanding tab lookups, even on a same-URL reload.
+    const reads = pendingReads.get(tabId) ?? new Set<object>();
+    pendingReads.set(tabId, reads);
+    const token = {};
+    reads.add(token);
     try {
-      pageUrl = (await chrome.tabs.get(tabId)).url;
-    } catch {
-      /* tab gone */
+      const tab = await chrome.tabs.get(tabId);
+      if (pendingReads.get(tabId) !== reads) return;
+      return await taskTable.markInflight(tabId, frameId ?? 0, items, tab.url);
+    } finally {
+      reads.delete(token);
+      if (!reads.size && pendingReads.get(tabId) === reads) pendingReads.delete(tabId);
     }
-    return await taskTable.markInflight(tabId, frameId ?? 0, items, pageUrl);
   } catch {
     /* persistence is best-effort */
   }
@@ -56,6 +62,7 @@ export function recordFrameState(tabId: number | undefined, frameId: number | un
 
 export function registerTabCleanup(cancelTranslations: (tabId: number) => void): void {
   const clearTab = (tabId: number): void => {
+    pendingReads.delete(tabId);
     frameStates.delete(tabId);
     cancelTranslations(tabId);
     void taskTable.removeTab(tabId).catch(() => undefined);
@@ -117,17 +124,14 @@ export async function recoverInflightTasks(): Promise<void> {
         } else {
           const recordsByFrame = resumeRecordsByFrame(currentRecords, tab.url);
           for (const [frameId, frameRecords] of recordsByFrame) {
-            const tasks = frameRecords.map((record) => ({
-              key: record.taskKey,
-              textHash: record.textHash,
-            }));
+            const tasks = resumePayloadForTab(frameRecords, tab.url, true);
             try {
               const response = await sendTabCommand(
                 tabId,
                 { type: 'wt:resume-inflight', tasks },
                 { frameId },
               );
-              await taskTable.acknowledge(frameRecords, response);
+              await taskTable.acknowledge(frameRecords, response, true);
             } catch {
               /* Keep this frame's snapshot for a later recovery attempt. */
             }
@@ -136,7 +140,7 @@ export async function recoverInflightTasks(): Promise<void> {
       } catch {
         // Tab closed or receiver absent — keep records when the tab still exists.
       }
-      if (!tabExists) await taskTable.removeTab(tabId);
+      if (!tabExists) await taskTable.removeRecords(records);
     }
   } catch {
     /* IndexedDB unavailable; resume is best-effort */

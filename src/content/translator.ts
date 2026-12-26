@@ -21,6 +21,7 @@ import type {
   EffectiveRule,
   NodeStatus,
   PageState,
+  ResumeTask,
   TranslationItem,
 } from '../shared/types';
 import { hashText } from '../shared/utils';
@@ -435,8 +436,11 @@ export class PageTranslator {
     return targets;
   }
 
-  private acceptedResumeTasks(targets: ResumeTarget[]): Array<{ key: string; textHash: string }> {
-    return targets.map((target) => ({ key: target.key, textHash: target.textHash }));
+  private acceptedResumeTasks(targets: ResumeTarget[], tasks: ResumeTask[]): ResumeTask[] {
+    const accepted = new Set(targets.map(t => JSON.stringify([t.key, t.textHash])));
+    // Several rows may refer to one paragraph. Fetch it once, and echo only
+    // the matched row identities to the requesting worker.
+    return tasks.filter(t => accepted.has(JSON.stringify([t.key, t.textHash])));
   }
 
   private async fetchResumeTargets(targets: ResumeTarget[]): Promise<void> {
@@ -458,9 +462,9 @@ export class PageTranslator {
    * Start a recovery without waiting for the provider. The returned snapshot
    * is safe for the service worker to acknowledge immediately.
    */
-  startResumeInflight(tasks: Array<{ key: string; textHash: string }>): Array<{ key: string; textHash: string }> {
+  startResumeInflight(tasks: ResumeTask[]): ResumeTask[] {
     const targets = this.prepareResume(tasks);
-    const accepted = this.acceptedResumeTasks(targets);
+    const accepted = this.acceptedResumeTasks(targets, tasks);
     if (targets.length === 0) return accepted;
     void this.fetchResumeTargets(targets)
       .then(() => this.report())
@@ -468,9 +472,9 @@ export class PageTranslator {
     return accepted;
   }
 
-  async resumeInflight(tasks: Array<{ key: string; textHash: string }>): Promise<Array<{ key: string; textHash: string }>> {
+  async resumeInflight(tasks: ResumeTask[]): Promise<ResumeTask[]> {
     const targets = this.prepareResume(tasks);
-    const accepted = this.acceptedResumeTasks(targets);
+    const accepted = this.acceptedResumeTasks(targets, tasks);
     if (targets.length === 0) return accepted;
     await this.fetchResumeTargets(targets);
     this.report();

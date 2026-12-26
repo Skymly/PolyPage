@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { background, restartBackground, taskRows, until, withProbes } from './fixtures/browser-probes.mjs';
 import { openLiveOptions } from './live-settings.mjs';
-import { hashText } from '../src/shared/utils.ts';
+import { hashText } from './shared-source.mjs';
 
 function observeMenu() {
   const event = chrome.contextMenus.onClicked, add = event.addListener.bind(event);
@@ -15,9 +15,22 @@ function observeMenu() {
   };
   const send = chrome.tabs.sendMessage.bind(chrome.tabs);
   globalThis.routes = [];
+  globalThis.resumeReplies = [];
   chrome.tabs.sendMessage = (id, message, ...args) => {
     if (['wt:translate-image', 'wt:collect-export', 'wt:resume-inflight'].includes(message.type)) {
       routes.push([message.type, args[0]?.frameId, message.tasks]);
+    }
+    if (message.type === 'wt:resume-inflight') {
+      const done = args.pop();
+      const frame = args[0].frameId;
+      args.push(result => {
+        const finish = () => {
+          resumeReplies.push({ frame, accepted: result?.ok === true, absent: !result });
+          done(result);
+        };
+        if (message.tasks.some(t => t.key === 'refused')) globalThis.releaseLastReply = finish;
+        else finish();
+      });
     }
     return send(id, message, ...args);
   };
@@ -113,9 +126,9 @@ async function check(browser) {
   const routes = type => sw.eval(`routes.filter(r=>r[0]==='${type}')`);
   const resume = await routes('wt:resume-inflight');
   assert.equal(resume.length,3);
-  for (const {frameId, textHash} of seed) {
+  for (const {frameId, textHash, recordId} of seed) {
     const tasks = resume.find(r=>r[1]===frameId)?.[2];
-    assert.deepEqual(tasks, [{ key:'wt-1', textHash }, ...(frameId===0 ? [{ key:'wt-1', textHash:'wrong' }] : [])]);
+    assert.deepEqual(tasks, [{ key:'wt-1', textHash, recordId }, ...(frameId===0 ? [{ key:'wt-1', textHash:'wrong', recordId:'unmatched' }] : [])]);
   }
   await until('only unmatched record left', async () => (await rows()).length===1);
   assert.deepEqual((await rows()).map(r=>r.recordId),['unmatched']);
@@ -163,14 +176,24 @@ async function check(browser) {
 
   // Give a failed delivery and an explicit refusal their own records. A live
   // top frame must not clear either one while acknowledging its own snapshot.
-  await rows([{...seed[1],taskKey:'refused',recordId:'refused'}, {...seed[2],recordId:'gone'}]);
+  // The last reply is held until IDB is inspected independently of navigation.
+  await rows([{...seed[2],recordId:'gone'}, {...seed[1],taskKey:'refused',recordId:'refused'}]);
   await sw.close();
   await restartBackground(browser,options);
   const restarted = await background(browser);
   const attempts = await until('resume attempts in three frames',()=>restarted.eval(
     `routes.filter(r=>r[0]==='wt:resume-inflight').length===3 && routes.filter(r=>r[0]==='wt:resume-inflight')`));
   assert.deepEqual(attempts.map(r=>r[1]).sort(),[0,ids.same,ids.cross].sort());
-  assert.deepEqual((await rows()).map(r=>r.recordId),['unmatched','refused','gone']);
+  await until('last response waiting', () => restarted.eval('!!globalThis.releaseLastReply'));
+  assert.deepEqual(await restarted.eval('resumeReplies.map(r => r.frame)'), [0, ids.cross]);
+  assert.deepEqual((await rows()).map(r=>r.recordId),['unmatched','gone','refused']);
+  await restarted.eval('releaseLastReply()');
+  assert.deepEqual(await restarted.eval('resumeReplies'), [
+    {frame:0,accepted:true,absent:false}, {frame:ids.cross,accepted:false,absent:true},
+    {frame:ids.same,accepted:false,absent:false},
+  ]);
+  assert.deepEqual((await rows()).map(r=>r.recordId),['unmatched','gone','refused']);
+  console.log('All three unaccepted records survived before and after the delayed response, before navigation.');
   await page.send('Page.navigate',{url:origin+'/next'});
   await until('navigation cleanup',async()=> (await rows()).length===0);
   await until('new document',async()=> (await command(0,'wt:get-state').catch(()=>null))?.frameUrl===origin+'/next');

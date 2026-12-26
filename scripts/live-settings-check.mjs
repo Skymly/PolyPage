@@ -115,7 +115,7 @@ try {
   const records = [
     ['late',90,'inflight',url], ['completed',10,'done',url],
     ['other',20,'inflight',url+'/other'], ['early',30,'inflight',url],
-  ].map(([taskKey,ts,state,pageUrl])=>({taskKey,ts,state,pageUrl,tabId:tab,frameId:0,textHash:'hash-'+taskKey}));
+  ].map(([taskKey,ts,state,pageUrl])=>({taskKey,ts,state,pageUrl,tabId:tab,frameId:0,textHash:'hash-'+taskKey,recordId:'row-'+taskKey}));
   await opts.eval(`new Promise((resolve,reject)=>{
     const open=indexedDB.open('polypage-tasktable');
     open.onsuccess=()=>{
@@ -132,7 +132,7 @@ try {
   await until('old worker gone', async () => !(await browser.send('Target.getTargets')).targetInfos.some(t=>t.targetId===worker.targetId));
   await until('worker wake',async()=>get().then(s=>s?.activeProviderId==='local').catch(()=>false));
   const delivered=await until('resume',()=>isolated('globalThis.resume'));
-  assert.deepEqual(delivered,[{key:'early',textHash:'hash-early'}, {key:'late',textHash:'hash-late'}]);
+  assert.deepEqual(delivered,[{key:'early',textHash:'hash-early',recordId:'row-early'}, {key:'late',textHash:'hash-late',recordId:'row-late'}]);
   console.log('Worker restart: received early, late only in that order, excluding completed and other-document records.');
   await save({languageDetection:'auto'});
   const high = await open('/high');

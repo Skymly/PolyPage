@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { openFixtureBrowser } from './chromium-fixture.mjs';
 import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 
-const browser = await openFixtureBrowser('dist');
+const browser = await openFixtureBrowser(process.argv[2] || 'dist');
 const base = `chrome-extension://${browser.extensionId}`;
 const optionsUrl = `${base}/options/options.html`;
 
@@ -72,6 +74,37 @@ async function stored(page) {
   return page.eval('chrome.runtime.sendMessage({type:"get-full-settings"})').then((res) => res.settings);
 }
 
+async function edit(page, id, value) {
+  await page.eval(`(() => {
+    const field = document.getElementById('${id}');
+    field.value = ${JSON.stringify(value)};
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+}
+
+async function clearToast(page) {
+  await page.eval(`document.querySelector('#toast').textContent = '';
+    document.querySelector('#toast').classList.add('hidden')`);
+}
+
+async function readToast(page, label) {
+  return until(label, () => page.eval(`(() => {
+    const el = document.querySelector('#toast');
+    return el.getClientRects().length && getComputedStyle(el).visibility === 'visible' &&
+      el.textContent && { error: el.classList.contains('toast-error'), text: el.textContent };
+  })()`));
+}
+
+async function savePage(page, expected = /^设置已保存$/, error = false) {
+  await clearToast(page);
+  await page.eval('document.querySelector("#save").click()');
+  const message = await readToast(page, 'save response');
+  assert.match(message.text, expected);
+  assert.equal(message.error, error);
+  return stored(page);
+}
+
 async function setFile(page, value) {
   await page.eval(`(() => {
     const input = document.querySelector('#import-file');
@@ -83,8 +116,214 @@ async function setFile(page, value) {
   await sleep(180);
 }
 
+async function checkSiteRules() {
+  const submitted = [];
+  const article = 'Only this paragraph should reach the translator.';
+  const server = createServer(async (req, res) => {
+    if (req.url !== '/translate') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.end(`<!doctype html><article>
+        <p>${article}</p>
+        <p data-x="a,b">Excluded by a quoted comma in an attribute.</p>
+        <p class="ad">Excluded by a selector function with a comma.</p>
+        </article><p>Outside the included region.</p>`);
+      return;
+    }
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const { q } = JSON.parse(body);
+    submitted.push(...q);
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ translations: q.map(() => '允许翻译的段落') }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const page = await openOptions();
+  async function scan(path) {
+    const url = origin + path;
+    const content = await browser.page(url);
+    try {
+      return await until('finished page scan', () => page.eval(`(async () => {
+        const tab = (await chrome.tabs.query({})).find(t => t.url === ${JSON.stringify(url)});
+        if (!tab) return;
+        const { frames } = await chrome.runtime.sendMessage({type:'get-frame-states', tabId: tab.id});
+        const state = frames.find(f => f.frameId === 0)?.state;
+        return state && !state.pending && { active: state.active, translated: state.translated };
+      })()`));
+    } finally {
+      await browser.send('Target.closeTarget', { targetId: content.targetId });
+    }
+  }
+  try {
+    const rule = {
+      id: 'site-fixture', match: ['127.0.0.1'], enabled: true,
+      includeSelectors: ['article', ':is(.main, .body)'],
+      excludeSelectors: ['[data-x="a,b"]', ':is(.ad, .aside)'], subtitleSelectors: ['.caption'],
+    };
+    await page.eval('window.confirm = () => true');
+    await setFile(page, {
+      ...settings, providers: [{ ...settings.providers[0], baseUrl: origin + '/translate' }],
+      cacheEnabled: false, languageDetection: 'off', autoTranslate: true, siteRules: [rule],
+    });
+    const open = () => page.eval(`[...document.querySelectorAll('.rule-row')]
+      .find(row => row.textContent.includes('127.0.0.1')).querySelector('button').click()`);
+    const apply = () => page.eval('document.querySelector("#rule-save").click()');
+    const readRule = value => value.siteRules.find(r => r.id === rule.id);
+    await until('rule imported', async () => readRule(await stored(page)));
+    await open();
+    await apply();
+    const roundTrip = readRule(await savePage(page));
+    const scanned = await scan('/inherited');
+    assert.deepEqual({ roundTrip, scanned, submitted }, {
+      roundTrip: rule, scanned: { active: true, translated: 1 }, submitted: [article],
+    });
+    await open();
+    await edit(page, 'r-exclude', '.invalid,,.selector');
+    await clearToast(page);
+    await apply();
+    const invalid = await readToast(page, 'invalid selector');
+    assert.ok(invalid.error && invalid.text.includes('选择器'));
+    assert.equal(await page.eval('document.querySelector("#rule-editor").classList.contains("hidden")'), false);
+    assert.deepEqual(readRule(await savePage(page)), rule);
+    console.log('Site-rule selector boundaries, validation and actual page translation scope verified.');
+
+    const original = { ...rule, defaultMode: 'original' };
+    const current = await stored(page);
+    await setFile(page, { ...current, siteRules: [original] });
+    await until('original preference imported', async () => readRule(await stored(page))?.defaultMode === 'original');
+    await open();
+    const selected = await page.eval('document.querySelector("#r-mode").value');
+    await apply();
+    const saved = readRule(await savePage(page));
+    submitted.length = 0;
+    const inactive = await scan('/original');
+    assert.deepEqual({ selected, saved, inactive, submitted }, {
+      selected: 'original', saved: original, inactive: { active: false, translated: 0 }, submitted: [],
+    });
+    await open();
+    await edit(page, 'r-mode', '');
+    await edit(page, 'r-exclude', '[data-x="a,b"]\n:is(.ad, .aside)\n.other, .extra');
+    await apply();
+    assert.deepEqual(readRule(await savePage(page)), { ...rule, excludeSelectors: [...rule.excludeSelectors, '.other, .extra'] });
+    assert.deepEqual(await scan('/inherit-again'), { active: true, translated: 1 });
+    assert.deepEqual(submitted, [article]);
+    console.log('Explicit original blocks automatic translation, switching back to inheritance resumes it.');
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+}
+
 try {
   let page = await openOptions();
+  await checkSiteRules();
+  const staleResults = [];
+  for (const action of ['add', 'remove']) {
+    await saveDirect(page, { ...settings, failoverChain: ['b'] });
+    const first = await openOptions(2);
+    const second = await openOptions(2);
+    if (action === 'add') {
+      await first.eval('document.querySelector("#add-provider").click(); document.querySelector("#add-custom").click()');
+      await edit(first, 'f-name', 'New');
+      await edit(first, 'f-baseurl', 'http://127.0.0.1:1/added');
+    } else {
+      await first.eval('document.querySelectorAll(".provider-row .icon-btn")[1].click()');
+    }
+    const saved = await savePage(first);
+    assert.equal(saved.providers.length, action === 'add' ? 3 : 1);
+    await edit(second, 'draft-target', 'Français');
+    const updated = await savePage(second);
+    assert.equal(updated.draftTargetLanguage, 'Français');
+    staleResults.push([updated.providers.map(p => p.name), updated.failoverChain]);
+  }
+  assert.deepEqual(staleResults, [[['First', 'Second', 'New'], ['b']], [['First'], []]]);
+  console.log('Two Options pages preserve provider additions and removals.');
+
+  const oldConnection = { ...settings.providers[0], apiKey: 'old-fixture', headers: { Authorization: 'header-old' } };
+  await saveDirect(page, { ...settings, providers: [oldConnection] });
+  const credentials = await openOptions();
+  const endpoint = await openOptions();
+  await edit(credentials, 'f-apikey', 'new-fixture');
+  await edit(credentials, 'f-headers', JSON.stringify({ Authorization: 'header-new' }));
+  await edit(credentials, 'f-name', 'Renamed');
+  const latest = await savePage(credentials);
+  const replacementUrl = 'http://127.0.0.1:1/replacement';
+  await edit(endpoint, 'f-baseurl', replacementUrl);
+  await endpoint.eval('window.prompts = []; window.confirm = text => { prompts.push(text); return !!window.approved }');
+  const declined = await savePage(endpoint, /连接配置.*冲突/, true);
+  assert.deepEqual(declined, latest);
+  const prompt = await endpoint.eval('window.prompts[0]');
+  assert.match(prompt, /类型.*地址.*API Key.*请求头/);
+  assert.doesNotMatch(prompt, /new-fixture|old-fixture|header-new|header-old/);
+  await endpoint.eval('window.approved = true');
+  const approved = await savePage(endpoint);
+  assert.equal(await endpoint.eval('window.prompts.length'), 2);
+  assert.equal(approved.providers[0].name, 'Renamed');
+  assert.equal(approved.providers[0].baseUrl, replacementUrl);
+  assert.equal(approved.providers[0].apiKey, oldConnection.apiKey);
+  assert.deepEqual(approved.providers[0].headers, oldConnection.headers);
+  console.log('Conflicting endpoint and auth edits require confirmation of the complete connection.');
+
+  await saveDirect(page, { ...settings, providers: [
+    { ...settings.providers[0], type: 'openai-compatible', model: 'fixture-chat' },
+  ] });
+  const thinking = await openOptions();
+  await edit(thinking, 'f-thinking-level', 'high');
+  assert.equal((await savePage(thinking)).providers[0].thinkingLevel, 'high');
+  await edit(thinking, 'f-thinking-level', '');
+  assert.equal((await savePage(thinking)).providers[0].thinkingLevel, undefined);
+  const reloaded = await openOptions();
+  assert.equal(await reloaded.eval('document.querySelector("#f-thinking-level").value'), '');
+  console.log('Resetting the thinking level removes the explicit value after reload.');
+
+  await saveDirect(page, settings);
+  const delayed = await openOptions(2);
+  await saveDirect(page, { ...settings, selectionTranslate: 'off' });
+  await edit(delayed, 'draft-target', 'Submitted');
+  await delayed.eval(`(() => {
+    const original = chrome.runtime.sendMessage.bind(chrome.runtime);
+    chrome.runtime.sendMessage = (message, callback) => {
+      if (message.type !== 'save-settings') return original(message, callback);
+      chrome.runtime.sendMessage = original;
+      original(message, response => { window.releaseSave = () => callback(response) });
+    };
+    document.querySelector('#save').click();
+  })()`);
+  await until('real save completed but response held', () => delayed.eval('!!window.releaseSave'));
+  await edit(delayed, 'draft-target', 'Typed later');
+  await edit(delayed, 'f-name', 'Later rename');
+  assert.equal((await stored(delayed)).draftTargetLanguage, 'Submitted');
+  await delayed.eval('window.releaseSave()');
+  await until('first save acknowledged', () => delayed.eval('!document.querySelector("#save").disabled'));
+  assert.deepEqual(await delayed.eval(`['draft-target','f-name','save-hint'].map(id => {
+    const el = document.getElementById(id); return el.value ?? el.textContent;
+  })`), ['Typed later', 'Later rename', '有未保存的更改']);
+  const savedLater = await savePage(delayed);
+  assert.equal(savedLater.draftTargetLanguage, 'Typed later');
+  assert.equal(savedLater.providers[0].name, 'Later rename');
+  assert.equal(savedLater.selectionTranslate, 'off');
+  console.log('Late save response preserves live edits, dirty state and the next save.');
+
+  await saveDirect(page, settings);
+  const fallback = await openOptions(2);
+  await edit(fallback, 'failover-select', 'b');
+  await fallback.eval('document.querySelector("#add-provider").click(); document.querySelector("#add-custom").click()');
+  const candidates = await fallback.eval(`(() => {
+    const select = document.querySelector('#failover-select');
+    return { selected: select.value, ids: Array.from(select.options, o => o.value) };
+  })()`);
+  assert.equal(candidates.ids.length, 3);
+  assert.equal(candidates.selected, 'b');
+  await edit(fallback, 'f-baseurl', 'http://127.0.0.1:1/fallback');
+  await edit(fallback, 'failover-select', candidates.ids[2]);
+  await fallback.eval('document.querySelector("#failover-add").click()');
+  assert.equal((await stored(fallback)).providers.length, 2);
+  const chained = await savePage(fallback);
+  assert.deepEqual(chained.failoverChain, [chained.providers[2].id]);
+  assert.equal(chained.providers[2].id, candidates.ids[2]);
+  console.log('Draft providers are immediately available for failover without losing the prior selection.');
+
   await saveDirect(page, settings);
   await page.send('Page.navigate', { url: optionsUrl + '?baseline=' + Date.now() });
   await until('baseline provider list', () => page.eval('document.querySelectorAll(".provider-row").length >= 2'));
@@ -92,14 +331,21 @@ try {
   // Record calls while importing malformed files. None may reach save-settings.
   await page.eval(`(() => {
     window.__ppCalls = [];
-    window.__ppConfirm = false;
-    window.confirm = () => window.__ppConfirm;
+    window.__ppConfirm = true;
+    window.__ppPrompts = [];
+    window.confirm = text => { window.__ppPrompts.push(text); return window.__ppConfirm };
     window.__ppOriginalSend = chrome.runtime.sendMessage.bind(chrome.runtime);
     chrome.runtime.sendMessage = (message, callback) => {
       window.__ppCalls.push(message);
       return window.__ppOriginalSend(message, callback);
     };
   })()`);
+  const resetAction = async () => {
+    await clearToast(page);
+    await page.eval('window.__ppCalls = []; window.__ppPrompts = []');
+  };
+  const requests = () => page.eval('window.__ppCalls.map(message => message.type)');
+  const prompts = () => page.eval('window.__ppPrompts');
   const beforeInvalid = await stored(page);
   const invalid = [
     {},
@@ -111,18 +357,28 @@ try {
     { providers: [{ id: 'empty', type: 'custom-http', baseUrl: '' }] },
   ];
   for (const value of invalid) {
-    await page.eval('window.__ppCalls = []');
+    await resetAction();
     await setFile(page, value);
-    const calls = await page.eval('window.__ppCalls.map((message) => message.type)');
-    assert.equal(calls.includes('save-settings'), false, `invalid import wrote settings: ${JSON.stringify(value)}`);
+    assert.deepEqual(await prompts(), [], 'invalid import asked for confirmation');
+    assert.deepEqual(await requests(), [], 'invalid import attempted a write');
+    assert.deepEqual(await readToast(page, 'format error'), { error: true, text: '导入失败：文件格式无效或缺少必要配置' });
     assert.deepEqual(await stored(page), beforeInvalid);
   }
 
   const imported = { ...settings, defaultTargetLanguage: 'Deutsch', providers: [provider('x', 'Imported')] };
+  await resetAction();
+  await page.eval('window.__ppConfirm = false');
   await setFile(page, imported);
-  assert.deepEqual(await stored(page).then((value) => value.defaultTargetLanguage), 'French');
+  const cancelled = await prompts();
+  assert.equal(cancelled.length, 1);
+  assert.match(cancelled[0], /导入将覆盖当前全部设置/);
+  assert.deepEqual(await requests(), []);
+  assert.deepEqual(await stored(page), beforeInvalid);
+  await resetAction();
   await page.eval('window.__ppConfirm = true');
   await setFile(page, imported);
+  assert.deepEqual(await prompts(), cancelled);
+  assert.equal((await requests()).filter(type => type === 'save-settings').length, 1);
   await until('confirmed import', async () => (await stored(page)).defaultTargetLanguage === 'Deutsch');
   assert.equal((await stored(page)).providers[0].id, 'x');
 
@@ -148,19 +404,31 @@ try {
     };
   })()`);
   await page.eval('window.__ppMode = "save-failure"');
+  await resetAction();
   await setFile(page, { ...imported, defaultTargetLanguage: 'Italiano' });
+  assert.deepEqual(await requests(), ['save-settings']);
+  assert.deepEqual(await readToast(page, 'import write failure'), { error: true, text: '导入失败：fixture save failure' });
   assert.equal((await stored(page)).defaultTargetLanguage, 'Deutsch');
-  assert.match(await page.eval('document.querySelector("#toast").textContent'), /导入失败/);
+  await edit(page, 'default-target', 'Italiano');
+  await resetAction();
+  await page.eval('document.querySelector("#save").click()');
+  assert.deepEqual(await readToast(page, 'save failure'), { error: true, text: '保存失败：fixture save failure' });
+  assert.deepEqual(await requests(), ['save-settings']);
+  assert.equal((await stored(page)).defaultTargetLanguage, 'Deutsch');
 
-  await page.eval('window.__ppConfirm = true; window.__ppMode = "clear-failure"');
-  for (const id of ['clear-cache', 'tm-clear', 'feedback-clear', 'clear-log']) {
-    await page.eval(`document.querySelector('#${id}').click()`);
-    await sleep(120);
-    assert.match(await page.eval('document.querySelector("#toast").textContent'), /失败/);
+  await page.eval('window.__ppConfirm = true');
+  for (const [id, type, text, mode = 'clear-failure'] of [
+    ['clear-cache', 'clear-cache', '缓存清空失败，请重试'],
+    ['tm-clear', 'tm-clear', '句子记忆清空失败，请重试'],
+    ['feedback-clear', 'clear-feedback-log', '反馈日志清空失败，请重试'],
+    ['clear-log', 'clear-error-log', '错误日志清空失败，请重试'],
+    ['clear-cache', 'clear-cache', '缓存清空失败：fixture transport failure', 'throw-clear'],
+  ]) {
+    await resetAction();
+    await page.eval(`window.__ppMode = "${mode}"; document.querySelector('#${id}').click()`);
+    assert.deepEqual(await requests(), [type], 'incorrect clear operation: ' + id);
+    assert.deepEqual(await readToast(page, id + ' failure'), { error: true, text });
   }
-  await page.eval('window.__ppMode = "throw-clear"; document.querySelector("#clear-cache").click()');
-  await sleep(120);
-  assert.match(await page.eval('document.querySelector("#toast").textContent'), /失败/);
   console.log('Options invalid import, cancel, write failure and clear failure checks passed.');
 
   // Stale Options draft and Popup write: only the changed Options field wins.

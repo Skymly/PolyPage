@@ -1,10 +1,11 @@
 /**
  * Schema v4 migration tests (spec 4.0 §9.3, §12.1):
- *  - v3 -> v4 migration only adds defaults and never clears existing fields;
- *  - v4 settings remain readable by 3.0-style normalization (unknown fields
- *    ignored) — the same backwards-compat guarantee 3.0 gave 2.0.
+ *  - v3 -> current migration preserves existing settings;
+ *  - a simulated v3 reader checks a frozen v4 sample.
+ * For historical implementations use scripts/check-settings-history.mjs.
  */
 import { describe, expect, it } from 'vitest';
+import historicalV4 from './fixtures/settings-v4.json';
 import { BUILTIN_SITE_RULES } from '../src/shared/constants';
 import type { Settings } from '../src/shared/types';
 import { clamp } from '../src/shared/utils';
@@ -161,8 +162,7 @@ describe('v3 -> v4 migration', () => {
 });
 
 /**
- * Copy of the 3.0 normalizeSettings contract (schema v3 output, unknown
- * fields ignored). Proves a 3.0 build can safely read a v4 document.
+ * Simulated v3 reader for unit tests.
  */
 function legacy30NormalizePdfViewer(raw: unknown): Record<string, unknown> {
   const d = {
@@ -285,9 +285,12 @@ function legacy30Normalize(raw: unknown): Record<string, unknown> {
   };
 }
 
-describe('v4 -> v3 read compatibility', () => {
+describe('frozen v4 sample with a simulated v3 reader', () => {
   it('3.0-style normalization reads a v4 document without losing v3 fields', () => {
-    const v4Doc = normalizeSettings(v3Settings);
+    const v4Doc = structuredClone(historicalV4);
+    expect(v4Doc.schemaVersion).toBe(4);
+    expect(v4Doc.pdfViewer.scannedPageOcr).toBe(true);
+    expect(v4Doc.asr.enabled).toBe(true);
     const legacy = legacy30Normalize(v4Doc) as unknown as Settings & Record<string, unknown>;
     expect(legacy.schemaVersion).toBe(3);
     expect(legacy.defaultDisplayMode).toBe('inline');

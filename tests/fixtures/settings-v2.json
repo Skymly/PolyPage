@@ -1,0 +1,73 @@
+{
+  "schemaVersion": 2,
+  "activeProviderId": "my-openai",
+  "providers": [
+    {
+      "id": "my-openai",
+      "name": "My LLM",
+      "type": "openai-compatible",
+      "baseUrl": "https://api.openai.com/v1",
+      "apiKey": "sk-test-123",
+      "model": "gpt-4o-mini",
+      "sourceLanguage": "English",
+      "targetLanguage": "简体中文",
+      "timeoutMs": 30000,
+      "maxBatchItems": 8,
+      "maxBatchChars": 5000,
+      "systemPrompt": "translate",
+      "userPromptTemplate": "{{text}}",
+      "temperature": 0.3,
+      "maxTokens": 2048,
+      "headers": {
+        "X-Extra": "1"
+      },
+      "enabled": true
+    }
+  ],
+  "defaultDisplayMode": "translated",
+  "autoTranslate": true,
+  "blacklist": [
+    "bank.example.com"
+  ],
+  "defaultSourceLanguage": "English",
+  "defaultTargetLanguage": "日本語",
+  "cacheEnabled": false,
+  "minTextLength": 9,
+  "glossary": [
+    {
+      "source": "a",
+      "target": "b"
+    }
+  ],
+  "glossaryVersion": 3,
+  "siteRules": [
+    {
+      "id": "builtin-wikipedia",
+      "match": [
+        "*.wikipedia.org"
+      ],
+      "minTextLength": 8,
+      "enabled": true
+    },
+    {
+      "id": "builtin-github",
+      "match": [
+        "github.com",
+        "*.github.com"
+      ],
+      "excludeSelectors": [
+        ".blob-code-inner",
+        ".js-file-line",
+        "pre",
+        "code"
+      ],
+      "enabled": true
+    }
+  ],
+  "failoverChain": [
+    "my-openai"
+  ],
+  "selectionTranslate": "always",
+  "inlineBudget": 300,
+  "viewportBudget": 500
+}

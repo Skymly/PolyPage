@@ -233,6 +233,50 @@ describe('applyFullSettingsSave (M-40)', () => {
     expect(next.defaultTargetLanguage).toBe('Français');
     expect(next.selectionTranslate).toBe('off');
   });
+
+  it('merges concurrent additions and prunes removed ids from active, global and gateway fallbacks', () => {
+    const base = defaultSettings();
+    const original = base.providers[0];
+    base.providers.push({ ...original, id: 'deleted' });
+    base.failoverChain = ['deleted'];
+    const incoming = structuredClone(base);
+    incoming.providers.splice(1, 1, { ...original, id: 'local' });
+    incoming.failoverChain = [];
+    const current = structuredClone(base);
+    current.activeProviderId = 'deleted';
+    current.providers.push({ ...original, type: 'native-host', id: 'remote', fallbackProviderId: 'deleted' });
+    current.failoverChain.push('remote');
+    const next = mergeSettingsDraft(incoming, base, current);
+    expect(next.providers.map(p => p.id)).toEqual([original.id, 'remote', 'local']);
+    expect(next.providers[1].fallbackProviderId).toBe('');
+    expect(next.activeProviderId).toBe(original.id);
+    expect(next.failoverChain).toEqual(['remote']);
+  });
+
+  it('deletes a reset optional field without undoing independent changes', () => {
+    const base = defaultSettings();
+    base.providers[0].thinkingLevel = 'high';
+    const incoming = structuredClone(base);
+    delete incoming.providers[0].thinkingLevel;
+    const current = structuredClone(base);
+    current.providers[0].timeoutMs = 5000;
+    const [provider] = mergeSettingsDraft(incoming, base, current).providers;
+    expect(provider).not.toHaveProperty('thinkingLevel');
+    expect(provider.timeoutMs).toBe(5000);
+  });
+
+  it('refuses another credential change racing a confirmed connection overwrite', () => {
+    const base = defaultSettings();
+    const incoming = structuredClone(base);
+    incoming.providers[0].baseUrl = 'http://127.0.0.1:1/other';
+    const current = structuredClone(base);
+    current.providers[0].headers = { Authorization: 'new' };
+    expect(() => mergeSettingsDraft(incoming, base, current)).toThrow(/连接配置.*冲突/);
+    const retry = mergeSettingsDraft(incoming, base, current, () => true);
+    const raced = structuredClone(current);
+    raced.providers[0].apiKey = 'newest';
+    expect(() => mergeSettingsDraft(retry, current, raced)).toThrow(/连接配置.*冲突/);
+  });
 });
 
 describe('built-in site rules (M-64)', () => {

@@ -1,10 +1,11 @@
 /**
  * Schema v5 migration tests (spec 4.1 §9.3, §12.1):
- *  - v4 -> v5 migration only adds defaults and never clears existing fields;
- *  - v5 settings remain readable by 4.0-style normalization (unknown fields
- *    ignored) — the same backwards-compat guarantee 4.0 gave 3.0.
+ *  - v4 -> current migration preserves existing settings;
+ *  - a simulated v4 reader checks a frozen v5 sample.
+ * For historical implementations use scripts/check-settings-history.mjs.
  */
 import { describe, expect, it } from 'vitest';
+import historicalV5 from './fixtures/settings-v5.json';
 import { clamp } from '../src/shared/utils';
 import { normalizeSettings } from '../src/storage/settings';
 
@@ -152,9 +153,14 @@ function legacy40Normalize(raw: unknown): Record<string, unknown> {
   };
 }
 
-describe('v5 -> v4 read compatibility', () => {
+describe('frozen v5 sample with a simulated v4 reader', () => {
   it('4.0-style normalization reads a v5 document without losing v4 fields', () => {
-    const v5Doc = normalizeSettings(v4Settings);
+    const v5Doc = structuredClone(historicalV5);
+    expect(v5Doc.schemaVersion).toBe(5);
+    expect(v5Doc.asr.streaming).toBe(true);
+    expect(v5Doc.ocrPacks.extraLangs).toEqual(['fra']);
+    expect(v5Doc.imageOverlay.enabled).toBe(true);
+    expect(v5Doc.pdfViewer.layoutPreset).toBe('columns');
     const legacy = legacy40Normalize(v5Doc);
     expect(legacy.schemaVersion).toBe(4);
     expect(legacy.defaultDisplayMode).toBe('inline');

@@ -134,15 +134,34 @@ function sameValue(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
+export const CONNECTION_CONFLICT = '服务连接配置与另一页面的更改冲突，未保存';
+const connectionKeys: readonly (keyof ProviderConfig)[] = [
+  'type', 'baseUrl', 'apiKey', 'headers', 'method', 'bodyTemplate', 'apiKeyPlacement', 'apiKeyParamName',
+  'hostName', 'backend', 'region',
+];
+
+function sameConnection(a: ProviderConfig, b: ProviderConfig): boolean {
+  return connectionKeys.every(key => sameValue(a[key], b[key]));
+}
+
 /**
  * Merge a stale Options draft by applying only fields changed since its load.
  * Popup/background writes made while the page was open remain intact.
  */
-export function mergeSettingsDraft(incoming: Settings, base: Settings, current: Settings): Settings {
+export function mergeSettingsDraft(
+  incoming: Settings,
+  base: Settings,
+  current: Settings,
+  confirmConflict?: (provider: ProviderConfig) => boolean,
+): Settings {
   const next: Settings = { ...current };
+  const incomingIds = new Set(incoming.providers.map(provider => provider.id));
   const keys = Object.keys(incoming) as Array<keyof Settings>;
   for (const key of keys) {
     if (key === 'providers' || key === 'ocrPacks' || key === 'schemaVersion') continue;
+    // Removing a provider also removes it from the draft chain. Prune the
+    // latest chain below unless the user actually edited its order/membership.
+    if (key === 'failoverChain' && sameValue(incoming.failoverChain, base.failoverChain.filter(id => incomingIds.has(id)))) continue;
     if (!sameValue(incoming[key], base[key])) {
       if (key === 'imageTranslate') {
         next.imageTranslate = { ...incoming.imageTranslate,
@@ -153,25 +172,47 @@ export function mergeSettingsDraft(incoming: Settings, base: Settings, current: 
     }
   }
 
-  const sameProviderIds =
-    incoming.providers.length === base.providers.length &&
-    incoming.providers.every((provider, index) => provider.id === base.providers[index]?.id);
-  if (!sameProviderIds) {
-    if (!sameValue(incoming.providers, base.providers)) next.providers = incoming.providers;
-    return next;
+  const byId = new Map(current.providers.map(provider => [provider.id, provider]));
+  const baseById = new Map(base.providers.map(provider => [provider.id, provider]));
+  for (const id of baseById.keys()) {
+    if (!incomingIds.has(id)) byId.delete(id);
   }
-  const currentById = new Map(current.providers.map((provider) => [provider.id, provider]));
-  next.providers = incoming.providers.map((incomingProvider, index) => {
-    const baseProvider = base.providers[index];
-    const currentProvider = currentById.get(incomingProvider.id);
-    if (!baseProvider || !currentProvider) return incomingProvider;
+  for (const incomingProvider of incoming.providers) {
+    const { id } = incomingProvider;
+    const baseProvider = baseById.get(id);
+    const currentProvider = byId.get(id);
+    if (sameValue(incomingProvider, baseProvider)) continue;
+    if (!baseProvider) {
+      if (currentProvider) throw new Error('服务 ID 已存在，请刷新后重试');
+      byId.set(id, incomingProvider);
+      continue;
+    }
+    if (!currentProvider) throw new Error('该服务已被另一页面删除，请刷新后重试');
     const merged = { ...currentProvider };
-    for (const key of Object.keys(incomingProvider) as Array<keyof ProviderConfig>) {
-      if (!sameValue(incomingProvider[key], baseProvider[key])) merged[key] = incomingProvider[key] as never;
+    if (!sameConnection(incomingProvider, baseProvider)) {
+      if (!sameConnection(currentProvider, baseProvider) && !sameConnection(incomingProvider, currentProvider) &&
+          !confirmConflict?.(incomingProvider)) throw new Error(CONNECTION_CONFLICT);
+      // Take the entire connection, including values the user left untouched.
+      for (const key of connectionKeys) merged[key] = incomingProvider[key] as never;
+    }
+    const fields = Object.keys({ ...baseProvider, ...incomingProvider }) as Array<keyof ProviderConfig>;
+    for (const key of fields) {
+      if (connectionKeys.includes(key) || sameValue(incomingProvider[key], baseProvider[key])) continue;
+      if (key in incomingProvider) merged[key] = incomingProvider[key] as never;
+      else delete merged[key];
     }
     // Type changes must discard fields that belonged to the previous connection.
-    return normalizeProvider(merged) ?? incomingProvider;
-  });
+    byId.set(id, normalizeProvider(merged) ?? incomingProvider);
+  }
+  if (!byId.size) throw new Error('服务列表已变更，请刷新后重试');
+  next.providers = Array.from(byId.values(), provider =>
+    provider.fallbackProviderId && !byId.has(provider.fallbackProviderId)
+      ? { ...provider, fallbackProviderId: '' }
+      : provider);
+  if (!byId.has(next.activeProviderId)) {
+    next.activeProviderId = byId.has(current.activeProviderId) ? current.activeProviderId : next.providers[0].id;
+  }
+  next.failoverChain = next.failoverChain.filter(id => byId.has(id));
   return next;
 }
 

@@ -407,12 +407,12 @@
                 <input id="r-match" type="text" placeholder="example.com, *.example.com" />
               </div>
               <div class="field">
-                <label>仅翻译这些选择器内（逗号分隔，可空）</label>
-                <input id="r-include" type="text" placeholder="article .content" />
+                <label for="r-include">仅翻译这些选择器内（每行一条，可空）</label>
+                <textarea id="r-include" rows="2" placeholder="article .content"></textarea>
               </div>
               <div class="field">
-                <label>排除这些选择器（逗号分隔，可空）</label>
-                <input id="r-exclude" type="text" placeholder=".ad, .comments" />
+                <label for="r-exclude">排除这些选择器（每行一条，可空）</label>
+                <textarea id="r-exclude" rows="2" placeholder=".ad&#10;.comments"></textarea>
               </div>
               <div class="field">
                 <label>最短文本长度（可空）</label>
@@ -422,6 +422,7 @@
                 <label>该站点默认显示模式</label>
                 <select id="r-mode">
                   <option value="">（跟随全局）</option>
+                  <option value="original">仅原文</option>
                   <option value="bilingual">双语对照</option>
                   <option value="inline">段内对照</option>
                   <option value="translated">译文模式</option>

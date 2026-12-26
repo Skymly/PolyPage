@@ -12,16 +12,27 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const seed = JSON.parse(readFileSync(path.join(root, 'tests/fixtures/settings-v5.json'), 'utf8'));
 const serialize = data => JSON.parse(JSON.stringify(data));
 
-export function checkFields(settings) {
-  assert.equal(settings.activeProviderId, seed.activeProviderId);
-  assert.equal(settings.providers.length, seed.providers.length);
-  for (const [field, expected] of Object.entries(seed.providers[0])) {
-    assert.deepEqual(settings.providers[0][field], expected, `Changed provider.${field}`);
+// Compare every field present in the v5 seed, allowing later schema additions.
+function checkSeed(actual, expected, field) {
+  if (Array.isArray(expected)) {
+    assert.ok(Array.isArray(actual), `Changed ${field}`);
+    assert.equal(actual.length, expected.length, `Changed ${field}.length`);
+    expected.forEach((item, index) => checkSeed(actual[index], item, `${field}[${index}]`));
+  } else if (expected && typeof expected === 'object') {
+    assert.ok(actual && typeof actual === 'object' && !Array.isArray(actual), `Changed ${field}`);
+    for (const [name, value] of Object.entries(expected)) checkSeed(actual[name], value, `${field}.${name}`);
+  } else {
+    assert.deepEqual(actual, expected, `Changed ${field}`);
   }
-  for (const key of ['ocrPacks', 'imageOverlay', 'asr', 'pdfViewer', 'translationMemory', 'imageTranslate']) {
-    for (const [field, expected] of Object.entries(seed[key])) {
-      assert.deepEqual(settings[key][field], expected, `Changed ${key}.${field}`);
-    }
+}
+
+export function checkFields(settings) {
+  for (const [name, expected] of Object.entries(seed)) {
+    if (name === 'schemaVersion') continue;
+    const value = name === 'siteRules'
+      ? settings.siteRules?.filter(rule => !rule.id.startsWith('builtin-'))
+      : settings[name];
+    checkSeed(value, expected, name);
   }
 }
 
@@ -40,6 +51,12 @@ export function checkDowngrade(upgrade, oldRead) {
     checkFields(restored);
   }
   roundTrip(migrated);
+  for (const key of ['blacklist', 'glossary', 'siteRules']) {
+    assert.ok(seed[key].length, `Empty fixture for ${key}`);
+    const broken = serialize(migrated);
+    broken[key] = [];
+    assert.throws(() => roundTrip(broken), new RegExp(`Changed ${key}`), `Lost ${key} went undetected`);
+  }
   for (const key of ['providers', 'ocrPacks', 'imageOverlay', 'asr', 'pdfViewer']) {
     const broken = serialize(migrated);
     delete broken[key];
@@ -67,5 +84,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   assert.match(manifest.version, /^4\.1\.\d+$/, 'Wrong extension version');
   const [upgrade, oldRead] = await Promise.all([readNormalizer(root), readNormalizer(dir)]);
   checkDowngrade(upgrade, oldRead);
-  console.log('PolyPage', manifest.version, 'read the serialized v6 document; five corruption controls failed as expected.');
+  console.log('PolyPage', manifest.version, 'read the serialized v6 document; eight corruption controls failed as expected.');
 }

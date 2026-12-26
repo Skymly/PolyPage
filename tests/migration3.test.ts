@@ -1,10 +1,11 @@
 /**
  * Schema v3 migration tests (spec 3.0 §9.3, §12.1):
- *  - v2 -> v3 migration only adds defaults and never clears existing fields;
- *  - v3 settings remain readable by 2.0-style normalization (unknown fields
- *    ignored) — the same backwards-compat guarantee 2.0 gave 1.0.
+ *  - v2 -> current migration preserves existing settings;
+ *  - a simulated v2 reader checks a frozen v3 sample.
+ * For historical implementations use scripts/check-settings-history.mjs.
  */
 import { describe, expect, it } from 'vitest';
+import historicalV3 from './fixtures/settings-v3.json';
 import { BUILTIN_SITE_RULES } from '../src/shared/constants';
 import type { Settings } from '../src/shared/types';
 import { clamp } from '../src/shared/utils';
@@ -136,8 +137,7 @@ describe('v2 -> v3 migration', () => {
 });
 
 /**
- * Copy of the 2.0 normalizeSettings contract (schema v2 output, unknown
- * fields ignored). Proves a 2.0 build can safely read a v3 document.
+ * Simulated v2 reader for unit tests.
  */
 function legacy20Normalize(raw: unknown): Record<string, unknown> {
   const defaults = {
@@ -199,12 +199,12 @@ function legacy20Normalize(raw: unknown): Record<string, unknown> {
   };
 }
 
-describe('v3 -> v2 read compatibility', () => {
+describe('frozen v3 sample with a simulated v2 reader', () => {
   it('2.0-style normalization reads a v3 document without losing v2 fields', () => {
-    const v3Doc = normalizeSettings(v2Settings);
-    // Make the document carry every 3.0 addition.
-    v3Doc.pdfViewer.maxConcurrentPages = 5;
-    v3Doc.imageTranslate.trigger = 'contextMenu';
+    const v3Doc = structuredClone(historicalV3);
+    expect(v3Doc.schemaVersion).toBe(3);
+    expect(v3Doc.pdfViewer.maxConcurrentPages).toBe(5);
+    expect(v3Doc.imageTranslate.trigger).toBe('contextMenu');
     const legacy = legacy20Normalize(v3Doc) as unknown as Settings & Record<string, unknown>;
     expect(legacy.schemaVersion).toBe(2);
     expect(legacy.defaultDisplayMode).toBe('inline');

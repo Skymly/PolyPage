@@ -35,7 +35,7 @@ import {
   presetToProvider,
   providerModelMigrationHint,
 } from '../providers/presets';
-import { normalizeSettings, redactSettings, validateImportedSettings } from '../storage/settings';
+import { CONNECTION_CONFLICT, mergeSettingsDraft, normalizeSettings, redactSettings, validateImportedSettings } from '../storage/settings';
 import { ensureSelectOption } from './providerTypeSelect';
 import { setupOpenCodeGoQuota } from './opencodeGoQuotaDom';
 import { setupProviderModelEditor } from './providerModelEditor';
@@ -57,6 +57,7 @@ let loadedSettings: Settings | null = null;
 let selectedId: string | null = null;
 let savedActiveProviderId: string | null = null;
 let settingsSaving = false;
+let editRevision = 0;
 let editingRuleId: string | null = null;
 let logFilterProvider = '';
 let renderProviderModels = () => {};
@@ -76,6 +77,7 @@ function toast(message: string, isError = false): void {
 }
 
 function markDirty(): void {
+  editRevision++;
   $<HTMLElement>('save-hint').textContent = '有未保存的更改';
 }
 function clearDirty(): void {
@@ -547,6 +549,7 @@ function appendProviderDraft(settings: Settings, provider: ProviderConfig, focus
   markDirty();
   renderProviderList();
   renderEditor();
+  renderFailover();
   $(focusTarget).focus();
 }
 
@@ -863,6 +866,7 @@ function renderFailover(): void {
   });
 
   const select = $<HTMLSelectElement>('failover-select');
+  const previous = select.value;
   select.textContent = '';
   for (const p of draft.providers) {
     const opt = document.createElement('option');
@@ -870,6 +874,7 @@ function renderFailover(): void {
     opt.textContent = p.name;
     select.appendChild(opt);
   }
+  if (draft.providers.some(p => p.id === previous)) select.value = previous;
 }
 
 function addToFailover(): void {
@@ -1066,8 +1071,8 @@ function openRuleEditor(ruleId: string | null): void {
   const rule = ruleId ? draft.siteRules.find((r) => r.id === ruleId) : null;
   $<HTMLElement>('rule-editor-title').textContent = rule ? '编辑规则' : '新增规则';
   $<HTMLInputElement>('r-match').value = rule?.match.join(', ') ?? '';
-  $<HTMLInputElement>('r-include').value = (rule?.includeSelectors ?? []).join(', ');
-  $<HTMLInputElement>('r-exclude').value = (rule?.excludeSelectors ?? []).join(', ');
+  $<HTMLTextAreaElement>('r-include').value = (rule?.includeSelectors ?? []).join('\n');
+  $<HTMLTextAreaElement>('r-exclude').value = (rule?.excludeSelectors ?? []).join('\n');
   $<HTMLInputElement>('r-minlen').value = rule?.minTextLength !== undefined ? String(rule.minTextLength) : '';
   $<HTMLSelectElement>('r-mode').value = rule?.defaultMode ?? '';
   $<HTMLSelectElement>('r-viewport').value = rule?.viewportOnly === undefined ? '' : String(rule.viewportOnly);
@@ -1076,7 +1081,7 @@ function openRuleEditor(ruleId: string | null): void {
   $<HTMLDivElement>('rule-editor').classList.remove('hidden');
 }
 
-function buildRuleFromEditor(): SiteRule | null {
+function buildRuleFromEditor(): SiteRule | string {
   const match = $<HTMLInputElement>('r-match')
     .value.split(',')
     .map((s) => s.trim())
@@ -1089,12 +1094,22 @@ function buildRuleFromEditor(): SiteRule | null {
         match,
         enabled: $<HTMLInputElement>('r-enabled').checked,
       };
-  const include = $<HTMLInputElement>('r-include').value.split(',').map((s) => s.trim()).filter(Boolean);
-  if (include.length > 0) raw.includeSelectors = include;
-  else delete raw.includeSelectors;
-  const exclude = $<HTMLInputElement>('r-exclude').value.split(',').map((s) => s.trim()).filter(Boolean);
-  if (exclude.length > 0) raw.excludeSelectors = exclude;
-  else delete raw.excludeSelectors;
+  for (const [id, key, label] of [
+    ['r-include', 'includeSelectors', '包含'],
+    ['r-exclude', 'excludeSelectors', '排除'],
+  ] as const) {
+    const field = $<HTMLTextAreaElement>(id);
+    // Preserve original array boundaries (including multiline selectors) when untouched.
+    if (field.value === (previous?.[key] ?? []).join('\n').replace(/\r\n?/g, '\n')) continue;
+    const selectors = field.value.split('\n').map(line => line.trim()).filter(Boolean);
+    try {
+      for (const selector of selectors) field.matches(selector);
+    } catch {
+      return `${label}选择器无效，请检查 CSS 语法`;
+    }
+    if (selectors.length) raw[key] = selectors;
+    else delete raw[key];
+  }
   const minLen = $<HTMLInputElement>('r-minlen').value;
   if (minLen.trim() !== '') raw.minTextLength = num(minLen, 6);
   else delete raw.minTextLength;
@@ -1104,21 +1119,21 @@ function buildRuleFromEditor(): SiteRule | null {
   const viewport = $<HTMLSelectElement>('r-viewport').value;
   if (viewport !== '') raw.viewportOnly = viewport === 'true';
   else delete raw.viewportOnly;
-  return normalizeSiteRule(raw, raw.id as string);
+  return normalizeSiteRule(raw, raw.id as string) ?? '匹配域名不能为空';
 }
 
 function updateRulePreview(): void {
   const rule = buildRuleFromEditor();
-  $<HTMLPreElement>('rule-json').textContent = rule
-    ? JSON.stringify(rule, null, 2)
-    : '（无效：match 域名不能为空）';
+  $<HTMLPreElement>('rule-json').textContent = typeof rule === 'string'
+    ? `（无效：${rule}）`
+    : JSON.stringify(rule, null, 2);
 }
 
 function saveRuleFromEditor(): void {
   if (!draft) return;
   const rule = buildRuleFromEditor();
-  if (!rule) {
-    toast('规则无效：match 域名不能为空', true);
+  if (typeof rule === 'string') {
+    toast(`规则无效：${rule}`, true);
     return;
   }
   const index = draft.siteRules.findIndex((r) => r.id === rule.id);
@@ -1344,6 +1359,8 @@ async function persist(useSelected = false): Promise<boolean> {
   const provider = useSelected ? selectedProvider() : null;
   const activate = !!provider && shouldUseSelectedProvider(provider);
   if (provider && (activate || provider.enabled) && !validateProviderConnection(provider)) return false;
+  const submittedRevision = editRevision;
+  const submittedForm = activate ? cloneSettings(normalized) : normalized;
   if (provider && activate) {
     normalized.activeProviderId = provider.id;
     const current = normalized.providers.find((item) => item.id === provider.id);
@@ -1353,16 +1370,35 @@ async function persist(useSelected = false): Promise<boolean> {
   $<HTMLButtonElement>('save').disabled = true;
   renderProviderActions();
   try {
-    const res = await sendRuntime({
+    let res = await sendRuntime({
       type: 'save-settings',
       settings: normalized,
       ...(loadedSettings ? { baseSettings: loadedSettings } : {}),
     });
+    if (res?.error === CONNECTION_CONFLICT && loadedSettings) {
+      const latest = await sendRuntime({ type: 'get-full-settings' });
+      if (!latest?.settings) throw new Error(CONNECTION_CONFLICT);
+      const current = normalizeSettings(latest.settings);
+      const confirmed = mergeSettingsDraft(normalized, loadedSettings, current, item =>
+        window.confirm(`另一页面也修改了「${item.name}」的连接配置。\n确定要使用本页的整组服务类型、地址、API Key、认证方式和请求头覆盖它吗？取消将保留另一页面的设置，本页草稿不变。`));
+      // The background checks this new base again in its storage queue.
+      res = await sendRuntime({ type: 'save-settings', settings: confirmed, baseSettings: current });
+    }
     if (!res?.ok) {
       toast(`保存失败：${res?.error ?? '未知错误'}`, true);
       return false;
     }
-    draft = res.settings ? normalizeSettings(res.settings) : normalized;
+    const saved = res.settings ? normalizeSettings(res.settings) : normalized;
+    if (editRevision !== submittedRevision) {
+      // Keep even incomplete edits (e.g. half-written JSON) in their controls.
+      // The next save compares against the form the user actually submitted,
+      // so unseen changes merged by the background do not look like edits.
+      loadedSettings = submittedForm;
+      savedActiveProviderId = saved.activeProviderId;
+      toast('已保存提交时的设置，后续更改尚未保存');
+      return true;
+    }
+    draft = saved;
     loadedSettings = cloneSettings(draft);
   } catch (e) {
     toast(`保存失败：${e instanceof Error ? e.message : String(e)}`, true);
@@ -1724,6 +1760,7 @@ async function init(): Promise<void> {
 
   // Any field edit marks the draft dirty.
   document.querySelector('.content')?.addEventListener('input', markDirty);
+  document.querySelector('.content')?.addEventListener('change', markDirty);
   $('f-baseurl').addEventListener('input', refreshEndpointHints);
   $('f-apikey').addEventListener('input', refreshEndpointHints);
   $('f-model').addEventListener('input', () => refreshModelMigrationHint());

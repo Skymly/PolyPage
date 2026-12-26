@@ -1,11 +1,11 @@
 /**
  * Settings schema migration tests (spec 2.0 §9.3, 3.0 §9.3, §12.1):
- *  - v1 -> v3 migration adds defaults without clearing existing fields;
- *  - v2 settings remain readable by 1.0-style normalization (unknown fields
- *    are ignored), which is the backwards-compat guarantee of §9.3 item 3.
- *  - v3 -> v2 read compatibility lives in tests/migration3.test.ts.
+ *  - v1 -> current migration preserves existing settings;
+ *  - a simulated v1 reader checks a frozen v2 sample.
+ * For historical implementations use scripts/check-settings-history.mjs.
  */
 import { describe, expect, it } from 'vitest';
+import historicalV2 from './fixtures/settings-v2.json';
 import { BUILTIN_SITE_RULES, DEFAULT_IMAGE_MAX_EDGE_PX, DEFAULT_INLINE_BUDGET, DEFAULT_VIEWPORT_BUDGET } from '../src/shared/constants';
 import type { Settings } from '../src/shared/types';
 import { clamp } from '../src/shared/utils';
@@ -115,8 +115,7 @@ describe('v1 -> v3 migration', () => {
 });
 
 /**
- * Copy of the 1.0 normalizeSettings behavior (schema v1 output, unknown
- * fields ignored). Used to prove a 1.0 build can safely read v2 documents.
+ * Simulated v1 reader for unit tests.
  */
 function legacy10Normalize(raw: unknown): Record<string, unknown> {
   const defaults = {
@@ -155,12 +154,13 @@ function legacy10Normalize(raw: unknown): Record<string, unknown> {
   };
 }
 
-describe('v2 -> v1 read compatibility', () => {
+describe('frozen v2 sample with a simulated v1 reader', () => {
   it('1.0-style normalization reads a v2 document without losing v1 fields', () => {
-    const v2Doc = normalizeSettings(v1Settings);
-    v2Doc.glossary = [{ source: 'a', target: 'b' }];
-    v2Doc.glossaryVersion = 3;
-    v2Doc.failoverChain = ['my-openai'];
+    const v2Doc = structuredClone(historicalV2);
+    expect(v2Doc.schemaVersion).toBe(2);
+    expect(v2Doc.glossary).toEqual([{ source: 'a', target: 'b' }]);
+    expect(v2Doc.glossaryVersion).toBe(3);
+    expect(v2Doc.failoverChain).toEqual(['my-openai']);
     const legacy = legacy10Normalize(v2Doc) as unknown as Settings;
     expect(legacy.defaultDisplayMode).toBe('translated');
     expect(legacy.autoTranslate).toBe(true);

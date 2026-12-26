@@ -46,8 +46,10 @@ public class FrameCodecTests
     {
         var output = new MemoryStream();
         var tooBig = new byte[1048577];
-        await Assert.ThrowsAsync<InvalidOperationException>(
+        var error = await Assert.ThrowsAsync<OutboundFrameTooLargeException>(
             () => NativeMessaging.WriteFrameAsync(output, tooBig, CancellationToken.None));
+        Assert.Equal(1048577, error.ActualBytes);
+        Assert.Empty(output.ToArray());
     }
 
     [Fact]

@@ -16,11 +16,12 @@ public sealed class JsonRpcRequest
     public string Method { get; set; } = "";
 
     [JsonPropertyName("params")]
-    public JsonElement? Params { get; set; }
+    public JsonElement Params { get; set; }
 
     public bool IsNotification => Id.ValueKind == JsonValueKind.Undefined;
 
     public bool Valid => JsonRpc == "2.0" && !string.IsNullOrWhiteSpace(Method) &&
+        (Params.ValueKind is JsonValueKind.Undefined or JsonValueKind.Array or JsonValueKind.Object) &&
         (Id.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null or JsonValueKind.String ||
          (Id.ValueKind == JsonValueKind.Number && Id.TryGetInt64(out _)));
 }
@@ -75,6 +76,6 @@ public static class JsonRpc
 
     public static JsonRpcResponse Ok(JsonElement? id, object result) => new() { Id = id, Result = result };
 
-    public static JsonRpcResponse Fail(JsonElement? id, int code, string message) =>
-        new() { Id = id, Error = new JsonRpcError { Code = code, Message = message } };
+    public static JsonRpcResponse Fail(JsonElement? id, int code, string message, object? data = null) =>
+        new() { Id = id, Error = new JsonRpcError { Code = code, Message = message, Data = data } };
 }

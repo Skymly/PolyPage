@@ -6,7 +6,7 @@
 import { spawn } from 'node:child_process';
 import { gatewayEnv, ownChild } from './test-isolation.mjs';
 import { validStream } from './gateway-checks.mjs';
-import { encodeFrame, FrameDecoder } from '../src/shared/nativeFrames.ts';
+import { encodeFrame, FrameDecoder } from './shared-source.mjs';
 import { DEFAULT_GATEWAY_EXE as EXE } from './ensure-gateway-publish.mjs';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -78,7 +78,7 @@ try {
   });
   const elapsed = Date.now() - started;
   const translations = res.result?.translations;
-  if (res.error || res.jsonrpc !== '2.0' || !Array.isArray(translations) || translations.length !== 2 ||
+  if ('error' in res || res.jsonrpc !== '2.0' || !Array.isArray(translations) || translations.length !== 2 ||
       translations.some(t=>typeof t!=='string'||!t.trim())) {
     console.log('FAIL translate:', res.error?.code ?? 'invalid translations');
     process.exitCode = 1;

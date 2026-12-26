@@ -13,11 +13,12 @@ internal sealed class FakeBackend : IGatewayBackend
     public string Kind => "fake";
     public BackendCapabilities Capabilities { get; init; } = new(true, 10, 6000);
     public bool FailWithNetwork { get; set; }
+    public string? FixedOutput { get; init; }
 
     public Task<string[]> TranslateAsync(IReadOnlyList<string> texts, TranslateContext ctx, CancellationToken ct)
     {
         if (FailWithNetwork) throw new GatewayBackendException(RpcCodes.Network, "模拟网络错误");
-        return Task.FromResult(texts.Select(x => "[fake] " + x).ToArray());
+        return Task.FromResult(texts.Select(x => FixedOutput ?? "[fake] " + x).ToArray());
     }
 
     private static async IAsyncEnumerable<string> Words(string text)
@@ -30,7 +31,7 @@ internal sealed class FakeBackend : IGatewayBackend
     }
 
     public IAsyncEnumerable<string>? StreamAsync(string text, TranslateContext ctx, CancellationToken ct)
-        => Words(text);
+        => Words(FixedOutput ?? text);
 
     public Task<BackendHealth> ProbeAsync(CancellationToken ct)
         => Task.FromResult(new BackendHealth(true, "fake ok"));
@@ -40,7 +41,9 @@ internal sealed class FakeBackend : IGatewayBackend
 internal sealed class BlockingBackend : IGatewayBackend
 {
     public readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    public string Id => "blocking";
+    public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public CancellationToken Token { get; private set; }
+    public string Id { get; init; } = "blocking";
     public string Name => "Blocking backend";
     public string Kind => "blocking";
     public BackendCapabilities Capabilities => new(false, 10, 6000);
@@ -50,8 +53,9 @@ internal sealed class BlockingBackend : IGatewayBackend
     {
         try
         {
+            Token = ct;
             Started.TrySetResult();
-            await Task.Delay(30000, ct);
+            await Release.Task.WaitAsync(ct);
             return texts.ToArray();
         }
         catch (OperationCanceledException)
@@ -106,13 +110,8 @@ internal static class Pipe
         return responses;
     }
 
-    public static object Request(int id, string method, object? @params = null) => new
-    {
-        jsonrpc = "2.0",
-        id,
-        method,
-        @params,
-    };
+    public static object Request(int id, string method, object? @params = null) =>
+        @params is null ? new { jsonrpc = "2.0", id, method } : new { jsonrpc = "2.0", id, method, @params };
 }
 
 /// <summary>
@@ -145,6 +144,68 @@ public class GatewayServerTests
         Assert.Single(responses,r=>r.TryGetProperty("result",out _) && r.GetProperty("id").ToString()=="5");
         Assert.Equal(3,responses.Count(r=>r.TryGetProperty("error",out var e) && e.GetProperty("code").GetInt32()==-32600));
     }
+    [Fact]
+    public async Task ParamsMustBeStructuredIfPresent()
+    {
+        var invalid = new object?[] { null, true, 1, "bad" };
+        var requests = invalid.Select((value, i) => (object)new { jsonrpc = "2.0", id = 10 + i, method = "ping", @params = value });
+        var replies = await Pipe.RunAsync(requests.Concat(new[]
+        {
+            Pipe.Request(1, "ping"), Pipe.Request(2, "ping", new {}), Pipe.Request(3, "ping", Array.Empty<object>())
+        }), new FakeBackend());
+        Assert.Equal(7, replies.Count);
+        Assert.Equal(new[] { 1, 2, 3 }, replies.Where(r => r.TryGetProperty("result", out _))
+            .Select(r => r.GetProperty("id").GetInt32()).Order());
+        Assert.Equal(4, replies.Count(r => r.GetProperty("id").ValueKind == JsonValueKind.Null &&
+            r.GetProperty("error").GetProperty("code").GetInt32() == JsonRpc.InvalidRequest));
+    }
+
+    [Theory]
+    [InlineData("translate", 1, false)]
+    [InlineData("translate", 2, true)]
+    [InlineData("translate.stream", 1, false)]
+    public async Task OversizedResultsProduceOneActionableError(string method, int count, bool canSplit)
+    {
+        // Short input, oversized UTF-8 JSON (even the character count is below 1 MiB).
+        var fake = new FakeBackend { FixedOutput = new string('译', 360000) };
+        await using var session = await RpcSession.Open(fake);
+        var texts = Enumerable.Repeat("small", count).ToArray();
+        var reply = await session.Call(1, method, new { texts, text = "small" });
+        Assert.False(reply.TryGetProperty("result", out _));
+        var error = reply.GetProperty("error");
+        Assert.Equal(RpcCodes.Config, error.GetProperty("code").GetInt32());
+        var data = error.GetProperty("data");
+        Assert.Equal("response_too_large", data.GetProperty("kind").GetString());
+        Assert.Equal(1048576, data.GetProperty("maxBytes").GetInt32());
+        Assert.True(data.GetProperty("actualBytes").GetInt32() > 1048576);
+        Assert.Equal(canSplit, data.GetProperty("canSplit").GetBoolean());
+        Assert.Contains(canSplit ? "拆分批次" : "无法拆分", error.GetProperty("message").GetString());
+        Assert.Equal(2, (await session.Call(2, "ping")).GetProperty("result").GetProperty("protocol").GetInt32());
+        await session.AssertNoMoreReplies();
+    }
+
+    [Theory]
+    [InlineData("0", "4294967297")]
+    [InlineData("4294967296", "1")]
+    [InlineData("0", "1.5")]
+    [InlineData("-1", "1")]
+    [InlineData("1", "1")]
+    [InlineData("0", "0")]
+    [InlineData("0", "1e40")]
+    [InlineData("0", "\"1\"")]
+    [InlineData("null", "1")]
+    public async Task ChunkNumbersMustBeInt32AndWithinBounds(string index, string total)
+    {
+        var replies = await Pipe.RunAsync(new[]
+        {
+            Pipe.Request(1, "binary.chunk", new { transferId = "retry", index = JsonSerializer.Deserialize<JsonElement>(index),
+                total = JsonSerializer.Deserialize<JsonElement>(total), data = "AQID" }),
+            Pipe.Request(2, "binary.chunk", new { transferId = "retry", index = 0, total = 1, data = "AQID" }),
+        }, new FakeBackend());
+        Assert.Equal(JsonRpc.InvalidParams, replies[0].GetProperty("error").GetProperty("code").GetInt32());
+        Assert.True(replies[1].GetProperty("result").GetProperty("complete").GetBoolean());
+    }
+
     [Fact]
     public void OnlyFixtureLogsAreRotated()
     {
@@ -316,21 +377,32 @@ public class GatewayServerTests
     [Fact]
     public async Task CancelAbortsAnInProgressTranslate()
     {
-        // A backend that blocks until its cancellation token fires.
         var blocking = new BlockingBackend();
-        await using var session = await RpcSession.Open(blocking,new FakeBackend());
-        await session.Send(Pipe.Request(21,"translate",new {texts=new[]{"x"}}));
-        await blocking.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
-        var control = await session.Call(22,"translate",new {backend="fake",texts=new[]{"y"}});
-        Assert.Equal("[fake] y",control.GetProperty("result").GetProperty("translations")[0].GetString());
-        Assert.False(blocking.WasCancelled);
-        await session.Send(new {jsonrpc="2.0",method="cancel",@params=new {id=21}});
+        var control = new BlockingBackend { Id = "control" };
+        await using var session = await RpcSession.Open(blocking, control);
+        await session.Send(Pipe.Request(21, "translate", new { texts = new[] { "x" } }));
+        await session.Send(Pipe.Request(22, "translate", new { backend = "control", texts = new[] { "y" } }));
+        await Task.WhenAll(blocking.Started.Task, control.Started.Task).WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.False(blocking.Token.IsCancellationRequested);
+        Assert.False(control.Token.IsCancellationRequested);
+        await session.Send(new { jsonrpc = "2.0", method = "cancel", @params = new { id = 21 } });
         var cancelled = await session.Read();
-        Assert.Equal(21,cancelled.GetProperty("id").GetInt32());
-        Assert.True(cancelled.TryGetProperty("error", out var error), "translate #21 should have been cancelled");
-        Assert.Equal(RpcCodes.Aborted, error.GetProperty("code").GetInt32());
-        Assert.True(blocking.WasCancelled, "backend cancellation token must fire");
-        await session.Call(23,"ping");
+        Assert.Equal(21, cancelled.GetProperty("id").GetInt32());
+        Assert.False(cancelled.TryGetProperty("result", out _));
+        Assert.Equal(RpcCodes.Aborted, cancelled.GetProperty("error").GetProperty("code").GetInt32());
+        Assert.True(blocking.Token.IsCancellationRequested);
+        Assert.True(blocking.WasCancelled);
+        Assert.False(control.Token.IsCancellationRequested);
+
+        control.Release.SetResult();
+        var success = await session.Read();
+        Assert.Equal(22, success.GetProperty("id").GetInt32());
+        Assert.False(success.TryGetProperty("error", out _));
+        Assert.Equal("y", success.GetProperty("result").GetProperty("translations")[0].GetString());
+        Assert.False(control.WasCancelled);
+        Assert.False(control.Token.IsCancellationRequested);
+        Assert.Equal(2, (await session.Call(23, "ping")).GetProperty("result").GetProperty("protocol").GetInt32());
+        await session.AssertNoMoreReplies();
     }
 
     [Fact]
@@ -448,20 +520,34 @@ public class GatewayServerTests
     [Fact]
     public async Task BinaryChunkRejectsTooManyInflightTransfers()
     {
-        var data = Convert.ToBase64String(new byte[] { 1 });
-        var requests = Enumerable.Range(0, GatewayServer.MaxInflightTransfers + 1).Select(i =>
-            Pipe.Request(100 + i, "binary.chunk", new
+        await using var session = await RpcSession.Open(new FakeBackend());
+        async Task<JsonElement> Start(int request, int transfer) =>
+            await session.Call(request, "binary.chunk", new
             {
-                transferId = $"cap-{i}",
-                index = 0,
-                total = 2,
-                mime = "application/octet-stream",
-                data,
-            })).ToArray();
-        var responses = await Pipe.RunAsync(requests, new FakeBackend());
-        var errors = responses.Where(r => r.TryGetProperty("error", out _)).ToList();
-        Assert.NotEmpty(errors);
-        Assert.Contains(errors, e => e.GetProperty("error").GetProperty("message").GetString()!.Contains("上限"));
+                transferId = $"cap-{transfer}", index = 0, total = 2,
+                mime = "application/octet-stream", data = "AQ==",
+            });
+        for (var i = 1; i <= 16; i++)
+        {
+            var reply = await Start(i, i);
+            Assert.False(reply.TryGetProperty("error", out _));
+            var receipt = reply.GetProperty("result");
+            Assert.Equal($"cap-{i}", receipt.GetProperty("transferId").GetString());
+            Assert.Equal(1, receipt.GetProperty("received").GetInt32());
+            Assert.False(receipt.GetProperty("complete").GetBoolean());
+        }
+        var rejected = await Start(17, 17);
+        Assert.False(rejected.TryGetProperty("result", out _));
+        var error = rejected.GetProperty("error");
+        Assert.Equal(RpcCodes.Config, error.GetProperty("code").GetInt32());
+        Assert.Contains("上限（16）", error.GetProperty("message").GetString());
+
+        var release = await session.Call(18, "binary.release", new { transferId = "cap-1" });
+        Assert.True(release.GetProperty("result").GetProperty("ok").GetBoolean());
+        var retry = await Start(19, 17);
+        Assert.Equal("cap-17", retry.GetProperty("result").GetProperty("transferId").GetString());
+        Assert.False(retry.TryGetProperty("error", out _));
+        await session.AssertNoMoreReplies();
     }
 
     [Fact]
@@ -471,12 +557,21 @@ public class GatewayServerTests
         var backend = new MultimodalFakeBackend { Block = true };
         await using var session = await RpcSession.Open(clock, backend, new FakeBackend());
         foreach (var id in new[] { 1, 2 })
-            await session.Call(id,"binary.chunk",new {transferId=id.ToString(),index=0,total=1,mime="audio/webm",data="AQID"});
-        await session.Call(3,"transcribe",new {transferId="2",backend="fake"});
+        {
+            var chunk = await session.Call(id, "binary.chunk", new
+                { transferId = id.ToString(), index = 0, total = 1, mime = "audio/webm", data = "AQID" });
+            var receipt = chunk.GetProperty("result");
+            Assert.True(receipt.GetProperty("complete").GetBoolean());
+            Assert.Equal(id.ToString(), receipt.GetProperty("transferId").GetString());
+        }
+        var failure = await session.Call(3, "transcribe", new { transferId = "2", backend = "fake" });
+        Assert.Equal(RpcCodes.Config, failure.GetProperty("error").GetProperty("code").GetInt32());
+        Assert.Contains("不支持转写", failure.GetProperty("error").GetProperty("message").GetString());
         await session.Send(Pipe.Request(4,"transcribe",new {transferId="1"}));
         await backend.Started.Task.WaitAsync(TimeSpan.FromSeconds(2));
         clock.Now += TimeSpan.FromSeconds(120);
         var expired = await session.Call(5,"transcribe",new {transferId="2"});
+        Assert.Equal(RpcCodes.Config, expired.GetProperty("error").GetProperty("code").GetInt32());
         Assert.Contains("未知",expired.GetProperty("error").GetProperty("message").GetString());
         var overlap = await session.Call(6,"transcribe",new {transferId="1"});
         Assert.Contains("处理中",overlap.GetProperty("error").GetProperty("message").GetString());
@@ -527,15 +622,18 @@ public class GatewayServerTests
             data = Convert.ToBase64String(audio),
         });
         var multi = new MultimodalFakeBackend();
-        await using var session = await RpcSession.Open(new FakeBackend(),multi);
+        var clock = new TestClock();
+        await using var session = await RpcSession.Open(clock, new FakeBackend(), multi);
         await session.Send(chunk);
         Assert.True((await session.Read()).GetProperty("result").GetProperty("complete").GetBoolean());
         var first=await session.Call(61,"transcribe",new {transferId="keep-me"});
         Assert.Equal(-32007,first.GetProperty("error").GetProperty("code").GetInt32());
+        Assert.Contains("不支持转写", first.GetProperty("error").GetProperty("message").GetString());
         var second=(await session.Call(62,"transcribe",new {transferId="keep-me"})).GetProperty("error");
         Assert.Equal(RpcCodes.Config, second.GetProperty("code").GetInt32());
         Assert.DoesNotContain("未知", second.GetProperty("message").GetString());
         Assert.Contains("不支持转写", second.GetProperty("message").GetString());
+        clock.Now += TimeSpan.FromSeconds(119);
         var retry=await session.Call(63,"transcribe",new {transferId="keep-me",backend="multi"});
         Assert.Equal("hello from audio",retry.GetProperty("result").GetProperty("text").GetString());
         Assert.Equal(audio, multi.Audio);

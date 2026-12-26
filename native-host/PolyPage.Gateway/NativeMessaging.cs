@@ -2,6 +2,12 @@ using System.Buffers.Binary;
 
 namespace PolyPage.Gateway;
 
+public sealed class OutboundFrameTooLargeException(int bytes)
+    : InvalidOperationException($"响应超过 1 MiB 上限（{bytes} 字节）")
+{
+    public int ActualBytes => bytes;
+}
+
 /// <summary>
 /// Native Messaging transport framing (spec 2.0 §5.2 item 1):
 /// 32-bit little-endian length prefix + UTF-8 JSON payload.
@@ -31,8 +37,7 @@ public static class NativeMessaging
     {
         if (payload.Length > MaxMessageBytes)
         {
-            throw new InvalidOperationException(
-                $"响应超过 1MB 上限（{payload.Length} 字节）：请在扩展侧按 maxBatchChars 预切分");
+            throw new OutboundFrameTooLargeException(payload.Length);
         }
         var header = new byte[4];
         BinaryPrimitives.WriteInt32LittleEndian(header, payload.Length);

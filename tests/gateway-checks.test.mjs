@@ -20,13 +20,22 @@ it('rejects lost, reordered, trailing or early stream frames',()=>{
   }
 });
 
-it.each([0,1,2,'id','progress','total','complete','bytes','sha','valid'])('checks every chunk: %s',async issue=>{
+it.each([null, false, 0, ''])('rejects a stream with an error member set to %j', error => {
+  const delta = { jsonrpc: '2.0', method: 'translate.delta', params: { id: 1, delta: 'one' } };
+  const result = { jsonrpc: '2.0', id: 1, result: { translation: 'one' } };
+  expect(validStream([delta, { ...result, error }], 1)).toBe(false);
+  expect(validStream([{ ...delta, error }, result], 1)).toBe(false);
+  expect(validStream([{ ...delta, result: null }, result], 1)).toBe(false);
+});
+
+it.each([0,1,2,'null-error','id','progress','total','complete','bytes','sha','valid'])('checks every chunk: %s',async issue=>{
   const bytes=new Uint8Array(1048640);
   const work=uploadChecked(bytes,'audio/webm','transfer',async chunk=>{
     const {transferId,mime,total,index,sha256}=chunk;
     const result={transferId,mime,total,received:index+1,complete:index===2,bytes:bytes.length,sha256};
     const reply={jsonrpc:'2.0',id:index+1,result};
     if(index===issue) reply.error={code:-32007};
+    if(issue==='null-error') reply.error=null;
     if(issue==='id') reply.id++;
     if(issue==='progress') result.received--;
     if(issue==='total') result.total++;

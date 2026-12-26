@@ -8,10 +8,11 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
+import { isDeepStrictEqual } from 'node:util';
 import { mkdtemp, mkdir, readFile, readdir, writeFile, utimes, rm } from 'node:fs/promises';
 import { gatewayEnv, ownChild } from './test-isolation.mjs';
 import { fileURLToPath } from 'node:url';
-import { encodeFrame, FrameDecoder } from '../src/shared/nativeFrames.ts';
+import { encodeFrame, FrameDecoder } from './shared-source.mjs';
 import { uploadChecked, validStream } from './gateway-checks.mjs';
 import { checkGatewayCancellation } from './gateway-cancellation.mjs';
 import { tmpdir } from 'node:os';
@@ -59,7 +60,12 @@ function malformed(label, input, reason) {
 
 const recording = useEdge ? await (await import('./edge-recording.mjs')).recordFixture()
   : { bytes: Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0, 0xff]), mime: 'audio/webm;codecs=opus' };
-let stubCalls = 0;
+const postBody = { q: ['Hello gateway', 'Second text'], from: 'English', to: 'Chinese' };
+const postAttempts = [];
+const tagAttempts = [];
+const chatAttempts = [];
+const getAttempts = [];
+let visionContent;
 const uploads = [];
 const markers = ['fixtureAuth93','fixtureCustom47','fixtureQuery82'];
 const leaked = value => markers.some(token=>value.includes(token.slice(0,-2)));
@@ -76,12 +82,23 @@ const stub = createServer((req, res) => {
     req.resume();
     return res.writeHead(401).end(echo);
   }
-  if (req.url === '/api/tags') return res.end('{"models":[{"name":"fixture"}]}');
+  if (['/api/tags', '/denied/api/tags', '/empty/api/tags'].includes(req.url)) {
+    const signed = req.headers.authorization === `Bearer ${markers[0]}`;
+    tagAttempts.push({ path: req.url, signed });
+    if (req.method !== 'GET') return res.writeHead(405).end();
+    if (!signed || req.url === '/denied/api/tags') return res.writeHead(401).end();
+    if (req.url === '/empty/api/tags') return res.end('{"models":[]}');
+    return res.end('{"models":[{"name":"fixture"}]}');
+  }
   if (req.url === '/v1/chat/completions') {
+    const signed = req.headers.authorization === `Bearer ${markers[0]}`;
+    chatAttempts.push(signed);
+    if (!signed || req.method !== 'POST') return res.writeHead(401).end();
     let body='';
     req.on('data',chunk=>body+=chunk);
     req.on('end',()=>{
       const data=JSON.parse(body);
+      if (data.model !== 'fixture') return res.writeHead(400).end();
       if (data.stream) {
         streamCalls++;
         const scenario = data.messages.at(-1).content.split('\n').at(-1);
@@ -106,6 +123,9 @@ const stub = createServer((req, res) => {
           JSON.stringify({ choices: [{ message: { content: chatReply }, finish_reason: 'stop' }] }));
       }
       if(!data.messages[0].content?.[1]?.image_url) return res.writeHead(400).end();
+      if (visionContent !== undefined) {
+        return res.end(JSON.stringify({ choices: [{ message: { content: visionContent } }] }));
+      }
       imageCalls++;
       onImage?.();
       // Hold the response until the client cancels.
@@ -121,6 +141,7 @@ const stub = createServer((req, res) => {
       const file = form?.get('file');
       uploads.push({
         valid: req.method === 'POST' && file?.name === 'audio.webm' &&
+          !body.toString('latin1').includes('filename*=') &&
           form.get('model') === 'whisper-1' && form.get('response_format') === 'verbose_json' &&
           form.get('language') === 'fr' && recording.bytes.equals(Buffer.from(await file.arrayBuffer())),
         mime: body.toString('latin1').match(/Content-Type: (audio\/[^\r\n]+)/i)?.[1].replaceAll(' ', ''),
@@ -132,19 +153,23 @@ const stub = createServer((req, res) => {
   let body = '';
   req.on('data', (c) => (body += c));
   req.on('end', () => {
-    stubCalls++;
-    let texts = [];
-    try {
-      texts = JSON.parse(body).q ?? [];
-    } catch {
-      /* keep empty */
+    if (req.url?.startsWith('/batch-get?')) {
+      const valid = req.method === 'GET' && body === '' &&
+        req.url === '/batch-get?fixed=1&q=one&q=two%20%26%20three&source=en&target=zh' &&
+        req.headers.authorization === `Bearer ${markers[0]}`;
+      getAttempts.push(valid);
+      if (!valid) return res.writeHead(400).end();
+      return res.end(JSON.stringify({ translations: ['一', '二'] }));
     }
+    let data;
+    try { data = JSON.parse(body); } catch { /* rejected below */ }
+    postAttempts.push({ method: req.method, path: req.url, data });
+    if (req.url !== '/translate') return res.writeHead(404).end();
+    if (req.method !== 'POST') return res.writeHead(405).end();
+    if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? '') ||
+        !isDeepStrictEqual(data, postBody)) return res.writeHead(400).end();
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(
-      JSON.stringify({
-        data: { translations: texts.map((t) => `[gw] ${t}`) },
-      }),
-    );
+    res.end(JSON.stringify({ data: { translations: data.q.map(t => `[gw] ${t}`) } }));
   });
 });
 await new Promise((resolve) => stub.listen(0, '127.0.0.1', resolve));
@@ -165,15 +190,23 @@ await writeFile(
   configPath,
   JSON.stringify({
     defaultBackend: 'stub-http',
-    ollama: [{id:'vision',baseUrl:`http://127.0.0.1:${PORT}`,supportsVision:true,model:'fixture'}],
+    ollama: ['vision', 'auto', 'denied', 'empty-list'].map(id => ({
+      id, supportsVision: id === 'vision', model: id === 'vision' ? 'fixture' : '', apiKey: markers[0],
+      baseUrl: `http://127.0.0.1:${PORT}` + (id === 'denied' ? '/denied' : id === 'empty-list' ? '/empty' : ''),
+    })),
     whisper: [
       { id: 'voice', url: `http://127.0.0.1:${PORT}` },
+      { id: 'stock', command: `"${path.join(tempDir, 'whisper-cli.exe')}" -f "{input}"` },
       ...Object.keys(cliCases).map(id => ({
-        id, model: 'fixture model',
+        id, model: 'fixture model', commandInputFormats: id === 'plain' ? ['webm', 'mp4'] : undefined,
         command: `"${process.execPath}" "${cli}" "{model}" -f "{input}" "${expectedAudio}" ${id}`,
       })),
     ],
     http: [
+      {
+        id: 'batch-get', url: `http://127.0.0.1:${PORT}/batch-get?fixed=1`,
+        method: 'GET', apiKey: markers[0], responsePath: 'translations',
+      },
       {
         id: 'echo', url: `http://127.0.0.1:${PORT}/echo?key=${markers[2]}`,
         apiKey: markers[0], headers: { 'X-Custom':markers[1] }, bodyTemplate:'{"q":{{texts}}}',
@@ -258,6 +291,17 @@ function rpc(method, params, timeoutMs = 15000) {
 }
 
 try {
+  const protection = gatewayEnv(path.join(tempDir, 'bad-config'));
+  await mkdir(protection.POLYPAGE_GATEWAY_LOG_DIR, { recursive: true });
+  for (const entry of [{ apiKey: '$enc:bad!' }, { apiKey: 'fixture', headers: { Token: '$enc:AAAA' } }]) {
+    const raw = JSON.stringify({ http: [entry] });
+    await writeFile(protection.POLYPAGE_GATEWAY_CONFIG, raw);
+    const result = spawnSync(EXE, ['--protect-config'], { env: protection, timeout: 5000 });
+    check('protect rejects unreadable ' + (entry.headers ? 'header' : 'key') + ' without rewriting',
+      result.status === 1 && !result.stderr.includes('fixture') &&
+      await readFile(protection.POLYPAGE_GATEWAY_CONFIG, 'utf8') === raw);
+  }
+
   // 1. ping
   const ping = await rpc('ping', {});
   check('ping returns protocol version', ping.result?.protocol === 2, JSON.stringify(ping));
@@ -275,6 +319,14 @@ try {
   malformed('incomplete prefix',Buffer.from([3,0,0]),'帧头');
   malformed('incomplete payload',Buffer.from([3,0,0,0,123]),'正文');
   malformed('bad JSON',Buffer.from([1,0,0,0,123]),'JSON');
+
+  const invalidParams = spawnSync(EXE, [], {
+    env: testEnv, timeout: 5000, input: encodeFrame({ jsonrpc: '2.0', id: 1, method: 'ping', params: 1 }),
+  });
+  const invalidReplies = new FrameDecoder().push(invalidParams.stdout);
+  check('scalar params rejected before dispatch', invalidParams.status === 0 && invalidReplies.length === 1 &&
+    invalidReplies[0].id === null && invalidReplies[0].error?.code === -32600 && !('result' in invalidReplies[0]));
+  check('params may be omitted for ping', (await rpc('ping')).result?.protocol === 2);
 
   // 2. capabilities
   const caps = await rpc('capabilities', {});
@@ -296,7 +348,24 @@ try {
     JSON.stringify(translate.result?.translations) === JSON.stringify(['[gw] Hello gateway', '[gw] Second text']),
     JSON.stringify(translate),
   );
-  check('stub API received the request', stubCalls === 1, `calls=${stubCalls}`);
+  check('stub received exactly one POST /translate with both texts and correct direction',
+    isDeepStrictEqual(postAttempts, [{ method: 'POST', path: '/translate', data: postBody }]));
+  for (const [label, method, route, payload, status] of [
+    ['wrong path', 'POST', '/wrong', postBody, 404],
+    ['wrong method', 'PATCH', '/translate', postBody, 405],
+    ['reversed direction', 'POST', '/translate', { ...postBody, from: 'Chinese', to: 'English' }, 400],
+    ['repeated text', 'POST', '/translate', { ...postBody, q: Array(2).fill('Hello gateway') }, 400],
+    ['missing source', 'POST', '/translate', { q: postBody.q, to: 'Chinese' }, 400],
+  ]) {
+    const response = await fetch(`http://127.0.0.1:${PORT}${route}`, {
+      method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+    });
+    check(`stub rejects ${label}`, response.status === status);
+    await response.body?.cancel();
+  }
+  const batchGet = await rpc('translate', { backend: 'batch-get', texts: ['one', 'two & three'], source: 'en', target: 'zh' });
+  check('GET without a body template preserves query, repeated q, direction and authorization',
+    isDeepStrictEqual(getAttempts, [true]) && isDeepStrictEqual(batchGet.result?.translations, ['一', '二']));
 
   // 4. backends.list + health
   const list = await rpc('backends.list', {});
@@ -305,6 +374,34 @@ try {
   const healthRows=health.result?.backends ?? [];
   check('health distinguishes verified and configured', healthRows.find(b=>b.id==='vision')?.ok===true &&
     ['stub-http','echo','voice','plain'].every(id=>healthRows.some(b=>b.id===id && b.ok===false && b.detail.includes('未探测'))));
+  check('health authenticates model discovery and distinguishes denied vs empty',
+    isDeepStrictEqual(tagAttempts.map(a => a.path), ['/api/tags', '/api/tags', '/denied/api/tags', '/empty/api/tags']) &&
+    tagAttempts.every(a => a.signed) && healthRows.some(b => b.id === 'auto' && b.ok === true) &&
+    healthRows.some(b => b.id === 'denied' && b.ok === false && b.detail.includes('HTTP 401')) &&
+    healthRows.some(b => b.id === 'empty-list' && b.ok === false && b.detail.includes('模型列表为空')));
+  chatReply = '["yes"]';
+  for (const [backend, error] of [['auto', null], ['vision', null], ['denied', -32003], ['empty-list', -32007]]) {
+    const before = chatAttempts.length;
+    const tags = tagAttempts.length;
+    const reply = await rpc('translate', { backend, texts: ['test'] });
+    check(`model selection and authentication: ${backend}`,
+      tagAttempts.length === tags + (backend === 'vision' ? 0 : 1) && tagAttempts.every(a => a.signed) &&
+      chatAttempts.length === before + (error ? 0 : 1) && chatAttempts.every(Boolean) &&
+      (error ? reply.error?.code === error : reply.result?.translations?.[0] === 'yes'));
+  }
+  for (const count of [1, 2]) {
+    chatReply = JSON.stringify(Array(count).fill('x'.repeat(1048576 / count)));
+    const reply = await rpc('translate', { backend: 'vision', texts: Array(count).fill('tiny') });
+    const diagnostic = reply.error?.data;
+    check(`oversize response for ${count} item(s) gives split guidance`,
+      reply.error?.code === -32007 && diagnostic?.kind === 'response_too_large' &&
+      diagnostic.maxBytes === 1048576 && diagnostic.actualBytes > 1048576 && diagnostic.canSplit === (count > 1));
+  }
+  chatReply = undefined;
+  visionContent = 'not JSON';
+  const badVision = await rpc('translate.image', { backend: 'vision', dataUrl: 'data:image/png;base64,AQID' });
+  check('vision maps malformed inner content to invalid_response', badVision.error?.code === -32006);
+  visionContent = undefined;
   const denied=await rpc('translate',{texts:['test'],backend:'echo'});
   check('auth error retains HTTP status and redacts reflected credentials',echoReceived &&
     denied.error?.code===-32003 && denied.error.message.includes('HTTP 401') && !leaked(JSON.stringify([denied,health])));
@@ -377,6 +474,10 @@ try {
   const crypto = await import('node:crypto');
   const blob = Buffer.alloc(1024 * 1024 + 64, 7);
   const sendChunk = async chunk => ({id:seq+1,reply:await rpc('binary.chunk',chunk)});
+  for (const [index, total] of [[4294967296, 1], [0, 4294967297], [0, 1.5], [0, 1e40], [-1, 1], [1, 1]]) {
+    const reply = await rpc('binary.chunk', { transferId: 'contract-big', index, total, data: 'AQID' });
+    check(`invalid chunk ${index}/${total} leaves transfer available`, reply.error?.code === -32602);
+  }
   await uploadChecked(blob,'application/octet-stream','contract-big',sendChunk);
   check('each of three chunks acknowledged with matching id, progress, size and sha256',true);
   async function transcribe(backend, mime) {
@@ -393,6 +494,18 @@ try {
       : reply.error?.code === -32007 && /MIME/.test(reply.error.message) && uploads.length === before,
       `code=${reply.error?.code}, calls=${uploads.length - before}`);
   }
+  for (const [backend, expected] of [
+    ['stock', ['flac', 'mp3', 'ogg', 'wav']], ['plain', ['webm', 'mp4']], ['timed', undefined], ['voice', undefined],
+  ]) {
+    const reply = await rpc('capabilities', { backend });
+    check(`Whisper input format declaration: ${backend}`, reply.result?.supportsAsr === true &&
+      reply.result.supportsText === false && isDeepStrictEqual(reply.result.asrInputFormats, expected));
+  }
+  for (const mime of ['audio/webm;codecs=opus', 'audio/mp4']) {
+    const reply = await transcribe('stock', mime);
+    check(`stock Whisper rejects ${mime} before child launch`,
+      reply.error?.code === -32007 && reply.error.message.includes('commandInputFormats'));
+  }
   for (const [mode, expected] of Object.entries(cliCases)) {
     const reply = await transcribe(mode, recording.mime);
     check(`Whisper CLI ${mode}`, typeof expected === 'number'
@@ -401,6 +514,9 @@ try {
         (reply.result.segments?.length === 2 && reply.result.segments[1].start === 1.12 && reply.result.segments[1].end === 2)),
       `code=${reply.error?.code}`);
   }
+  check('all terminal replies have exactly one result or error member', frames.filter(f => !f.method).every(f =>
+    f.jsonrpc === '2.0' && Object.hasOwn(f, 'id') && Object.hasOwn(f, 'result') !== Object.hasOwn(f, 'error') &&
+    (!Object.hasOwn(f, 'error') || Number.isInteger(f.error?.code))));
 } catch (e) {
   failures++;
   console.log(`  FAIL  contract test crashed — ${e.message}`);

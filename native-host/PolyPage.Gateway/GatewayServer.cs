@@ -161,35 +161,45 @@ public sealed class GatewayServer
         var ct = requestCts?.Token ?? globalCt;
         try
         {
-            var response = await DispatchAsync(request, output, ct);
-            if (!request.IsNotification)
+            JsonRpcResponse response;
+            try
             {
-                await WriteAsync(output, response, ct);
+                response = await DispatchAsync(request, output, ct);
             }
+            catch (OperationCanceledException)
+            {
+                response = JsonRpc.Fail(request.Id, RpcCodes.Aborted, "请求已取消");
+            }
+            catch (GatewayBackendException e)
+            {
+                _log.Warn($"{request.Method} failed: [{e.RpcCode}] {e.Message}");
+                response = JsonRpc.Fail(request.Id, e.RpcCode, e.Message);
+            }
+            catch (Exception e) when (e is not OutboundFrameTooLargeException)
+            {
+                _log.Error($"{request.Method} crashed: {e.GetType().Name}");
+                response = JsonRpc.Fail(request.Id, JsonRpc.InternalError, "网关处理失败，请检查后端配置");
+            }
+            if (!request.IsNotification) await WriteAsync(output, response, ct);
         }
-        catch (OperationCanceledException)
+        catch (OutboundFrameTooLargeException e)
         {
-            if (!request.IsNotification)
+            // The transport rejected the entire frame before writing its prefix.
+            // This also covers a single oversized translate.delta notification.
+            var canSplit = request.Method == "translate" && request.Params.ValueKind == JsonValueKind.Object &&
+                request.Params.TryGetProperty("texts", out var texts) && texts.ValueKind == JsonValueKind.Array &&
+                texts.GetArrayLength() > 1;
+            var message = e.Message + (canSplit ? "，请拆分批次后重试" : "，此请求无法拆分，请缩短输入或限制后端输出");
+            var failure = JsonRpc.Fail(request.Id, RpcCodes.Config, message, new
             {
-                await WriteAsync(output,
-                    JsonRpc.Fail(request.Id, RpcCodes.Aborted, "请求已取消"), ct);
-            }
-        }
-        catch (GatewayBackendException e)
-        {
-            _log.Warn($"{request.Method} failed: [{e.RpcCode}] {e.Message}");
-            if (!request.IsNotification)
-            {
-                await WriteAsync(output, JsonRpc.Fail(request.Id, e.RpcCode, e.Message), ct);
-            }
-        }
-        catch (Exception e)
-        {
-            _log.Error($"{request.Method} crashed: {e.GetType().Name}");
-            if (!request.IsNotification)
-            {
-                await WriteAsync(output, JsonRpc.Fail(request.Id, JsonRpc.InternalError, "网关处理失败，请检查后端配置"), ct);
-            }
+                kind = "response_too_large", maxBytes = NativeMessaging.MaxMessageBytes,
+                actualBytes = e.ActualBytes, canSplit,
+            });
+            // An exceptionally large string ID may itself exceed the reply budget.
+            if (request.Id.ValueKind == JsonValueKind.String &&
+                JsonRpc.SerializeResponse(failure).Length > NativeMessaging.MaxMessageBytes)
+                failure.Id = null;
+            await WriteAsync(output, failure, ct);
         }
         finally
         {
@@ -369,7 +379,7 @@ public sealed class GatewayServer
         var sha256 = GetString(request.Params, "sha256");
         if (total <= 0 || index < 0 || index >= total)
         {
-            throw new GatewayBackendException(RpcCodes.Config, "binary.chunk 的 index/total 无效");
+            throw new GatewayBackendException(JsonRpc.InvalidParams, "binary.chunk 的 index/total 无效");
         }
         byte[] part;
         try
@@ -641,16 +651,16 @@ public sealed class GatewayServer
     {
         if (element is not { } el || el.ValueKind != JsonValueKind.Object) return null;
         if (!el.TryGetProperty(name, out var v) || v.ValueKind != JsonValueKind.Number) return null;
-        if (v.TryGetInt32(out var i)) return i;
-        return (int)v.GetInt64();
+        return v.TryGetInt32(out var i) ? i : null;
     }
 
     private static long? GetLong(JsonElement? element, string name)
     {
         if (element is not { } el || el.ValueKind != JsonValueKind.Object) return null;
-        return el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number
-            ? v.GetInt64()
-            : null;
+        if (!el.TryGetProperty(name, out var v)) return null;
+        if (v.ValueKind != JsonValueKind.Number || !v.TryGetInt64(out var value))
+            throw new GatewayBackendException(JsonRpc.InvalidParams, $"{name} 需要整数");
+        return value;
     }
 
     private static List<string>? GetStringArray(JsonElement? element, string name)

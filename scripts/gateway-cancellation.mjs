@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'vite';
-import { encodeFrame, FrameDecoder } from '../src/shared/nativeFrames.ts';
+import { encodeFrame, FrameDecoder } from './shared-source.mjs';
 import { ownChild } from './test-isolation.mjs';
 
 // Only the browser's Port transport is adapted. The extension provider,

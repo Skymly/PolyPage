@@ -48,6 +48,15 @@ internal sealed class RpcSession : IAsyncDisposable
         return reply;
     }
 
+    public async Task AssertNoMoreReplies()
+    {
+        var replies = _sender.GetStream();
+        _sender.Client.Shutdown(SocketShutdown.Send);
+        await _run.WaitAsync(_deadline.Token);
+        _receiver.Client.Shutdown(SocketShutdown.Send);
+        Assert.Null(await NativeMessaging.ReadFrameAsync(replies, _deadline.Token));
+    }
+
     public async ValueTask DisposeAsync()
     {
         _sender.Dispose();

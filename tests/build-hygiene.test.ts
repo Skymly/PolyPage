@@ -43,6 +43,34 @@ describe('build hygiene (M-90)', () => {
     }
   });
 
+  it('accounts for every package in the pinned OCR bundle source maps', () => {
+    const deps = new Set<string>();
+    for (const bundle of ['worker.min.js', 'tesseract.esm.min.js']) {
+      const map = JSON.parse(readFileSync(`node_modules/tesseract.js/dist/${bundle}.map`, 'utf8'));
+      for (const source of map.sources) {
+        const name = source.match(/\/node_modules\/([^/]+)\//)?.[1];
+        if (name) deps.add(name);
+      }
+    }
+    const notices = readFileSync('vendor/tesseract-notices.txt', 'utf8');
+    expect(deps.size).toBe(9);
+    for (const dep of [...deps, 'webpack']) expect(notices).toContain(`https://registry.npmjs.org/${dep}/-/`);
+    expect(notices).toContain('Copyright 2008 Fair Oaks Labs, Inc.');
+    expect(notices).toContain('Copyright (c) 2012 imaya');
+    expect(notices).toContain('Copyright (c) 2014-present, Facebook, Inc.');
+    expect(notices.match(/Permission is hereby granted/g)?.length).toBeGreaterThanOrEqual(6);
+  });
+
+  it.each([['worker.min.js', 'tesseract-worker.min.js'], ['tesseract.esm.min.js', 'tesseract.esm.min.js']])(
+    'marks the exact source map removal in %s without changing the bundled code', (source, target) => {
+      const upstream = readFileSync(`node_modules/tesseract.js/dist/${source}`, 'utf8');
+      const shipped = readFileSync(`vendor/${target}`, 'utf8');
+      const directive = `\n//# sourceMappingURL=${source}.map`;
+      expect(upstream.trimEnd().endsWith(directive)).toBe(true);
+      expect(shipped).toBe('/*! PolyPage removed the trailing source map reference for offline packaging. */\n' +
+        upstream.replace(directive, ''));
+    });
+
   it('tesseract.js is pinned in devDependencies like pdfjs-dist', () => {
     const pkg = JSON.parse(readFileSync(resolve('package.json'), 'utf8'));
     expect(pkg.dependencies?.['tesseract.js']).toBeUndefined();

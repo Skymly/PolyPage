@@ -66,9 +66,16 @@ async function ensureDirectories(base, names) {
 
 async function copyToVendor(vendor, from, rel) {
   const dest = path.join(vendor, rel);
-  if (/\.(js|mjs)$/.test(rel)) {
+  if (rel === 'tesseract-notices.txt') {
+    return writeFile(dest, (await readFile(from, 'utf8')).replaceAll('\r\n', '\n'));
+  }
+  if (rel === 'tesseract-worker.min.js' || rel === 'tesseract.esm.min.js') {
     const text = await readFile(from, 'utf8');
-    return writeFile(dest, text.replace(/\n?\/\/[#@]\s*sourceMappingURL=\S+/g, ''));
+    const directive = `\n//# sourceMappingURL=${path.basename(from)}.map`;
+    const code = text.trimEnd();
+    if (!code.endsWith(directive)) throw Error(`Review source map treatment for ${rel}`);
+    const notice = '/*! PolyPage removed the trailing source map reference for offline packaging. */\n';
+    return writeFile(dest, notice + code.slice(0, -directive.length) + text.slice(code.length));
   }
   // Keep the two pdf.js notices reproducible in Git without trailing whitespace.
   if (rel === 'cmaps/LICENSE' || rel === 'standard_fonts/LICENSE_LIBERATION') {
@@ -130,7 +137,12 @@ const pdfPkg = JSON.parse(await readFile(path.join(pdfSrc, 'package.json'), 'utf
 const tessPkg = JSON.parse(await readFile(path.join(tessSrc, 'package.json'), 'utf8'));
 const coreName = pickTesseractCore();
 
+// Source maps identify the bundled modules. The license texts come from
+// the exact npm archives in the upstream 7.0.0 lockfile, including build
+// dependencies that are not installed in this extension's node_modules.
+if (tessPkg.version !== '7.0.0') throw Error('Review tesseract-notices.txt before changing Tesseract.js');
 const tessFiles = [
+  { from: path.join(root, 'scripts/tesseract-notices.txt'), to: 'tesseract-notices.txt' },
   { from: path.join(tessSrc, 'dist', 'tesseract.esm.min.js'), to: 'tesseract.esm.min.js' },
   { from: path.join(tessSrc, 'dist', 'worker.min.js'), to: 'tesseract-worker.min.js' },
   { from: path.join(coreSrc, coreName), to: 'tesseract-core-simd-lstm.wasm.js' },

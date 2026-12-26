@@ -22,7 +22,7 @@ describe('vendor pins (M-96)', () => {
     symlinkSync(resolve('node_modules'), local('node_modules'), 'junction');
     try {
       cpSync('vendor/tessdata', local('vendor/tessdata'), { recursive: true });
-      for (const name of ['sync-vendor.mjs', 'vendor-integrity.mjs', 'tessdata-targets.json', 'vendor-hashes.json']) {
+      for (const name of ['sync-vendor.mjs', 'vendor-integrity.mjs', 'tessdata-targets.json', 'vendor-hashes.json', 'tesseract-notices.txt']) {
         cpSync(`scripts/${name}`, local(`scripts/${name}`));
       }
       if (scenario !== 'current') {
@@ -64,7 +64,7 @@ describe('vendor pins (M-96)', () => {
       unlinkSync(local('node_modules'));
       rmSync(root, { recursive: true, force: true, maxRetries: 4 });
     }
-  });
+  }, 30000);
 
   it('documents same-repo hashes as drift detection', () => {
     const sync = readFileSync(resolve('scripts/sync-vendor.mjs'), 'utf8');

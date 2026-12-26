@@ -85,9 +85,25 @@ public class GatewayConfigTests : IDisposable
         Assert.Contains("futureSetting", protectedText);
         Assert.Contains("futureBackendField", protectedText);
 
+        Assert.False(await GatewayConfig.ProtectSecretsAsync());
+        Assert.Equal(protectedText, await File.ReadAllTextAsync(_path));
         var loaded = await GatewayConfig.LoadAsync();
         Assert.Equal(plainKey, loaded.Http[0].ApiKey);
         Assert.Equal(plainHeader, loaded.Http[0].Headers["Authorization"]);
+    }
+
+    [Theory]
+    [InlineData("""{"http":[{"apiKey":"$enc:bad!"}]}""")]
+    [InlineData("""{"http":[{"apiKey":"fixture","headers":{"X-Token":"$enc:AAAA"}}]}""")]
+    [InlineData("""{"futureSetting":{"TOKEN":"$enc:"}}""")]
+    public async Task UnreadableProtectedValuesAbortTheEntireUpdate(string raw)
+    {
+        await File.WriteAllTextAsync(_path, raw);
+        var before = await File.ReadAllBytesAsync(_path);
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => GatewayConfig.ProtectSecretsAsync());
+        Assert.DoesNotContain("$enc:", error.Message);
+        Assert.DoesNotContain("fixture", error.Message);
+        Assert.Equal(before, await File.ReadAllBytesAsync(_path));
     }
 
     [Fact]

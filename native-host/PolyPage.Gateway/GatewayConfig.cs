@@ -182,10 +182,7 @@ public sealed class GatewayConfig
                 }
                 if (property.Value is JsonValue value && value.TryGetValue(out string? s) && s is not null)
                 {
-                    if (SensitiveNames.Contains(property.Key) && !s.StartsWith("$enc:"))
-                    {
-                        obj[property.Key] = "$enc:" + SecretStore.Encrypt(s);
-                    }
+                    if (SensitiveNames.Contains(property.Key)) ProtectValue(obj, property.Key, s);
                 }
                 else if (property.Value is not null)
                 {
@@ -215,7 +212,7 @@ public sealed class GatewayConfig
                 }
                 if (property.Value is JsonValue value && value.TryGetValue(out string? s) && s is not null)
                 {
-                    if (SensitiveNames.Contains(property.Key) && s.StartsWith("$enc:"))
+                    if (SensitiveNames.Contains(property.Key) && s.StartsWith("$enc:", StringComparison.Ordinal))
                     {
                         obj[property.Key] = SecretStore.Decrypt(s[5..]);
                     }
@@ -235,6 +232,22 @@ public sealed class GatewayConfig
         }
     }
 
+    private static void ProtectValue(JsonObject parent, string name, string value)
+    {
+        if (!value.StartsWith("$enc:", StringComparison.Ordinal))
+        {
+            parent[name] = "$enc:" + SecretStore.Encrypt(value);
+            return;
+        }
+        // A prefix alone is not evidence the current user can read the value.
+        // Keep the original ciphertext for an idempotent, byte-preserving no-op.
+        try { _ = SecretStore.Decrypt(value[5..]); }
+        catch (Exception e) when (e is FormatException or System.Security.Cryptography.CryptographicException)
+        {
+            throw new InvalidDataException("已有受保护字段无法读取，请检查配置及 Windows 用户。", e);
+        }
+    }
+
     private static void TransformHeaderMap(JsonObject headers, bool encrypt)
     {
         foreach (var property in headers.ToList())
@@ -243,10 +256,9 @@ public sealed class GatewayConfig
                 continue;
             if (encrypt)
             {
-                if (!s.StartsWith("$enc:"))
-                    headers[property.Key] = "$enc:" + SecretStore.Encrypt(s);
+                ProtectValue(headers, property.Key, s);
             }
-            else if (s.StartsWith("$enc:"))
+            else if (s.StartsWith("$enc:", StringComparison.Ordinal))
             {
                 headers[property.Key] = SecretStore.Decrypt(s[5..]);
             }

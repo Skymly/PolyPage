@@ -27,6 +27,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="PolyPage.Gateway.Tests" />
     <ProjectReference Include="..\PolyPage.Gateway.Backends\PolyPage.Gateway.Backends.csproj" />
   </ItemGroup>
 

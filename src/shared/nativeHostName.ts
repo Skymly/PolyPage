@@ -3,9 +3,9 @@
  * Smoke uses `com.skymly.polypage.gateway.smoke`; production uses `.gateway`.
  */
 
-const ALLOWED = /^com\.skymly\.polypage\.[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)*$/;
+const ALLOWED = /^com\.skymly\.polypage\.[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)*$/;
 
-export const INVALID_NATIVE_HOST = '本地网关名称无效，请填写允许的 com.skymly.polypage.* 主机名。';
+export const INVALID_NATIVE_HOST = '本地网关名称无效，请填写允许的 com.skymly.polypage.* 主机名，只能包含小写字母、数字、下划线及分隔用的点。';
 
 /** Validate explicit input before the legacy settings reader applies defaults. */
 export function invalidNativeHost(provider: unknown): boolean {

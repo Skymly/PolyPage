@@ -12,6 +12,15 @@ describe('isAllowedNativeHostName (M-55)', () => {
     expect(isAllowedNativeHostName('com.skymly.polypage.gateway.smoke')).toBe(true);
   });
 
+  it('rejects hyphens in every component and permits underscores', () => {
+    for (const suffix of ['dev-test','gateway.dev-test','gateway.-']) {
+      const hostName = 'com.skymly.polypage.' + suffix;
+      expect(isAllowedNativeHostName(hostName)).toBe(false);
+      expect(validateImportedSettings({ providers: [{ id: 'n', type: 'native-host', hostName }] })).toBeNull();
+    }
+    expect(isAllowedNativeHostName('com.skymly.polypage.dev_test.0')).toBe(true);
+  });
+
   it('rejects arbitrary registered native hosts', () => {
     expect(isAllowedNativeHostName('com.google.chrome.example')).toBe(false);
     expect(isAllowedNativeHostName('com.skymly.polypage')).toBe(false);

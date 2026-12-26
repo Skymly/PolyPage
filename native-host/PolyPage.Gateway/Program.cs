@@ -18,9 +18,13 @@ string hostName = Installer.DefaultHostName;
 var hostNameIndex = argsList.IndexOf("--host-name");
 if (hostNameIndex >= 0)
 {
-    if (hostNameIndex + 1 >= argsList.Count || !Installer.ValidHostName(argsList[hostNameIndex + 1]))
+    var legacyAllowed = !argsList.Contains("--install") &&
+        (argsList.Contains("--uninstall") || argsList.Contains("--status"));
+    if (hostNameIndex + 1 >= argsList.Count || !(legacyAllowed
+        ? Installer.ValidExistingHostName(argsList[hostNameIndex + 1])
+        : Installer.ValidHostName(argsList[hostNameIndex + 1])))
     {
-        Console.Error.WriteLine("--host-name 需要有效的主机名。");
+        Console.Error.WriteLine("--host-name 需要有效的主机名，请使用小写字母、数字、下划线和分隔点。");
         return 1;
     }
     hostName = argsList[hostNameIndex + 1];

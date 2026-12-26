@@ -39,11 +39,15 @@ public static class Installer
     private static string FirefoxManifestPath => ManifestPaths(InstallDir, HostName).Firefox;
 
     public static bool ValidHostName(string name) =>
+        Regex.IsMatch(name, @"\A[a-z0-9_]+(?:\.[a-z0-9_]+)*\z");
+
+    // Keep paths accessible for status/removal of pre-existing legacy installs.
+    internal static bool ValidExistingHostName(string name) =>
         Regex.IsMatch(name, @"\A[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*\z");
 
     public static (string Chromium, string Firefox) ManifestPaths(string root, string name)
     {
-        if (!ValidHostName(name)) throw new ArgumentException("非法主机名", nameof(name));
+        if (!ValidExistingHostName(name)) throw new ArgumentException("非法主机名", nameof(name));
         // '@' cannot occur in a host name. Keep existing paths for ordinary hosts.
         var reserved = name.Equals("gateway", StringComparison.OrdinalIgnoreCase) ||
                        name.EndsWith(".firefox", StringComparison.OrdinalIgnoreCase);
@@ -140,6 +144,11 @@ public static class Installer
             return 1;
         }
 
+        if (!ValidHostName(HostName))
+        {
+            Console.Error.WriteLine("主机名只能包含小写字母、数字、下划线和分隔点。");
+            return 1;
+        }
         foreach (var origin in allowOrigins)
         {
             if (!IsChromeExtensionOrigin(origin))
@@ -230,32 +239,42 @@ public static class Installer
             Console.WriteLine("警告: allowed_origins 为空。请用 --allow chrome-extension://<id>/ 指定扩展来源。");
         }
 
-        // 3. Registry entries (HKCU — no elevation required).
-        foreach (var root in BrowserRegistryRoots)
+        return RegisterManifests(HostName, ManifestPath, FirefoxManifestPath, WriteRegistration, Console.Out, Console.Error);
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static void WriteRegistration(string keyPath, string path)
+    {
+        using var key = Registry.CurrentUser.CreateSubKey(keyPath);
+        key.SetValue(null, path);
+    }
+
+    internal static int RegisterManifests(string host, string chromiumPath, string firefoxPath,
+        Action<string, string> writeKey, TextWriter output, TextWriter error)
+    {
+        var registered = 0;
+        foreach (var root in BrowserRegistryRoots.Append(MozillaRegistryRoot))
         {
+            var key = $@"{root}\{host}";
             try
             {
-                using var key = Registry.CurrentUser.CreateSubKey($@"{root}\{HostName}");
-                key.SetValue(null, ManifestPath);
-                Console.WriteLine($"已注册: HKCU\\{root}\\{HostName}");
+                writeKey(key, root == MozillaRegistryRoot ? firefoxPath : chromiumPath);
+                registered++;
+                output.WriteLine($@"已注册: HKCU\{key}");
             }
             catch (Exception e)
             {
-                Console.Error.WriteLine($"注册 {root} 失败: {e.Message}");
+                error.WriteLine($"注册 {root} 失败: {e.Message}");
             }
         }
-        try
-        {
-            using var fxKey = Registry.CurrentUser.CreateSubKey($@"{MozillaRegistryRoot}\{HostName}");
-            fxKey.SetValue(null, FirefoxManifestPath);
-            Console.WriteLine($"已注册: HKCU\\{MozillaRegistryRoot}\\{HostName}");
-        }
-        catch (Exception e)
-        {
-            Console.Error.WriteLine($"注册 Mozilla NativeMessagingHosts 失败: {e.Message}");
-        }
 
-        Console.WriteLine("安装完成。请在浏览器扩展管理页重新加载扩展后测试连接。");
+        var total = BrowserRegistryRoots.Length + 1;
+        if (registered != total)
+        {
+            error.WriteLine($"安装未完成，已注册 {registered}/{total} 个浏览器。网关和清单已保留，请修复注册权限后重试。");
+            return registered == 0 ? 1 : 2;
+        }
+        output.WriteLine("安装完成。请在浏览器扩展管理页重新加载扩展后测试连接。");
         return 0;
     }
 

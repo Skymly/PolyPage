@@ -18,19 +18,20 @@ function jsonBytes(value: unknown): number {
   return new TextEncoder().encode(JSON.stringify(value)).byteLength;
 }
 
-function deepLBody(texts: string[], ctx: TranslationContext, provider: ProviderConfig): Record<string, unknown> {
+export function deepLBody(texts: string[], ctx: TranslationContext, provider: ProviderConfig): Record<string, unknown> {
   const target = toDeepLLanguage(ctx.targetLanguage);
   const source = toDeepLLanguage(ctx.sourceLanguage);
   const body: Record<string, unknown> = {
     text: texts,
     target_lang: target ?? ctx.targetLanguage,
   };
+  // ZH-HANT is a target-only variant.
   const sourceLanguage = source === 'ZH-HANT' ? 'ZH' : source;
   if (sourceLanguage) body.source_lang = sourceLanguage;
   const reference = [ctx.documentContext?.title, ctx.documentContext?.section, ctx.glossary].filter(Boolean);
   if (reference.length) body.context = reference.join('\n');
   const formality = provider.formality ?? 'default';
-  if (formality !== 'default') body.formality = formality;
+  if (formality !== 'default') body.formality = 'prefer_' + formality;
   return body;
 }
 

@@ -1,7 +1,7 @@
 import { OPENCODE_GO_URL } from '../shared/constants';
 import { isReasoningEffort, type ReasoningEffort } from '../shared/modelThinking';
 import { supportsProviderModelList, type ProviderConfig, type ProviderModel } from '../shared/types';
-import { assertHttpBaseUrl, ProviderError, providerHttpError, withTimeoutAndRetry } from './provider';
+import { apiEndpoint, compatibleHeaders, ProviderError, providerHttpError, withTimeoutAndRetry } from './provider';
 
 interface CatalogEntry {
   id?: unknown;
@@ -35,59 +35,59 @@ function modelReasoningEfforts(item: CatalogEntry, host: string): ReasoningEffor
 
 export async function listProviderModels(config: ProviderConfig): Promise<ProviderModel[]> {
   if (!supportsProviderModelList(config.type)) throw new ProviderError('config', '此服务没有模型列表接口');
-  const headers = new Headers({ Accept: 'application/json' });
-  let url: URL;
-  if (config.type === 'opencode-go') {
-    url = new URL(`${OPENCODE_GO_URL}/v1/models`);
-  } else {
-    url = assertHttpBaseUrl(config.baseUrl);
-    url.pathname = `${url.pathname.replace(/\/+$/, '')}/models`;
-    url.hash = '';
-    try {
-      for (const [name, value] of Object.entries(config.headers)) headers.set(name, value);
-      const key = config.apiKey.trim();
-      if (key && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${key}`);
-    } catch {
-      throw new ProviderError('config', '请检查 API Key 和自定义请求头格式');
-    }
-  }
+  const go = config.type === 'opencode-go';
+  const accept = { Accept: 'application/json' };
+  const headers = go ? new Headers(accept) : compatibleHeaders(config, accept);
+  const endpoint = apiEndpoint(go ? OPENCODE_GO_URL : config.baseUrl, go ? 'v1/models' : 'models');
 
   return withTimeoutAndRetry(async (signal) => {
-    const response = await fetch(url.toString(), {
-      headers, signal, credentials: 'omit', redirect: 'error', cache: 'no-store',
-    });
-    if (response.status === 404 || response.status === 405 || response.status === 501) {
-      throw providerHttpError(response, '当前地址没有模型列表接口');
-    }
-    if (response.status === 401 || response.status === 403) {
-      throw providerHttpError(response, '认证失败，请检查 API Key 和模型访问权限');
-    }
-    if (!response.ok) throw providerHttpError(response, '获取模型列表失败');
-    let json: { data?: unknown } | null;
-    try {
-      json = await response.json();
-    } catch (error) {
-      if (signal.aborted) throw error;
-      throw new ProviderError('invalid_response', '模型列表接口未返回 JSON');
-    }
-    if (!Array.isArray(json?.data)) throw new ProviderError('invalid_response', '模型列表格式无效');
-
+    const url = new URL(endpoint);
     const models = new Map<string, ProviderModel>();
-    for (const item of json.data as Array<CatalogEntry | null>) {
-      const id = typeof item?.id === 'string' ? item.id.trim() : '';
-      if (!item || !id || models.has(id)) continue;
-      if (typeof item.type === 'string' && NON_TEXT_TYPES.has(item.type)) continue;
-      const input = item.modalities?.input ?? item.input_modalities ?? item.architecture?.input_modalities;
-      const output = item.modalities?.output ?? item.output_modalities ?? item.architecture?.output_modalities;
-      if (Array.isArray(input) && !input.includes('text')) continue;
-      if (Array.isArray(output) && !output.includes('text')) continue;
-      const name = [item.name, item.display_name].find((value) => typeof value === 'string' && value.trim());
-      const reasoningEfforts = modelReasoningEfforts(item, url.hostname);
-      models.set(id, {
-        id,
-        name: typeof name === 'string' ? name.trim() : id,
-        ...(reasoningEfforts ? { reasoningEfforts } : {}),
+    const seen = new Set<string>();
+    for (;;) {
+      const response = await fetch(url.toString(), {
+        headers, signal, credentials: 'omit', redirect: 'error', cache: 'no-store',
       });
+      if (response.status === 404 || response.status === 405 || response.status === 501) {
+        throw providerHttpError(response, '当前地址没有模型列表接口');
+      }
+      if (response.status === 401 || response.status === 403) {
+        throw providerHttpError(response, '认证失败，请检查 API Key 和模型访问权限');
+      }
+      if (!response.ok) throw providerHttpError(response, '获取模型列表失败');
+      let json: { data?: unknown; has_more?: unknown; last_id?: unknown } | null;
+      try {
+        json = await response.json();
+      } catch (error) {
+        if (signal.aborted) throw error;
+        throw new ProviderError('invalid_response', '模型列表接口未返回 JSON');
+      }
+      if (!Array.isArray(json?.data)) throw new ProviderError('invalid_response', '模型列表格式无效');
+
+      for (const item of json.data as Array<CatalogEntry | null>) {
+        const id = typeof item?.id === 'string' ? item.id.trim() : '';
+        if (!item || !id || models.has(id)) continue;
+        if (typeof item.type === 'string' && NON_TEXT_TYPES.has(item.type)) continue;
+        const input = item.modalities?.input ?? item.input_modalities ?? item.architecture?.input_modalities;
+        const output = item.modalities?.output ?? item.output_modalities ?? item.architecture?.output_modalities;
+        if (Array.isArray(input) && !input.includes('text')) continue;
+        if (Array.isArray(output) && !output.includes('text')) continue;
+        const name = [item.name, item.display_name].find((value) => typeof value === 'string' && value.trim());
+        const reasoningEfforts = modelReasoningEfforts(item, url.hostname);
+        models.set(id, {
+          id,
+          name: typeof name === 'string' ? name.trim() : id,
+          ...(reasoningEfforts ? { reasoningEfforts } : {}),
+        });
+      }
+      if (json.has_more !== true) break;
+      // Never follow an arbitrary next-page URL with the provider's credentials.
+      const cursor = json.last_id;
+      if (typeof cursor !== 'string' || !cursor.trim() || seen.has(cursor) || seen.size >= 99) {
+        throw new ProviderError('invalid_response', '模型列表分页不完整，请手动输入模型 ID');
+      }
+      seen.add(cursor);
+      url.searchParams.set('after', cursor);
     }
     if (models.size === 0) throw new ProviderError('invalid_response', '服务未返回可用的文本模型');
     return [...models.values()].sort((a, b) => a.name.localeCompare(b.name));

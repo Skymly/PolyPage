@@ -696,7 +696,12 @@ function collectEditor(): boolean {
   provider.apiKey = $<HTMLInputElement>('f-apikey').value.trim();
   provider.model = $<HTMLInputElement>('f-model').value.trim();
   provider.transcriptionModel = $<HTMLInputElement>('f-transcription-model').value.trim();
-  const thinkingLevel = parseThinkingLevel($<HTMLSelectElement>('f-thinking-level').value);
+  const thinking = $<HTMLSelectElement>('f-thinking-level');
+  if (supportsProviderModelList(provider.type) && !thinking.checkValidity()) {
+    thinking.reportValidity();
+    return false;
+  }
+  const thinkingLevel = parseThinkingLevel(thinking.value);
   if (thinkingLevel && supportsProviderModelList(provider.type)) provider.thinkingLevel = thinkingLevel;
   else delete provider.thinkingLevel;
   provider.sourceLanguage = $<HTMLInputElement>('f-source').value.trim();

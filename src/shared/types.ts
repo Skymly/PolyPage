@@ -327,6 +327,7 @@ export type ErrorKind =
   | 'timeout'
   | 'auth'
   | 'rate_limit'
+  | 'quota'
   | 'server'
   | 'invalid_response'
   | 'config'

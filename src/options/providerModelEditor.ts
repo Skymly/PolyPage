@@ -1,5 +1,5 @@
 import { sendRuntime } from '../messaging/messages';
-import { minimaxThinkingLevels, parseThinkingLevel, REASONING_EFFORTS, type ThinkingLevel } from '../shared/modelThinking';
+import { supportedThinkingLevels, parseThinkingLevel, REASONING_EFFORTS, type ThinkingLevel } from '../shared/modelThinking';
 import { supportsProviderModelList, type ProviderConfig, type ProviderModel } from '../shared/types';
 
 const THINKING_LABELS: Record<ThinkingLevel, string> = {
@@ -76,10 +76,11 @@ export function setupProviderModelEditor(
     thinkingModel = thinkingModelId();
     if (!view) {
       thinking.replaceChildren();
+      thinking.setCustomValidity('');
       return;
     }
     const catalogModel = view.models.find(({ id }) => id === thinkingModel);
-    const supported = minimaxThinkingLevels(baseUrl.value, thinkingModel) ?? catalogModel?.reasoningEfforts;
+    const supported = supportedThinkingLevels(baseUrl.value, thinkingModel) ?? catalogModel?.reasoningEfforts;
     const levels = supported ?? REASONING_EFFORTS;
     const options = [{ value: '', label: '默认' }, ...levels.map((value) => ({ value, label: THINKING_LABELS[value] }))];
     const unavailable = level && !levels.includes(level);
@@ -93,6 +94,7 @@ export function setupProviderModelEditor(
       return option;
     }));
     thinking.value = level;
+    thinking.setCustomValidity(unavailable ? '请选择当前模型支持的思考级别或默认值' : '');
     thinking.disabled = levels.length === 0 && !level;
     if (unavailable) {
       thinkingHint.textContent = '当前配置的档位不在此模型的可用选项中。';

@@ -42,6 +42,7 @@ function stubBackground(initialProviders: ProviderConfig[]) {
   });
   return {
     local,
+    storage,
     alarms,
     fireAlarm: () => { if (alarm) alarmFired?.(alarm); },
     saveProviders(providers: ProviderConfig[]) {
@@ -85,8 +86,19 @@ it('starts and clears the alarm with saved settings, keeps the last good reading
   background.saveProviders([{ ...go, autoRefreshQuota: false }]);
   await vi.waitFor(() => expect(background.alarms.clear).toHaveBeenCalledTimes(1));
   expect(fetchMock).toHaveBeenCalledTimes(2);
-  background.saveProviders([]);
+  const [savedKey] = Object.keys(background.local.set.mock.calls[0][0]);
+  const other = { ...go, id: 'other', apiKey: 'other-key', autoRefreshQuota: false };
+  background.saveProviders([{ ...go, autoRefreshQuota: false }, other]);
+  fetchMock.mockResolvedValueOnce(Response.json({ usage }));
+  const otherStatus = await openCodeGoQuotaStatus(other.id, other.apiKey, true);
+  const [otherKey] = Object.keys(background.local.set.mock.calls.at(-1)![0]);
+  expect(otherKey).not.toBe(savedKey);
+  expect(background.storage.has(savedKey)).toBe(true);
+  background.saveProviders([other]);
   await vi.waitFor(() => expect(background.local.remove).toHaveBeenCalledTimes(1));
+  expect(background.local.remove).toHaveBeenCalledWith([savedKey]);
+  expect(background.storage.has(savedKey)).toBe(false);
+  expect(background.storage.get(otherKey)).toEqual(otherStatus);
   await expect(openCodeGoQuotaStatus(go.id, go.apiKey, false)).resolves.toBeNull();
 });
 

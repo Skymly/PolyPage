@@ -144,6 +144,7 @@ export function createProvider(config: ProviderConfig): TranslationProvider {
 export function classifyHttpStatus(status: number, detail = ''): ErrorKind {
   if (status === 403 && isQuotaOrRateLimitMessage(detail)) return 'rate_limit';
   if (status === 401 || status === 403) return 'auth';
+  if (status === 456) return 'quota';
   if (status === 429) return 'rate_limit';
   if (status >= 500) return 'server';
   return 'config'; // 4xx (bad request, bad model name, context too long...)
@@ -185,6 +186,26 @@ export function assertHttpBaseUrl(raw: string): URL {
     throw new ProviderError('config', 'Base URL 只支持 http/https');
   }
   return parsed;
+}
+
+export function apiEndpoint(base: string, path: string): URL {
+  const url = assertHttpBaseUrl(base);
+  url.pathname = url.pathname.replace(/\/+$/, '') + '/' + path;
+  url.hash = '';
+  return url;
+}
+
+/** A custom authorization header takes precedence regardless of its casing. */
+export function compatibleHeaders(config: ProviderConfig, defaults?: HeadersInit): Headers {
+  try {
+    const headers = new Headers(defaults);
+    for (const [name, value] of Object.entries(config.headers)) headers.set(name, value);
+    const key = config.apiKey.trim();
+    if (key && !headers.has('Authorization')) headers.set('Authorization', 'Bearer ' + key);
+    return headers;
+  } catch {
+    throw new ProviderError('config', '请检查 API Key 和自定义请求头格式');
+  }
 }
 
 export function httpApiBase(raw: string): string {
@@ -268,6 +289,7 @@ export function toProviderError(e: unknown): ProviderError {
 function httpFailureHint(kind: ErrorKind): string {
   switch (kind) {
     case 'auth': return '请检查认证信息与访问权限';
+    case 'quota': return '已达到用量上限，请检查账户或密钥额度，额度恢复后再试';
     case 'rate_limit': return '请求受限，请检查额度或稍后重试';
     case 'server': return '服务暂不可用，请稍后重试';
     default: return '请检查请求参数、模型与接口地址';

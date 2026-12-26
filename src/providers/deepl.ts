@@ -7,10 +7,11 @@
  */
 import { DEFAULT_BASE_URLS } from '../shared/constants';
 import type { ProviderConfig } from '../shared/types';
+import { deepLBody } from './batch-limits';
 import { toDeepLLanguage } from './langCodes';
 import {
   ProviderError,
-  httpApiBase,
+  apiEndpoint,
   providerHttpError,
   readApiErrorMessage,
   registerProviderFactory,
@@ -36,22 +37,8 @@ export class DeepLProvider implements TranslationProvider {
     if (!target) {
       throw new ProviderError('config', 'DeepL 不支持自动检测目标语言，请设置目标语言');
     }
-    const source = toDeepLLanguage(ctx.sourceLanguage);
-    // DeepL marks ZH-HANT as target-only. Traditional Chinese remains a valid
-    // target variant, while source input must use the base ZH code.
-    const sourceLanguage = source === 'ZH-HANT' ? 'ZH' : source;
-
-    const baseUrl = httpApiBase(this.config.baseUrl.trim() || DEFAULT_BASE_URLS.deepl);
-    const url = `${baseUrl}/v2/translate`;
-    const body: Record<string, unknown> = {
-      text: texts,
-      target_lang: target,
-    };
-    if (sourceLanguage) body.source_lang = sourceLanguage;
-    const reference = [ctx.documentContext?.title, ctx.documentContext?.section, ctx.glossary].filter(Boolean);
-    if (reference.length) body.context = reference.join('\n');
-    const formality = this.config.formality ?? 'default';
-    if (formality !== 'default') body.formality = formality;
+    const url = apiEndpoint(this.config.baseUrl.trim() || DEFAULT_BASE_URLS.deepl, 'v2/translate').href;
+    const body = deepLBody(texts, ctx, this.config);
 
     const json = await withTimeoutAndRetry(
       async (innerSignal) => {

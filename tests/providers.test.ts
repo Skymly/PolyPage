@@ -137,7 +137,7 @@ describe('DeepL provider', () => {
       text: ['Hello, world', 'Second'],
       target_lang: 'ZH',
       source_lang: 'EN',
-      formality: 'more',
+      formality: 'prefer_more',
       context: 'Manual\nGreetings\nHello = 您好',
     });
   });
@@ -355,7 +355,7 @@ describe('OpenAI-compatible transcribe', () => {
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         captured.push({
           url: typeof input === 'string' ? input : input.toString(),
-          auth: (init?.headers as Record<string, string> | undefined)?.Authorization,
+          auth: new Headers(init?.headers).get('Authorization') ?? undefined,
           form: init?.body as FormData,
         });
         return new Response(

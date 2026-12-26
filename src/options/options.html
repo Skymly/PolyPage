@@ -219,12 +219,13 @@
               <h4>DeepL 专属配置</h4>
               <div class="grid">
                 <div class="field">
-                  <label>Formality（语气正式度）</label>
-                  <select id="f-formality">
-                    <option value="default">default（默认）</option>
-                    <option value="more">more（更正式）</option>
-                    <option value="less">less（更随意）</option>
+                  <label for="f-formality">Formality（语气正式度）</label>
+                  <select id="f-formality" aria-describedby="formality-hint">
+                    <option value="default">默认</option>
+                    <option value="more">优先使用更正式的语气</option>
+                    <option value="less">优先使用更随意的语气</option>
                   </select>
+                  <p class="hint" id="formality-hint">目标语不支持正式度时，DeepL 将使用默认语气。</p>
                 </div>
               </div>
             </div>

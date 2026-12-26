@@ -50,7 +50,7 @@ import {
   translateSelection,
   translationMemoryStats,
 } from './translationRequests';
-import { GET_BODY_AUTH_ERROR, invalidGetAuth } from '../shared/providerValidation';
+import { GET_BODY_AUTH_ERROR, invalidGetAuth, invalidThinkingLevel, THINKING_LEVEL_ERROR } from '../shared/providerValidation';
 import { INVALID_NATIVE_HOST, invalidNativeHost } from '../shared/nativeHostName';
 import { computeOcrAvailable, ocrUnavailableReason, tesseractRuntimeAvailable } from '../shared/tesseractRuntime';
 
@@ -189,6 +189,14 @@ chrome.runtime.onMessage.addListener(
             const next = await persistSettings(current => {
               const candidate = base ? mergeSettingsDraft(incoming, base, current) : incoming;
               if (candidate.providers.some(invalidGetAuth)) throw new ProviderError('config', GET_BODY_AUTH_ERROR);
+              for (const provider of candidate.providers.filter(invalidThinkingLevel)) {
+                // Keep pre-existing settings editable while refusing new incompatible combinations.
+                const old = current.providers.find(p => p.id === provider.id);
+                if (!old || old.type !== provider.type || old.model !== provider.model ||
+                    old.baseUrl !== provider.baseUrl || old.thinkingLevel !== provider.thinkingLevel) {
+                  throw new ProviderError('config', provider.name + '：' + THINKING_LEVEL_ERROR);
+                }
+              }
               return applyFullSettingsSave(candidate, current, message.replaceAll ? 'replace' : 'merge-packs');
             });
             await setupContextMenus(next);

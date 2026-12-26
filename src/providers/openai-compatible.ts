@@ -9,14 +9,16 @@
  */
 import type { ProviderConfig } from '../shared/types';
 import { asrRequestTimeoutMs } from '../shared/constants';
-import { minimaxThinkingLevels } from '../shared/modelThinking';
+import { THINKING_LEVEL_ERROR } from '../shared/providerValidation';
+import { isKimiK3, supportedThinkingLevels } from '../shared/modelThinking';
 import { minimaxHostHint, hostnameOfUrl } from '../shared/sanitize';
 import { parseBatchTranslation, renderTemplate } from '../shared/utils';
 import { buildVisionRequest, buildVisionUserPrompt } from '../shared/visionRequest';
 import {
   ProviderError,
   classifyHttpStatus,
-  httpApiBase,
+  apiEndpoint,
+  compatibleHeaders,
   parseRetryAfterMs,
   readApiErrorMessage,
   registerProviderFactory,
@@ -101,12 +103,8 @@ export class OpenAICompatibleProvider implements TranslationProvider {
         ? config.userPromptTemplate
         : 'Translate the following text from {{sourceLanguage}} to {{targetLanguage}}:\n\n{{text}}';
     const userContent = renderTemplate(template, this.templateVars(ctx, { text, texts: text }));
-    const url = `${httpApiBase(config.baseUrl)}/chat/completions`;
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      ...(config.apiKey.trim() !== '' ? { Authorization: `Bearer ${config.apiKey}` } : {}),
-      ...config.headers,
-    };
+    const url = apiEndpoint(config.baseUrl, 'chat/completions').href;
+    const headers = compatibleHeaders(config, { 'Content-Type': 'application/json' });
     const body = JSON.stringify({
       model: config.model,
       stream: true,
@@ -301,12 +299,8 @@ export class OpenAICompatibleProvider implements TranslationProvider {
       throw new ProviderError('config', '未配置 API Key，请先在设置页填写');
     }
     const prompt = buildVisionUserPrompt(ctx);
-    const url = `${httpApiBase(config.baseUrl)}/chat/completions`;
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      ...(config.apiKey.trim() !== '' ? { Authorization: `Bearer ${config.apiKey}` } : {}),
-      ...config.headers,
-    };
+    const url = apiEndpoint(config.baseUrl, 'chat/completions').href;
+    const headers = compatibleHeaders(config, { 'Content-Type': 'application/json' });
     const body = JSON.stringify({
       ...buildVisionRequest(config.model, config.temperature, config.maxTokens, prompt, dataUrl),
       ...this.generationOptions(),
@@ -356,11 +350,9 @@ export class OpenAICompatibleProvider implements TranslationProvider {
       throw new ProviderError('config', '未配置 API Key，请先在设置页填写');
     }
     const transcriptionModel = timestampModel(config);
-    const url = `${httpApiBase(config.baseUrl)}/audio/transcriptions`;
-    const headers: Record<string, string> = {
-      ...(config.apiKey.trim() !== '' ? { Authorization: `Bearer ${config.apiKey}` } : {}),
-      ...config.headers,
-    };
+    const url = apiEndpoint(config.baseUrl, 'audio/transcriptions').href;
+    const headers = compatibleHeaders(config);
+    headers.delete('Content-Type'); // fetch supplies the multipart boundary.
     const ext = input.mime.includes('mp4') ? 'mp4' : input.mime.includes('mpeg') ? 'mp3' : 'webm';
     const copy = new Uint8Array(input.bytes.byteLength);
     copy.set(input.bytes);
@@ -401,16 +393,8 @@ export class OpenAICompatibleProvider implements TranslationProvider {
     return host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || host === '[::1]';
   }
 
-  private isKimiK3Model(): boolean {
-    const host = hostnameOfUrl(this.config.baseUrl);
-    return (
-      (host === 'api.moonshot.cn' || host === 'platform.kimi.com') &&
-      /^kimi-k3(?:\.|$)/i.test(this.config.model.trim())
-    );
-  }
-
   private generationOptions(): Record<string, unknown> {
-    if (this.isKimiK3Model()) {
+    if (isKimiK3(this.config.baseUrl, this.config.model)) {
       return {
         temperature: undefined,
         max_tokens: undefined,
@@ -427,12 +411,11 @@ export class OpenAICompatibleProvider implements TranslationProvider {
 
   private extraModelOptions(): Record<string, unknown> {
     const { baseUrl, model, thinkingLevel, maxTokens, temperature } = this.config;
-    if (this.isKimiK3Model()) {
-      return thinkingLevel === 'low' || thinkingLevel === 'high' || thinkingLevel === 'max'
-        ? { reasoning_effort: thinkingLevel }
-        : {};
+    const levels = supportedThinkingLevels(baseUrl, model);
+    if (thinkingLevel && levels && !levels.includes(thinkingLevel)) {
+      throw new ProviderError('config', THINKING_LEVEL_ERROR);
     }
-    if (minimaxThinkingLevels(baseUrl, model)?.includes('enabled')) {
+    if (levels?.includes('enabled')) {
       return thinkingLevel && thinkingLevel !== 'none'
         ? { thinking: { type: 'adaptive' }, reasoning_split: true }
         : { thinking: { type: 'disabled' } };
@@ -498,6 +481,8 @@ export class OpenAICompatibleProvider implements TranslationProvider {
       sourceLanguage: ctx.sourceLanguage,
       targetLanguage: ctx.targetLanguage,
       domain: ctx.domain ?? '',
+      documentTitle: ctx.documentContext?.title ?? '',
+      section: ctx.documentContext?.section ?? '',
       glossary: ctx.glossary ?? '',
       ...extra,
     };
@@ -549,7 +534,7 @@ export class OpenAICompatibleProvider implements TranslationProvider {
       : renderTemplate(`Translate the following ${texts.length} texts from {{sourceLanguage}} to {{targetLanguage}}.
 Return ONLY a JSON array of exactly ${texts.length} translated strings, in the same order. Do not output anything else.
 
-${numbered}`, vars);
+{{texts}}`, vars);
 
     const content = await this.chat(userContent, ctx, signal);
     const parsed = parseBatchTranslation(content, texts.length);
@@ -568,12 +553,8 @@ ${numbered}`, vars);
     if (config.apiKey.trim() === '' && !this.isLocalEndpoint()) {
       throw new ProviderError('config', '未配置 API Key，请先在设置页填写');
     }
-    const url = `${httpApiBase(config.baseUrl)}/chat/completions`;
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      ...(config.apiKey.trim() !== '' ? { Authorization: `Bearer ${config.apiKey}` } : {}),
-      ...config.headers,
-    };
+    const url = apiEndpoint(config.baseUrl, 'chat/completions').href;
+    const headers = compatibleHeaders(config, { 'Content-Type': 'application/json' });
     const body = JSON.stringify({
       model: config.model,
       stream: false,
@@ -625,6 +606,13 @@ export function parseTranscriptionResponse(raw: string, contentType: string | nu
 } {
   const trimmed = raw.trim();
   if (trimmed === '') throw new ProviderError('invalid_response', '转写接口返回了空内容');
+  const mime = contentType?.split(';')[0].trim().toLowerCase();
+  const jsonType = mime === 'application/json' || mime?.endsWith('+json');
+  if ((mime && !jsonType && mime !== 'text/plain') ||
+      /^(?:<!doctype\s+html|<html\b|<head\b|<body\b|<form\b)/i.test(trimmed)) {
+    throw new ProviderError('invalid_response', '转写接口返回的内容类型无效，请检查服务地址');
+  }
+  if (!jsonType && !/^(?:\{|\[\s*["{[])/.test(trimmed)) return { text: trimmed };
   try {
     const json: unknown = JSON.parse(trimmed);
     if (json && typeof json === 'object') {
@@ -656,15 +644,7 @@ export function parseTranscriptionResponse(raw: string, contentType: string | nu
     throw new ProviderError('invalid_response', '转写接口返回的 JSON 缺少有效内容');
   } catch (e) {
     if (e instanceof ProviderError) throw e;
-    if (e instanceof SyntaxError) {
-      // Some compatible servers omit the JSON header. Never show a truncated
-      // object as a caption; keep ordinary text such as "[Music] ..." valid.
-      if (/(?:\/|\+)json\s*(?:;|$)/i.test(contentType ?? '') || /^(?:\{|\[\s*["{[])/.test(trimmed)) {
-        throw new ProviderError('invalid_response', '转写接口返回的 JSON 损坏');
-      }
-      return { text: trimmed };
-    }
-    throw new ProviderError('invalid_response', '转写接口返回的结构无效');
+    throw new ProviderError('invalid_response', '转写接口返回的 JSON 损坏');
   }
 }
 

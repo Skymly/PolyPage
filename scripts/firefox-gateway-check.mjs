@@ -23,7 +23,7 @@ import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { firefoxExitCode, firefoxProbeFailure, verifiedFallback, verifiedNativeFixture } from './firefox-gateway-probe.mjs';
+import { firefoxExitCode, firefoxProbeFailure, verifiedFallback, verifiedNativeConfirmation, verifiedNativeFixture } from './firefox-gateway-probe.mjs';
 import { GECKO_ID } from './manifest-firefox.mjs';
 import { installPacks, optionalPacks, verifyWorkerPacks } from './ocr-worker-probe.mjs';
 
@@ -47,7 +47,7 @@ if (fixtureHost && (missing || process.platform !== 'win32')) {
 const HOST_NAME = missing ? `com.skymly.polypage.gateway.missing_${randomUUID().replaceAll('-', '')}`
   : fixtureHost ? `com.skymly.polypage.gateway.fixture_${randomUUID().replaceAll('-', '')}`
   : process.env.FX_GATEWAY_HOST_NAME || 'com.skymly.polypage.gateway';
-if (!/^com\.skymly\.polypage\.[a-z][a-z0-9._-]*$/.test(HOST_NAME)) throw new Error('Invalid test gateway host');
+if (!/^com\.skymly\.polypage\.[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)*$/.test(HOST_NAME)) throw new Error('Invalid test gateway host');
 const EXPECTED_TRANSLATION = fixtureHost ? 'Firefox native fixture translation.' : process.env.FX_GATEWAY_EXPECTED_TRANSLATION;
 
 function unwrapMarionette(x) {
@@ -512,7 +512,7 @@ try {
     if (missing || probe?.status?.installed === false) {
       result.fallbackVerified = verifiedFallback(probe, fallbackRequests);
       if (!result.fallbackVerified) result.failed = true;
-    } else if (fallbackRequests || !probe?.reason?.includes('protocol 2')) {
+    } else if (fallbackRequests || !verifiedNativeConfirmation(probe)) {
       result.degraded ||= 'Options has not confirmed protocol 2';
     }
     if (result.degraded) console.log('DEGRADED', result.degraded);

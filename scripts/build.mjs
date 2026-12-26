@@ -12,14 +12,14 @@
  */
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { verifyVendor, verifyManifest } from './vendor-integrity.mjs';
+import { verifyVendor } from './vendor-integrity.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { writeFirefoxDist, GECKO_ID } from './manifest-firefox.mjs';
+import { GECKO_ID, prepareFirefoxDist } from './manifest-firefox.mjs';
+import { stagePackages } from './package-output.mjs';
 import { generateIcons } from './generate-icons.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const dist = path.join(root, 'dist');
 
 const shared = {
   target: 'chrome116',
@@ -27,7 +27,7 @@ const shared = {
   minify: true,
 };
 
-async function buildPage(name) {
+async function buildPage(dist, name) {
   await build({
     root,
     configFile: false,
@@ -35,7 +35,7 @@ async function buildPage(name) {
     publicDir: false, // static assets are copied once by copyStatic()
     build: {
       ...shared,
-      outDir: `dist/${name}`,
+      outDir: path.join(dist, name),
       emptyOutDir: false,
       rolldownOptions: {
         input: { [name]: path.join(root, `src/${name}/${name}.html`) },
@@ -52,17 +52,17 @@ async function buildPage(name) {
   }
 }
 
-async function buildPages() {
-  await buildPage('popup');
-  await buildPage('options');
-  await buildPage('offscreen');
+async function buildPages(dist) {
+  await buildPage(dist, 'popup');
+  await buildPage(dist, 'options');
+  await buildPage(dist, 'offscreen');
 }
 
 /**
  * PDF bilingual reader page (3.0 pillar E). Built like popup/options, but the
  * html file name differs from the folder name (pdf-viewer.html in src/viewer).
  */
-async function buildViewer() {
+async function buildViewer(dist) {
   await build({
     root,
     configFile: false,
@@ -70,7 +70,7 @@ async function buildViewer() {
     publicDir: false,
     build: {
       ...shared,
-      outDir: 'dist/viewer',
+      outDir: path.join(dist, 'viewer'),
       emptyOutDir: false,
       rolldownOptions: {
         input: { 'pdf-viewer': path.join(root, 'src/viewer/pdf-viewer.html') },
@@ -94,7 +94,7 @@ async function buildViewer() {
  * to dist/vendor (including nested tessdata/, cmaps/ and standard_fonts/).
  * Same-repo hashes are drift detection, not tamper-proofing.
  */
-async function copyVendor(vendorDir, spec) {
+async function copyVendor(dist, vendorDir, spec) {
   const files = Object.keys(spec.files);
   await mkdir(path.join(dist, 'vendor'), { recursive: true });
   await mkdir(path.join(dist, 'vendor', 'tessdata'), { recursive: true });
@@ -107,13 +107,13 @@ async function copyVendor(vendorDir, spec) {
   console.log(`    vendor pdf.js v${spec.pdfjsVersion}${tessLabel} verified (${files.length} files) and copied`);
 }
 
-async function buildBackground() {
+async function buildBackground(dist) {
   await build({
     root,
     configFile: false,
     build: {
       ...shared,
-      outDir: 'dist',
+      outDir: dist,
       emptyOutDir: false,
       lib: {
         entry: path.join(root, 'src/background/service-worker.ts'),
@@ -127,13 +127,13 @@ async function buildBackground() {
   });
 }
 
-async function buildContent() {
+async function buildContent(dist) {
   await build({
     root,
     configFile: false,
     build: {
       ...shared,
-      outDir: 'dist',
+      outDir: dist,
       emptyOutDir: false,
       lib: {
         name: 'PolyPageContent',
@@ -148,7 +148,7 @@ async function buildContent() {
   });
 }
 
-async function copyStatic() {
+async function copyStatic(dist) {
   await generateIcons(path.join(root, 'public/icons'));
   await cp(path.join(root, 'public/manifest.json'), path.join(dist, 'manifest.json'));
   await cp(path.join(root, 'public/icons'), path.join(dist, 'icons'), { recursive: true });
@@ -156,70 +156,24 @@ async function copyStatic() {
   await cp(path.join(root, 'src/styles/content.css'), path.join(dist, 'styles/content.css'));
 }
 
-async function verifyDist(dir, spec) {
-  const required = [
-    'manifest.json',
-    'background.js',
-    'content.js',
-    'popup/popup.html',
-    'options/options.html',
-    'offscreen/offscreen.html',
-    'viewer/pdf-viewer.html',
-    'viewer/pdf-worker.mjs',
-    'viewer/compat.mjs',
-    'vendor/pdf.min.mjs',
-    'vendor/pdf.worker.min.mjs',
-    'vendor/cmaps/UniGB-UCS2-H.bcmap',
-    'vendor/standard_fonts/LiberationSans-Regular.ttf',
-    'vendor/tesseract.esm.min.js',
-    'vendor/tesseract-worker.min.js',
-    'vendor/tesseract-core-simd-lstm.wasm.js',
-    'vendor/tessdata/eng.traineddata',
-    'vendor/tessdata/chi_sim.traineddata',
-    'styles/content.css',
-    'icons/icon16.png',
-    'icons/icon32.png',
-    'icons/icon48.png',
-    'icons/icon128.png',
-  ];
-  const missing = [];
-  for (const rel of required) {
-    const p = path.join(dir, rel);
-    if (!existsSync(p)) missing.push(rel);
-  }
-  if (missing.length > 0) {
-    throw new Error(`dist verification failed, missing: ${missing.join(', ')}`);
-  }
-  await verifyManifest(dir);
-  await verifyVendor(path.join(dir, 'vendor'), spec);
-}
-
 const vendorDir = path.join(root, 'vendor');
 const spec = JSON.parse(await readFile(path.join(root, 'scripts/vendor-hashes.json'), 'utf8'));
 await verifyVendor(vendorDir, spec);
 const { build } = await import('vite');
-await rm(dist, { recursive: true, force: true });
-console.log('[1/7] Building popup/options pages...');
-await buildPages();
-console.log('[2/7] Building PDF viewer page...');
-await buildViewer();
-console.log('[3/7] Building background service worker...');
-await buildBackground();
-console.log('[4/7] Building content script...');
-await buildContent();
-console.log('[5/7] Generating icons + copying static assets + verifying vendor pdf.js / tesseract...');
-await copyStatic();
-await copyVendor(vendorDir, spec);
-console.log('[6/7] Verifying dist...');
-await verifyDist(dist, spec);
-console.log('[7/7] Writing dist-firefox/ (gecko.id + event-page background)...');
-const fx = await writeFirefoxDist(dist, path.join(root, 'dist-firefox'));
-await verifyDist(fx.outDir, spec);
-const fxManifest = JSON.parse(await readFile(path.join(fx.outDir, 'manifest.json'), 'utf8'));
-if (fxManifest.browser_specific_settings?.gecko?.id !== GECKO_ID) {
-  throw new Error('dist-firefox manifest missing gecko.id');
-}
-if (!Array.isArray(fxManifest.background?.scripts) || fxManifest.background.scripts.length === 0) {
-  throw new Error('dist-firefox manifest missing background.scripts');
-}
-console.log(`Build complete: dist/ (Chrome/Edge) and ${fx.outDir} (Firefox, ${fx.geckoId}) are ready.`);
+const firefox = path.join(root, 'dist-firefox');
+await stagePackages([path.join(root, 'dist'), firefox], async (dist, candidate) => {
+  console.log('[1/7] Building popup/options pages...');
+  await buildPages(dist);
+  console.log('[2/7] Building PDF viewer page...');
+  await buildViewer(dist);
+  console.log('[3/7] Building background service worker...');
+  await buildBackground(dist);
+  console.log('[4/7] Building content script...');
+  await buildContent(dist);
+  console.log('[5/7] Generating icons + copying static assets + verifying vendor pdf.js / tesseract...');
+  await copyStatic(dist);
+  await copyVendor(dist, vendorDir, spec);
+  console.log('[6/7] Verifying dist...');
+  await prepareFirefoxDist(dist, candidate, () => console.log('[7/7] Writing dist-firefox/ (gecko.id + event-page background)...'));
+});
+console.log(`Build complete: dist/ (Chrome/Edge) and ${firefox} (Firefox, ${GECKO_ID}) are ready.`);

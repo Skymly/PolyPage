@@ -3,7 +3,7 @@
  * Firefox gecko.id stays aligned with the native-host installer (spec 4.1 §7.2).
  * M-92: assert the written dist-firefox manifest, not just source toContain.
  */
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -42,6 +42,7 @@ describe('dist-firefox manifest (M-92)', () => {
       path.join(dist, 'manifest.json'),
       JSON.stringify({
         manifest_version: 3,
+        description: 'Complete Firefox packaging fixture',
         background: { service_worker: 'background.js', type: 'module' },
         permissions: ['storage', 'nativeMessaging', 'offscreen'],
         host_permissions: ['<all_urls>'],
@@ -49,11 +50,24 @@ describe('dist-firefox manifest (M-92)', () => {
       }),
     );
     const out = path.join(rootDir, 'dist-firefox');
+    await expect(writeFirefoxDist(dist, out)).rejects.toThrow(/popup\.html/);
+    cpSync('vendor', path.join(dist, 'vendor'), { recursive: true });
+    const write = (name, content = '/* fixture */') => {
+      const target = path.join(dist, name);
+      mkdirSync(path.dirname(target), { recursive: true });
+      writeFileSync(target, content);
+    };
+    for (const file of ['background.js', 'content.js', 'styles/content.css', 'viewer/pdf-worker.mjs',
+      'viewer/compat.mjs', ...[16, 32, 48, 128].map(size => `icons/icon${size}.png`)]) write(file);
+    for (const file of ['popup/popup.html', 'options/options.html', 'offscreen/offscreen.html', 'viewer/pdf-viewer.html']) {
+      write(file, '<script src="./entry.js"></script>');
+      write(path.join(path.dirname(file), 'entry.js'));
+    }
     await writeFirefoxDist(dist, out);
     const manifest = JSON.parse(readFileSync(path.join(out, 'manifest.json'), 'utf8'));
     expect(manifest.browser_specific_settings.gecko.id).toBe(GECKO_ID);
     expect(manifest.background).toEqual({ scripts: ['background.js'], type: 'module' });
     expect(manifest.permissions).toEqual(['storage', 'nativeMessaging']);
     expect(manifest.host_permissions).toEqual(['<all_urls>']);
-  });
+  }, 30000);
 });

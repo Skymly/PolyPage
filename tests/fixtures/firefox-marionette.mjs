@@ -46,8 +46,10 @@ const server = createServer(socket => {
       } else {
         if (scenario === 'probe-timeout') return;
         value = {
-          status: scenario === 'missing-status' ? null : { installed: true, protocol: scenario === 'stale' ? 1 : 2 },
-          reason: 'connected protocol 2',
+          status: scenario === 'missing-status' ? null : {
+            installed: true, browser: 'firefox', probe: 'ok', protocol: scenario === 'stale' ? 1 : 2,
+          },
+          reason: '✓ 网关已连接 protocol 2', compat: 'Firefox：connectNative ping 成功。',
           translate: { results: scenario === 'missing-result' ? {} : { fx1: scenario === 'wrong-result' ? 'other' : 'expected' } },
         };
       }

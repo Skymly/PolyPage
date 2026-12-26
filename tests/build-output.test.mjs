@@ -13,7 +13,7 @@ const manifest = JSON.parse(readFileSync('public/manifest.json', 'utf8'));
 function build(corrupt) {
   const args = corrupt ? ['--import', new URL('./fixtures/corrupt-dist.mjs', import.meta.url).href] : [];
   const run = spawnSync(process.execPath, [...args, 'scripts/build.mjs'], {
-    cwd: root, encoding: 'utf8', env: { ...process.env, TEST_DEST: corrupt ?? '' },
+    cwd: root, encoding: 'utf8', timeout: 30000, env: { ...process.env, TEST_DEST: corrupt ?? '' },
   });
   if (run.error) throw run.error;
   return run;
@@ -23,7 +23,7 @@ beforeAll(() => {
     cpSync(name, local(name), { recursive: true });
   }
   mkdirSync(local('scripts'));
-  for (const name of ['build.mjs', 'vendor-integrity.mjs', 'manifest-firefox.mjs', 'generate-icons.mjs', 'vendor-hashes.json']) {
+  for (const name of ['build.mjs', 'vendor-integrity.mjs', 'manifest-firefox.mjs', 'package-output.mjs', 'generate-icons.mjs', 'vendor-hashes.json']) {
     cpSync(`scripts/${name}`, local(`scripts/${name}`));
   }
   symlinkSync(path.resolve('node_modules'), local('node_modules'), 'junction');
@@ -53,11 +53,18 @@ it('rejects damaged training data before generating bundles', () => {
     expect(run.stdout).not.toContain('[1/7]');
   } finally { writeFileSync(src, original); }
 });
-it.each(['dist', 'dist-firefox'])('detects damage in the final %s', dest => {
+it.each(['dist', 'dist-firefox', 'publish'])('keeps both packages when %s fails', dest => {
+  for (const dir of ['dist', 'dist-firefox']) {
+    mkdirSync(local(dir), { recursive: true });
+    writeFileSync(local(`${dir}/previous.txt`), 'last good package');
+  }
   const run = build(dest);
   expect(run.status, run.stderr).toBe(1);
-  expect(run.stderr).toMatch(/hash mismatch for tessdata\/eng/);
+  expect(run.stderr).toMatch(dest === 'publish' ? /simulated Firefox publish failure/ : /hash mismatch for tessdata\/eng/);
   expect(run.stdout).toContain(dest === 'dist' ? '[6/7]' : '[7/7]');
+  for (const dir of ['dist', 'dist-firefox']) {
+    expect(read(`${dir}/previous.txt`).toString()).toBe('last good package');
+  }
 }, 30000);
 it('rejects 133 characters, and accepts 132', async () => {
   for (const length of [133, 132]) {
@@ -70,8 +77,17 @@ it('rejects 133 characters, and accepts 132', async () => {
       const run = build();
       expect(run.status, run.stderr).toBe(0);
       for (const dir of ['dist', 'dist-firefox']) {
-        await verifyManifest(local(dir));
-        expect(JSON.parse(read(`${dir}/manifest.json`)).description.length).toBe(132);
+        const packaged = await verifyManifest(local(dir));
+        expect(packaged.description.length).toBe(132);
+        expect(packaged.permissions).toEqual(dir === 'dist'
+          ? ['storage', 'nativeMessaging', 'contextMenus', 'offscreen', 'alarms']
+          : ['storage', 'nativeMessaging', 'contextMenus', 'alarms']);
+        expect(packaged.optional_permissions).toEqual(['webNavigation']);
+        expect(packaged.host_permissions).toEqual(['<all_urls>']);
+        if (dir === 'dist-firefox') {
+          expect(packaged.browser_specific_settings.gecko.id).toBe('polypage@skymly.com');
+          expect(packaged.background).toEqual({ scripts: ['background.js'], type: 'module' });
+        }
         expect(existsSync(local(`${dir}/vendor/tesseract-core-simd-lstm.wasm`))).toBe(false);
         for (const file of requiredNotices) {
           expect(read(`${dir}/vendor/${file}`).equals(read(`vendor/${file}`)), file).toBe(true);
@@ -83,6 +99,55 @@ it('rejects 133 characters, and accepts 132', async () => {
     }
   }
 }, 60000);
+
+it('standalone Firefox packaging validates both copies and keeps the last good output on failure', () => {
+  const built = build();
+  expect(built.status, built.stderr).toBe(0);
+  const run = (fault = '') => {
+    // A blocked synchronous child also blocks Vitest's own test timer.
+    const child = spawnSync(process.execPath, [
+      ...fault ? ['--import', new URL('./fixtures/corrupt-dist.mjs', import.meta.url).href] : [],
+      'scripts/manifest-firefox.mjs',
+    ], { cwd: root, encoding: 'utf8', timeout: 30000, env: { ...process.env, TEST_DEST: fault } });
+    if (child.error) throw child.error;
+    return child;
+  };
+  const marker = local('dist-firefox/previous.txt');
+  const previous = read('dist-firefox/manifest.json');
+  writeFileSync(marker, 'last good package');
+  function preserved(result, failure) {
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stderr).toMatch(failure);
+    expect(result.stdout).not.toContain('package ready');
+    expect(readFileSync(marker, 'utf8')).toBe('last good package');
+    expect(read('dist-firefox/manifest.json').equals(previous)).toBe(true);
+    expect(read('dist-firefox/background.js').length).toBeGreaterThan(0);
+  }
+  const popupScript = read('dist/popup/popup.html').toString().match(/src="\.\/(assets\/[^"]+\.js)"/)?.[1];
+  expect(popupScript).toBeTruthy();
+  for (const file of ['background.js', 'content.js', 'viewer/pdf-worker.mjs', 'vendor/worker.min.js.LICENSE.txt',
+    `popup/${popupScript}`]) {
+    const target = local('dist/' + file);
+    renameSync(target, target + '.bak');
+    try { preserved(run(), /missing|ENOENT/i); } finally { renameSync(target + '.bak', target); }
+  }
+  const source = local('dist/manifest.json');
+  const original = readFileSync(source);
+  try {
+    const corrupt = JSON.parse(original);
+    delete corrupt.background;
+    writeFileSync(source, JSON.stringify(corrupt));
+    preserved(run(), /background/);
+  } finally { writeFileSync(source, original); }
+  preserved(run('read-failure'), /Error: simulated read failure/);
+  expect(read('read-completed.txt').toString()).toBe('closed');
+  preserved(run('dist-firefox'), /hash mismatch/);
+  preserved(run('publish'), /simulated Firefox publish failure/);
+  const good = run();
+  expect(good.status, good.stderr).toBe(0);
+  expect(existsSync(marker)).toBe(false);
+  expect(read('dist-firefox/manifest.json').equals(previous)).toBe(true);
+}, 120000);
 
 it('composites generated PNG edges with straight alpha at every size', async () => {
   const { generateIcons } = await import('../scripts/generate-icons.mjs');

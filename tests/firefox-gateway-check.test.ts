@@ -18,7 +18,7 @@ describe('firefox-gateway-check exit codes (M-92)', () => {
     const root = mkdtempSync(path.join(tmpdir(), 'pp-fx-cli-'));
     try {
       mkdirSync(path.join(root, 'scripts'));
-      for (const file of ['firefox-gateway-check', 'firefox-gateway-probe', 'manifest-firefox', 'test-isolation', 'ocr-worker-probe']) {
+      for (const file of ['firefox-gateway-check', 'firefox-gateway-probe', 'manifest-firefox', 'package-output', 'test-isolation', 'ocr-worker-probe']) {
         cpSync(`scripts/${file}.mjs`, path.join(root, 'scripts', `${file}.mjs`));
       }
       mkdirSync(path.join(root, 'dist-firefox'));
@@ -55,11 +55,21 @@ describe('firefox-gateway-check exit codes (M-92)', () => {
     expect(firefoxExitCode(state, expected)).toBe(code);
   });
   it('requires both a real fallback request and a UI reason', () => {
-    const fallback = { status: { installed: false }, reason: '未检测到网关', compat: 'missing',
+    const reason = '未连接。Firefox 需安装器写入 HKCU\\Software\\Mozilla\\NativeMessagingHosts，且 allowed_extensions 包含 polypage@skymly.com（与 dist-firefox gecko.id 一致）。';
+    const fallback = { status: { installed: false, probe: 'missing', error: '未连接', browser: 'firefox', reason },
+      reason: `✗ 未检测到网关：${reason}`, compat: reason,
       translate: { actualProviderId: 'fx-fallback', results: { fx1: 'Firefox loopback fallback.' } } };
     expect(verifiedFallback(fallback, 1)).toBe(true);
     expect(verifiedFallback(fallback, 0)).toBe(false);
     expect(verifiedFallback({ ...fallback, compat: '' }, 1)).toBe(false);
+    for (const changes of [
+      { compat: 'Firefox：connectNative ping 成功。' },
+      { compat: reason.replace('Firefox', 'Chromium') },
+      { reason: fallback.reason + ' protocol 2' },
+      { status: { ...fallback.status, browser: 'chromium' } },
+      { status: { ...fallback.status, protocol: 2 } },
+      { status: { ...fallback.status, probe: 'ok' } },
+    ]) expect(verifiedFallback({ ...fallback, ...changes }, 1)).toBe(false);
   });
 });
 
@@ -73,8 +83,8 @@ describe('Firefox native gateway result', () => {
   });
 
   it('verifies the actual native call, isolated gateway log and Options confirmation together', () => {
-    const probe = { status: { ...status, browser: 'firefox' }, translate,
-      reason: '网关已连接 protocol 2', compat: 'Firefox：connectNative ping 成功。' };
+    const probe = { status: { ...status, browser: 'firefox', version: '4.2.1', probe: 'ok' }, translate,
+      reason: '✓ 网关已连接（版本 4.2.1 protocol 2）', compat: 'Firefox：connectNative ping 成功。' };
     const evidence = { nativeRequests: 1, fallbackRequests: 0, logged: true };
     const check = (changes = {}, counts = {}) =>
       verifiedNativeFixture({ ...probe, ...changes }, 'fixture output', { ...evidence, ...counts });
@@ -82,7 +92,12 @@ describe('Firefox native gateway result', () => {
     for (const counts of [{ nativeRequests: 0 }, { nativeRequests: 2 }, { fallbackRequests: 1 }, { logged: false }]) {
       expect(check({}, counts)).toBe(false);
     }
-    for (const changes of [{ status }, { reason: '' }, { compat: '' }, { translate: { results: { fx1: 'other' } } },
+    for (const changes of [{ status }, { reason: '' }, { compat: '' },
+      { reason: probe.reason.replace('protocol 2', 'protocol 20') },
+      { reason: probe.reason + '，协议过旧' },
+      { status: { ...probe.status, probe: 'backend-error' } },
+      { compat: 'Chromium：connectNative ping 成功。' },
+      { compat: probe.compat + '未检测到网关' }, { translate: { results: { fx1: 'other' } } },
       { translate: { ...translate, actualProviderId: 'fx-fallback' } }]) {
       expect(check(changes)).toBe(false);
     }

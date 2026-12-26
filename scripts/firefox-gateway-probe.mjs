@@ -26,16 +26,27 @@ export function firefoxExitCode(result, expectedTranslation) {
   return firefoxProbeFailure({ status: result.hostStatus, translate: result.translate }, expectedTranslation) ? 3 : 0;
 }
 
+export function verifiedNativeConfirmation(probe) {
+  const status = probe?.status;
+  if (status?.browser !== 'firefox' || status.installed !== true || status.protocol !== 2 ||
+      status.probe !== 'ok' || status.error || status.reason) return false;
+  const label = status.version ? `（版本 ${status.version} protocol 2）` : ' protocol 2';
+  return probe.reason === `✓ 网关已连接${label}` && probe.compat === 'Firefox：connectNative ping 成功。';
+}
+
 export function verifiedFallback(probe, count) {
-  return probe?.status?.installed === false && probe.translate?.actualProviderId === 'fx-fallback' &&
-    probe.translate.results?.fx1 === 'Firefox loopback fallback.' && count === 1 &&
-    !Object.keys(probe.translate.errors ?? {}).length &&
-    !!probe.reason && probe.reason.includes('未检测到网关') && !!probe.compat;
+  const status = probe?.status;
+  if (probe?.error || status?.browser !== 'firefox' || status.installed !== false ||
+      status.protocol != null || status.probe !== 'missing') return false;
+  const detail = (status.error ? status.error + '。' : '') +
+    'Firefox 需安装器写入 HKCU\\Software\\Mozilla\\NativeMessagingHosts，且 allowed_extensions 包含 polypage@skymly.com（与 dist-firefox gecko.id 一致）。';
+  return status.reason === detail && probe.reason === `✗ 未检测到网关：${detail}` && probe.compat === detail &&
+    probe.translate?.actualProviderId === 'fx-fallback' && probe.translate.results?.fx1 === 'Firefox loopback fallback.' &&
+    count === 1 && !Object.keys(probe.translate.errors ?? {}).length;
 }
 
 export function verifiedNativeFixture(probe, expected, { nativeRequests, fallbackRequests, logged }) {
   return firefoxProbeFailure(probe, expected) === null &&
-    probe.status.browser === 'firefox' && probe.reason?.includes('protocol 2') === true &&
-    probe.compat?.includes('ping 成功') === true &&
+    verifiedNativeConfirmation(probe) &&
     nativeRequests === 1 && fallbackRequests === 0 && logged === true;
 }

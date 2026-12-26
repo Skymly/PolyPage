@@ -8,6 +8,8 @@
 原位覆盖简单版、PDF 版面预设、MiniMax 视觉真机；2026-08-18 记入
 `docs/history/VALIDATION-4.1.md`）。仓库当前主线为 `main` @ 4.2.1。
 
+> **4.2.1 交付补记**　下文保留 4.2 首发时的规划与历史日期。当前已可在弹窗中将选定媒体在本次会话中已有译文的字幕另存为双语 SRT。标准字幕保留轨道时间，自绘字幕仅记录实际观看区间，语音转写字幕使用转写时间。未提供 VTT 导出，也不写回源文件。当前必选权限见 §9.4。
+
 4.2 的主题是：
 
 > **不另开大功能。把译文洗干净，把 Firefox 网关最后一公里走完，
@@ -38,7 +40,7 @@ VALIDATION-4.1 §4 其余项不得 silently drop：真实 Whisper 仍受本机�
 7. 设置升级必须自动迁移（schemaVersion 5 → 6），不得破坏 4.1 用户配置；
    v6 必须仍能被 4.1 `normalizeSettings` 安全读取（忽略未知字段）；
 8. 每项新功能补对应层级验证（单元 / 冒烟 / Firefox 手动或 Marionette）；
-9. 仍以 Chrome / Edge 为发行主线，Manifest V3；**无新增必选权限**，不申请麦克风；
+9. 仍以 Chrome / Edge 为发行主线，Manifest V3。首发规划不新增必选权限，当前差异见 §9.4。不申请麦克风。
 10. 敏感信息纪律不变：API Key 只在后台 / 本机网关；TM 不含 URL；
     环境变量里的 Token Plan key 不得写入仓库、日志或 VALIDATION 全文。
 
@@ -142,7 +144,7 @@ VALIDATION-4.1 §4 到此全有归属。
 7. 图片像素级版面还原、字体重建、复杂海报 OCR 排版；
 8. 破解 DRM；申请麦克风 / `tabCapture` / 会议口译 / 输入框实时翻译；
 9. 随插件分发 Whisper 权重或默认两包之外的 tesseract 训练数据；
-10. **SRT/VTT 导出**、再收高流量自绘字幕站点（4.0 P2，4.1/4.2 都不升）；
+10. 首发时暂缓 SRT/VTT 导出和新增高流量自绘字幕站点。后续已交付双语 SRT 导出，范围见文首补记。
 11. 新开 5.0 级题材（协作、多用户、移动端）。
 
 ---
@@ -226,7 +228,7 @@ AMO 上架、Linux/macOS 安装路径、Firefox Android。
 
 - 仅当能力声明支持时启用；增量 cue 复用 `CueScheduler`；
 - `asr.streaming === false` 或后端无能力：与 4.1 一次注入完全一致；
-- 仍不申请麦克风；仍不写 SRT。
+- 不申请麦克风。首发时未提供字幕导出，当前已可另存双语 SRT。
 - 现状（M-35）：无 Provider 实现 `transcribeStream`。Options 已隐藏该开关，保存恒为 `false`，不交付流式转写。
 
 ### 7.2 原位覆盖精修（P1）
@@ -297,7 +299,7 @@ outputSanitize: {
 
 ### 9.4 权限
 
-无新增必选权限。Firefox 包权限面与 4.1 一致。
+首发规划以 4.1 的权限为限。与 4.2.0（`d05f66f`）清单相比，当前两种浏览器包都在 `storage`、`nativeMessaging`、`contextMenus` 之外增加了 `alarms`，仅 Chromium 包增加 `offscreen`。详见[权限说明](docs/store/PERMISSIONS.md)。
 
 ---
 
@@ -343,7 +345,7 @@ PolyPage-4.2.md                     # 本文件
 2. 覆盖随滚动重算；
 3. 表格夹具若来不及，写入 VALIDATION-4.2 §遗留。
 
-允许再顺延 4.3 的仅限：表格聚类完美化、纯 audio 字幕条、SRT 导出（若以后单独立项）。
+首发规划允许将表格聚类精修、纯 audio 字幕条和 SRT 导出延至 4.3。后续已交付双语 SRT 导出，当前不再列为顺延项。
 P0 两项（卫生、Firefox 进程内）不得顺延。
 
 ---

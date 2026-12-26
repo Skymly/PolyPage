@@ -88,10 +88,18 @@ const addedClassAttribute = new WeakSet<HTMLElement>();
 /** Restore the element's original content. */
 export function restoreOriginal(entry: NodeEntry): void {
   stopOriginalWatcher(entry);
-  if (entry.originalNodes !== null) {
-    entry.el.replaceChildren(...entry.originalNodes);
-    entry.originalNodes = null;
+  for (const segment of entry.inlineSegments ?? []) {
+    segment.dstEl?.remove();
+    for (const src of segment.srcEls ?? []) src.replaceWith(...Array.from(src.childNodes));
   }
+  const rendered = entry.renderedText;
+  if (entry.originalNodes && rendered?.node.parentNode === entry.el && rendered.node.textContent === rendered.value) {
+    // Replacing the entire paragraph here would discard siblings appended by
+    // the page. A detached or rewritten replacement belongs to the site now.
+    rendered.node.replaceWith(...entry.originalNodes);
+  }
+  entry.renderedText = undefined;
+  entry.originalNodes = null;
   if (entry.el.classList.contains(PENDING_CLASS) || entry.el.classList.contains(ERROR_CLASS)) {
     entry.el.classList.remove(PENDING_CLASS, ERROR_CLASS);
   }
@@ -103,11 +111,12 @@ export function restoreOriginal(entry: NodeEntry): void {
 /** Replace element content with the translation (or original while pending). */
 export function showTranslated(entry: NodeEntry): void {
   saveOriginal(entry);
-  const useTranslation = entry.status === 'done' && entry.translated !== null;
-  const text = useTranslation ? entry.translated : entry.originalText;
+  const text = entry.status === 'done' && entry.translated !== null ? entry.translated : entry.originalText;
   if (entry.el.childNodes.length !== 1 || entry.el.firstChild?.nodeType !== Node.TEXT_NODE ||
       entry.el.textContent !== text) {
     entry.el.textContent = text;
+    const node = entry.el.firstChild;
+    if (node) entry.renderedText = { node, value: text };
   }
   if (!entry.el.hasAttribute('class')) addedClassAttribute.add(entry.el);
   entry.el.classList.toggle(PENDING_CLASS, entry.status === 'pending');
@@ -178,9 +187,12 @@ export function updateBilingualBlock(entry: NodeEntry): void {
     block.className = BILINGUAL_CLASS;
     block.setAttribute(DATA_ATTR, entry.id);
     entry.bilingualEl = block;
-    insertBlock(entry.el, block);
-    ensureStylesFor(block);
   }
+  const positioned = INSERT_INSIDE_TAGS.has(entry.el.tagName)
+    ? block === entry.el.lastChild
+    : block === entry.el.nextSibling;
+  if (!positioned) insertBlock(entry.el, block);
+  ensureStylesFor(block);
   block.classList.remove('wt-bilingual-pending', 'wt-bilingual-error');
   pairs.delete(block);
   block.removeAttribute('tabindex');

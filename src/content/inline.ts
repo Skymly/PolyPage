@@ -5,8 +5,7 @@
  * translation task. Rendering wraps every original text node in
  * <span class="wt-inline-src"> and appends one <span class="wt-inline-dst">
  * per segment after its last node — original inline markup (a, strong, ...)
- * is preserved, and the whole structure is restorable through the entry's
- * saved originalNodes.
+ * is preserved, and restore unwraps only the spans created for this segment.
  */
 import { BILINGUAL_CLASS, INLINE_DST_CLASS, INLINE_SRC_CLASS, NAV_TRANSLATION_CLASS } from '../shared/constants';
 import { isExcludedSubtree, isHidden } from './scanner';
@@ -110,6 +109,7 @@ export function collectInlineSegments(
 }
 
 export interface RenderedSegment {
+  srcEls: HTMLElement[];
   key: string;
   /** The translation span; update textContent as results stream in. */
   dstEl: HTMLElement;
@@ -125,15 +125,15 @@ export function renderInlineSegment(segment: InlineSegment, doc: Document = docu
   for (const textNode of segment.nodes) {
     const src = doc.createElement('span');
     src.className = INLINE_SRC_CLASS;
-    src.textContent = textNode.nodeValue;
     textNode.replaceWith(src);
+    src.append(textNode);
     spans.push(src);
   }
   const dst = doc.createElement('span');
   dst.className = INLINE_DST_CLASS;
   dst.textContent = '…';
   spans[spans.length - 1].insertAdjacentElement('afterend', dst);
-  return { key: segment.key, dstEl: dst };
+  return { key: segment.key, dstEl: dst, srcEls: spans };
 }
 export interface InlineBudgetPlan {
   /** Per entry (document order): true = inline allowed, false = degrade. */

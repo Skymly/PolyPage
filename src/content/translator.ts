@@ -36,7 +36,7 @@ import {
 } from './renderer';
 import { defaultRuntimeTranslateItems } from './runtimeTranslate';
 import type { TranslateItemsFn } from './runtimeTranslate';
-import { isMenuChrome, scanTranslatableNodesWithRule, sourceTextOf } from './scanner';
+import { isMenuChrome, isReadableRegion, scanTranslatableNodesWithRule, sourceTextOf } from './scanner';
 import { Tooltip } from './tooltip';
 import { pageContextReader } from './documentContext';
 
@@ -191,21 +191,13 @@ export class PageTranslator {
       this.elIndex.set(el, this.entries.get(id)!);
       added++;
     }
+    this.syncHoverRoots();
     if (this._viewportActive) this.observeNewEntries();
     this.applyViewportBudget();
     return added;
   }
 
   private removeEntry(entry: NodeEntry): void {
-    // The site may have replaced a row before our debounced scan or while
-    // detached. Only replace the DOM if it still contains our rendering.
-    if (entry.originalNodes) {
-      const ours = entry.inlineSegments
-        ? entry.inlineSegments.some(segment => segment.dstEl && entry.el.contains(segment.dstEl))
-        : entry.el.childNodes.length === 1 && entry.el.firstChild?.nodeType === Node.TEXT_NODE &&
-          entry.el.textContent === this.expectedText(entry);
-      if (!ours) entry.originalNodes = null;
-    }
     restoreOriginal(entry);
     this.io?.unobserve(entry.el);
     removeBilingualBlock(entry);
@@ -268,9 +260,13 @@ export class PageTranslator {
   private readPageContext() {
     return pageContextReader(
       this.config.rule,
-      (heading) =>
-        this.elIndex.get(heading)?.originalText ??
-        sourceTextOf(heading, this.config.rule?.excludeSelectors ?? []),
+      heading => {
+        const entry = this.elIndex.get(heading);
+        const rendered = entry?.renderedText;
+        return entry && rendered?.node.parentNode === heading && rendered.node.textContent === rendered.value
+          ? entry.originalText
+          : sourceTextOf(heading, this.config.rule?.excludeSelectors ?? []);
+      },
     );
   }
 
@@ -347,6 +343,7 @@ export class PageTranslator {
     this._viewportActive = false;
     // Compare the displayed text before resetting the mode.
     for (const entry of this.entries.values()) this.removeEntry(entry);
+    this.syncHoverRoots();
     this._active = false;
     this._mode = null;
     this._inlineDowngraded = false;
@@ -412,7 +409,11 @@ export class PageTranslator {
   private prepareResume(tasks: Array<{ key: string; textHash: string }>): ResumeTarget[] {
     const wanted = new Set(tasks.map(t => `${t.key}\0${t.textHash}`));
     const targets: ResumeTarget[] = [];
+    const contextFor = this.readPageContext();
     for (const entry of this.entries.values()) {
+      // The page may have changed between persistence and the next scan.
+      // Do not acknowledge a row that dispatch would immediately reject.
+      if (!this.matchesSource(entry, entry.revision, contextFor)) continue;
       if (!entry.inlineSegments && wanted.has(`${entry.id}\0${entry.textHash}`)) {
         if (entry.status === 'done') continue;
         entry.status = 'idle';
@@ -477,7 +478,7 @@ export class PageTranslator {
   }
 
   rescan(): void {
-    if (this._active) this.detectRecycledNodes();
+    if (this._active) this.detectRecycledNodes(false);
     this.scan();
     if (this._active) {
       if (this._mode === 'inline') {
@@ -538,6 +539,7 @@ export class PageTranslator {
     for (const entry of this.entries.values()) {
       if (!entry.inlineSegments) continue;
       this.syncInlineState(entry);
+      restoreOriginal(entry);
       entry.inlineSegments = null;
       entry.inlineDegraded = false;
     }
@@ -595,11 +597,6 @@ export class PageTranslator {
       entry.translated = null;
       entry.status = 'idle';
       entry.error = null;
-      // Deep clone: inline rendering mutates text nodes INSIDE nested inline
-      // elements (strong/a/...), so shallow node references would restore
-      // mutated content. Clones keep the pristine original tree.
-      entry.originalNodes =
-        entry.originalNodes ?? Array.from(entry.el.childNodes, (n) => n.cloneNode(true) as ChildNode);
       entry.inlineSegments = segments.map((s) => ({
         key: s.key,
         text: s.text,
@@ -613,6 +610,7 @@ export class PageTranslator {
       segments.forEach((segment, i) => {
         const rendered = renderInlineSegment(segment);
         entry.inlineSegments![i].dstEl = rendered.dstEl;
+        entry.inlineSegments![i].srcEls = rendered.srcEls;
       });
     });
 
@@ -665,14 +663,14 @@ export class PageTranslator {
     const epoch = this._modeEpoch;
     if (!this._active || tasks.length === 0) return;
     const revisions = new Map(tasks.map((task) => [task.entry, task.entry.revision]));
-    const contextFor = this.readPageContext();
     for (let i = 0; i < tasks.length; i += CHUNK_SIZE) {
+      let contextFor = this.readPageContext();
       const chunk = tasks.slice(i, i + CHUNK_SIZE)
         .filter(({ entry, segment }) => entry.inlineSegments?.includes(segment) &&
-          this.matchesSource(entry, revisions.get(entry)));
+          this.matchesSource(entry, revisions.get(entry), contextFor));
       if (!chunk.length) continue;
       const items: TranslationItem[] = chunk.map(({ entry, segment }) => ({
-        key: segment.key, text: segment.text, documentContext: contextFor(entry.el),
+        key: segment.key, text: segment.text, documentContext: this.requestContext(entry, contextFor),
       }));
       try {
         const response = await this.translateItems(items, {
@@ -680,9 +678,10 @@ export class PageTranslator {
           pageLanguage: this.config.pageLanguage,
         });
         if (!this._active || epoch !== this._modeEpoch) return;
+        contextFor = this.readPageContext();
         if (response.actualProviderName) this.actualProvider = response.actualProviderName;
         for (const task of chunk) {
-          if (!this.matchesSource(task.entry, revisions.get(task.entry))) continue;
+          if (!this.matchesSource(task.entry, revisions.get(task.entry), contextFor)) continue;
           const text = response.results[task.segment.key];
           if (text !== undefined) {
             task.segment.translated = text;
@@ -696,9 +695,10 @@ export class PageTranslator {
         }
       } catch (e) {
         if (!this._active || epoch !== this._modeEpoch) return;
+        contextFor = this.readPageContext();
         const message = e instanceof Error ? e.message : String(e);
         for (const task of chunk) {
-          if (!this.matchesSource(task.entry, revisions.get(task.entry))) continue;
+          if (!this.matchesSource(task.entry, revisions.get(task.entry), contextFor)) continue;
           task.segment.status = 'error';
           task.segment.error = message;
         }
@@ -709,7 +709,7 @@ export class PageTranslator {
       const seen = new Set<NodeEntry>();
       for (const task of chunk) {
         if (seen.has(task.entry)) continue;
-        if (!this.matchesSource(task.entry, revisions.get(task.entry))) continue;
+        if (!this.matchesSource(task.entry, revisions.get(task.entry), contextFor)) continue;
         seen.add(task.entry);
         unique.push(task.entry);
       }
@@ -776,16 +776,23 @@ export class PageTranslator {
 
   /** The DOM can change before the debounced scan bumps the revision.
    * Compare the filtered source while the request is still pending. */
-  private matchesSource(entry: NodeEntry, revision: number | undefined): boolean {
+  private matchesSource(entry: NodeEntry, revision: number | undefined, contextFor = this.readPageContext()): boolean {
     return revision === entry.revision && entry.el.isConnected && this.entries.get(entry.id) === entry &&
-      sourceTextOf(entry.el, this.config.rule?.excludeSelectors ?? []) === entry.originalText;
+      isReadableRegion(entry.el, this.config.rule) &&
+      sourceTextOf(entry.el, this.config.rule?.excludeSelectors ?? []) === entry.originalText &&
+      (!entry.contextStamp || entry.contextStamp === JSON.stringify(contextFor(entry.el) ?? null));
+  }
+
+  private requestContext(entry: NodeEntry, read = this.readPageContext()) {
+    const context = read(entry.el);
+    entry.contextStamp = JSON.stringify(context ?? null);
+    return context;
   }
 
   private async fetchTranslations(targets: NodeEntry[]): Promise<void> {
     const epoch = this._modeEpoch;
     if (!this._active || targets.length === 0) return;
     const revisions = new Map(targets.map((entry) => [entry, entry.revision]));
-    const contextFor = this.readPageContext();
     for (const entry of targets) {
       entry.status = 'pending';
       entry.error = null;
@@ -793,10 +800,11 @@ export class PageTranslator {
     this.renderEntries(targets);
 
     for (let i = 0; i < targets.length; i += CHUNK_SIZE) {
-      const chunk = targets.slice(i, i + CHUNK_SIZE).filter(entry => this.matchesSource(entry, revisions.get(entry)));
+      let contextFor = this.readPageContext();
+      const chunk = targets.slice(i, i + CHUNK_SIZE).filter(entry => this.matchesSource(entry, revisions.get(entry), contextFor));
       if (!chunk.length) continue;
       const items: TranslationItem[] = chunk.map((entry) => ({
-        key: entry.id, text: entry.originalText, documentContext: contextFor(entry.el),
+        key: entry.id, text: entry.originalText, documentContext: this.requestContext(entry, contextFor),
       }));
       try {
         const response = await this.translateItems(items, {
@@ -804,9 +812,10 @@ export class PageTranslator {
           pageLanguage: this.config.pageLanguage,
         });
         if (!this._active || epoch !== this._modeEpoch) return;
+        contextFor = this.readPageContext();
         if (response.actualProviderName) this.actualProvider = response.actualProviderName;
         for (const entry of chunk) {
-          if (!this.matchesSource(entry, revisions.get(entry))) continue;
+          if (!this.matchesSource(entry, revisions.get(entry), contextFor)) continue;
           const text = response.results[entry.id];
           if (text !== undefined) {
             entry.translated = text;
@@ -820,9 +829,10 @@ export class PageTranslator {
         }
       } catch (e) {
         if (!this._active || epoch !== this._modeEpoch) return;
+        contextFor = this.readPageContext();
         const message = e instanceof Error ? e.message : String(e);
         for (const entry of chunk) {
-          if (!this.matchesSource(entry, revisions.get(entry))) continue;
+          if (!this.matchesSource(entry, revisions.get(entry), contextFor)) continue;
           entry.status = 'error';
           entry.error = message;
         }
@@ -840,6 +850,7 @@ export class PageTranslator {
 
   /** Streaming single-entry translation (spec 2.0 §7.3, on-demand hover). */
   private translateEntryStreaming(entry: NodeEntry): void {
+    if (!this.matchesSource(entry, entry.revision)) return;
     const epoch = this._modeEpoch;
     const revision = entry.revision;
     entry.status = 'pending';
@@ -847,7 +858,7 @@ export class PageTranslator {
     this.renderEntries([entry]);
     this.report();
     let accumulated = '';
-    void this.translateItems([{ key: entry.id, text: entry.originalText, documentContext: this.readPageContext()(entry.el) }], {
+    void this.translateItems([{ key: entry.id, text: entry.originalText, documentContext: this.requestContext(entry) }], {
       domain: typeof location !== 'undefined' ? location.hostname : undefined,
       pageLanguage: this.config.pageLanguage,
       onDelta: (_key, delta) => {
@@ -918,45 +929,39 @@ export class PageTranslator {
    * recycling) and reset them for re-translation (spec 2.0 §6.3).
    * Returns true when anything changed.
    *
-   * Comparison uses `sourceTextOf`, which strips translation chrome, so
-   * inline destination / bilingual / nav suffixes never look like a recycle.
-   * We do not `restoreOriginal` before comparing: the page already replaced
-   * recycled virtual-list nodes, and restoring the stale clone would clobber
-   * the new content.
-   *
-   * Translated mode detaches the original Text nodes (`el.textContent =`).
-   * Frameworks that mutate those detached nodes (React `nodeValue`) never
-   * show up in `sourceTextOf`. We also read detached `originalNodes` and
-   * watch them with MutationObserver (M-28).
+   * Restore only owned wrappers and replacement nodes before taking a
+   * fresh snapshot. Detached originals may also be edited by a framework.
    */
-  detectRecycledNodes(): boolean {
+  detectRecycledNodes(dispatch = true): boolean {
     if (this._detectingRecycle) return false;
     this._detectingRecycle = true;
     let changed = false;
     try {
+      const contextFor = this.readPageContext();
+      const exclude = this.config.rule?.excludeSelectors ?? [];
       for (const entry of this.entries.values()) {
         if (!entry.el.isConnected) continue;
-        const originalsChanged = this.changedOriginals.delete(entry) || !!entry.originalWatcher?.takeRecords().length;
-        const exclude = this.config.rule?.excludeSelectors ?? [];
-        let current = sourceTextOf(entry.el, exclude);
-        if (current === this.expectedText(entry)) {
-          if (!originalsChanged || !entry.originalNodes) continue;
-          // Ancestor selectors and computed CSS require the live subtree.
-          restoreOriginal(entry);
-          current = sourceTextOf(entry.el, exclude);
-          if (current === entry.originalText) {
-            this.renderEntries([entry]);
-            continue;
-          }
+        if (!isReadableRegion(entry.el, this.config.rule)) {
+          this.removeEntry(entry);
+          changed = true;
+          continue;
         }
+        const originalsChanged = this.changedOriginals.delete(entry) || !!entry.originalWatcher?.takeRecords().length;
+        const sameLabel = !entry.contextStamp || entry.contextStamp === JSON.stringify(contextFor(entry.el) ?? null);
+        if (sameLabel && sourceTextOf(entry.el, exclude) === this.expectedText(entry) &&
+            !(originalsChanged && entry.originalNodes)) continue;
+        restoreOriginal(entry);
+        const current = sourceTextOf(entry.el, exclude);
         if (!current) {
           this.removeEntry(entry);
           changed = true;
           continue;
         }
-        entry.originalWatcher?.disconnect();
-        entry.originalWatcher = null;
-        entry.originalNodes = null;
+        if (sameLabel && current === entry.originalText && !entry.inlineSegments) {
+          this.renderEntries([entry]);
+          continue;
+        }
+        entry.contextStamp = undefined;
         entry.inlineSegments = null;
         entry.inlineDegraded = false;
         removeBilingualBlock(entry);
@@ -968,7 +973,8 @@ export class PageTranslator {
         entry.textHash = hashText(current);
         changed = true;
       }
-      if (changed && this._active) {
+      if (changed && this._active && dispatch) {
+        this.scan();
         if (this._mode === 'inline') {
           void this.translateInline();
         } else {
@@ -1064,6 +1070,29 @@ export class PageTranslator {
 
   /* ------------------------------ hover & clicks ------------------------------ */
 
+  // Mouse transitions within one shadow tree are not dispatched to the
+  // document when both related targets would be retargeted to the host.
+  private hoverRoots = new Set<ShadowRoot>();
+
+  private syncHoverRoots(): void {
+    const roots = new Set<ShadowRoot>();
+    for (const { el } of this.entries.values()) {
+      const root = el.getRootNode();
+      if (root instanceof ShadowRoot) roots.add(root);
+    }
+    for (const root of this.hoverRoots) {
+      if (roots.has(root)) continue;
+      root.removeEventListener('mouseover', this.onMouseOver);
+      root.removeEventListener('mouseout', this.onMouseOut);
+    }
+    for (const root of roots) {
+      if (this.hoverRoots.has(root)) continue;
+      root.addEventListener('mouseover', this.onMouseOver);
+      root.addEventListener('mouseout', this.onMouseOut);
+    }
+    this.hoverRoots = roots;
+  }
+
   init(): void {
     document.addEventListener('mouseover', this.onMouseOver);
     document.addEventListener('mouseout', this.onMouseOut);
@@ -1082,13 +1111,16 @@ export class PageTranslator {
     const el = target.closest(`[${DATA_ATTR}]`);
     if (!el || el.classList.contains(BILINGUAL_CLASS)) return null;
     const id = el.getAttribute(DATA_ATTR);
-    return id ? (this.entries.get(id) ?? null) : null;
+    const entry = id ? this.entries.get(id) : undefined;
+    return entry?.el === el ? entry : null;
   }
 
-  private onMouseOver = (e: MouseEvent): void => {
-    if (!this.hoverModeActive()) return;
-    const entry = this.findEntry(e.target);
-    if (!entry) return;
+  private onMouseOver = (e: Event): void => {
+    if (!(e instanceof MouseEvent) || !this.hoverModeActive()) return;
+    const origin = e.composedPath()[0] ?? e.target;
+    if (!(origin instanceof Element) || origin.getRootNode() !== e.currentTarget) return;
+    const entry = this.findEntry(origin);
+    if (!entry || !isReadableRegion(entry.el, this.config.rule)) return;
 
     if (this._mode === 'translated_hover_original') {
       this.tooltip.show(entry.el, entry.originalText, 'ready');
@@ -1112,9 +1144,11 @@ export class PageTranslator {
     }
   };
 
-  private onMouseOut = (e: MouseEvent): void => {
-    if (!this.hoverModeActive()) return;
-    const from = this.findEntry(e.target);
+  private onMouseOut = (e: Event): void => {
+    if (!(e instanceof MouseEvent) || !this.hoverModeActive()) return;
+    const origin = e.composedPath()[0] ?? e.target;
+    if (!(origin instanceof Element) || origin.getRootNode() !== e.currentTarget) return;
+    const from = this.findEntry(origin);
     const to = this.findEntry(e.relatedTarget);
     if (from && from === to) return; // still inside the same entry
     this.tooltip.hide();
@@ -1122,10 +1156,11 @@ export class PageTranslator {
 
   /** Click-to-retry on failed bilingual blocks. */
   private onClick = (e: MouseEvent): void => {
-    const target = e.target instanceof Element ? e.target.closest('.wt-bilingual-error') : null;
+    const hit = e.composedPath()[0] ?? e.target;
+    const target = hit instanceof Element ? hit.closest('.wt-bilingual-error') : null;
     if (!target) return;
     const id = target.getAttribute(DATA_ATTR);
     const entry = id ? this.entries.get(id) : null;
-    if (entry) void this.fetchTranslations([entry]);
+    if (entry?.bilingualEl === target && this.matchesSource(entry, entry.revision)) void this.fetchTranslations([entry]);
   };
 }

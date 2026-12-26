@@ -150,3 +150,77 @@ describe('content source and activation lifecycle', () => {
     expect(translator.state().total).toBe(0);
   });
 });
+
+describe('active document changes', () => {
+  it('drops a node moved outside its include selector before resubmission', async () => {
+    document.body.innerHTML = '<main><p>' + SOURCE + '</p></main><aside></aside>';
+    const requests: string[] = [];
+    const translator = translatorWithRequests(requests);
+    translator.configure({ rule: rule({ includeSelectors: ['main'] }) });
+    await translator.translate('bilingual');
+    const p = document.querySelector('p')!;
+    document.querySelector('aside')!.append(p);
+    p.textContent = 'Private text that is no longer in scope.';
+    translator.rescan();
+    await Promise.resolve();
+    expect(requests).toEqual([SOURCE]);
+    expect(translator.state().total).toBe(0);
+    expect(document.querySelector('.wt-bilingual-block')).toBeNull();
+    expect(p.hasAttribute('data-wt-id')).toBe(false);
+  });
+
+  it.each(['translated','inline'] as const)('preserves live append and nested markup after %s', async mode => {
+    document.body.innerHTML = '<p><b>' + SOURCE + '</b></p>';
+    const p = document.querySelector('p')!;
+    const original = p.firstChild;
+    const requests: string[] = [];
+    const translator = translatorWithRequests(requests);
+    await translator.translate(mode);
+    const suffix = document.createElement('em');
+    suffix.textContent = ' Extra details.';
+    p.append(suffix);
+    translator.rescan();
+    await Promise.resolve();
+    translator.restore();
+    expect(requests).toEqual([SOURCE, SOURCE + ' Extra details.']);
+    expect(p.innerHTML).toBe('<b>' + SOURCE + '</b><em> Extra details.</em>');
+    expect(p.firstChild).toBe(original);
+    expect(p.lastChild).toBe(suffix);
+  });
+
+  it('reattaches the right bilingual block after reorder, removal and parent replacement', async () => {
+    document.body.innerHTML = '<main><p>First paragraph of the document.</p><p>Second paragraph of the document.</p></main>';
+    const requests: string[] = [];
+    const translator = translatorWithRequests(requests);
+    await translator.translate('bilingual');
+    const [first, second] = [...document.querySelectorAll('p')];
+    const parent = first.parentElement!;
+    first.nextElementSibling!.remove();
+    parent.prepend(second);
+    translator.rescan();
+    for (const n of [first, second]) expect(n.nextElementSibling?.textContent).toBe('译:' + n.textContent);
+    const next = document.createElement('main');
+    next.append(first,second);
+    parent.replaceWith(next);
+    translator.rescan();
+    for (const n of [first, second]) expect(n.nextElementSibling?.textContent).toBe('译:' + n.textContent);
+    expect(requests).toHaveLength(2);
+  });
+
+  it.each(['bilingual','translated','inline'] as const)('refreshes the section on unchanged %s text', async mode => {
+    document.body.innerHTML = '<main><h2>Old heading</h2><p>' + SOURCE + '</p></main>';
+    const seen: string[] = [];
+    const translator = new PageTranslator({ translateItems: async items => {
+      for (const i of items) if (i.text === SOURCE) seen.push(i.documentContext?.section ?? '');
+      return { results: Object.fromEntries(items.map(i => [i.key, '译:' + i.documentContext?.section])), errors: {} };
+    } });
+    await translator.translate(mode);
+    document.querySelector('h2')!.textContent = 'New heading';
+    translator.rescan();
+    await Promise.resolve();
+    expect(seen).toEqual(['Old heading', 'New heading']);
+    translator.restore();
+    expect(document.querySelector('h2')!.textContent).toBe('New heading');
+    expect(document.querySelector('p')!.textContent).toBe(SOURCE);
+  });
+});

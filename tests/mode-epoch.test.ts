@@ -27,11 +27,14 @@ describe('modeEpoch (M-27)', () => {
 
     const first = deferred();
     let calls = 0;
+    const sent: string[][] = [];
     const translateItems: TranslateItemsFn = async (items) => {
       calls++;
+      sent.push(items.map(item => item.text));
+      const label = calls === 1 ? 'old:' : 'new:';
       if (calls === 1) await first.promise;
       return {
-        results: Object.fromEntries(items.map((item) => [item.key, `译:${item.text}`])),
+        results: Object.fromEntries(items.map(item => [item.key, label + item.text])),
         errors: {},
       };
     };
@@ -44,10 +47,14 @@ describe('modeEpoch (M-27)', () => {
     });
 
     await translator.setMode('translated');
-    const afterSetMode = calls;
+    const current = () => [...document.querySelectorAll('p')].map(el => el.textContent);
+    expect(sent).toEqual([paras.slice(0, 8), paras.slice(0, 8), paras.slice(8)]);
+    expect(current()).toEqual(paras.map(t => 'new:' + t));
     first.resolve();
     await running;
-    expect(calls).toBe(afterSetMode);
+    expect(calls).toBe(3);
+    expect(current()).toEqual(paras.map(t => 'new:' + t));
+    expect(translator.state()).toMatchObject({ translated: 9, pending: 0, failed: 0 });
   });
 
   it.each(['old-first', 'new-first'])('reclaims pending nodes when translate is started twice: %s', async order => {

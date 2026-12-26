@@ -161,6 +161,7 @@ describe('scanTranslatableNodes nav chrome', () => {
     );
     const found = scanTranslatableNodes(document.body, 8);
     expect(found.some((el) => el.classList.contains('wt-ocr-overlay-host'))).toBe(false);
-    expect(found.map((el) => el.id)).toContain('prose');
+    expect(found).toEqual([document.getElementById('prose')]);
+    expect(found.map(el => el.textContent)).toEqual(['Open source software has changed the world of publishing.']);
   });
 });

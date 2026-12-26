@@ -147,9 +147,9 @@ describe('restore fidelity (M-18)', () => {
       translator.restore();
       const after = document.querySelector('strong > a')!;
       expect(after.outerHTML).toBe('<a href="/page">this reference</a>');
-      expect(after === link).toBe(mode !== 'inline');
+      expect(after).toBe(link);
       after.dispatchEvent(new Event('fixture'));
-      expect(clicks).toBe(mode === 'inline' ? 0 : 1);
+      expect(clicks).toBe(1);
     },
   );
 

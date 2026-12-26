@@ -7,6 +7,7 @@ export interface InlineSegmentState {
   key: string;
   text: string;
   dstEl: HTMLElement | null;
+  srcEls?: HTMLElement[];
   status: NodeStatus;
   translated: string | null;
   error: string | null;
@@ -20,6 +21,10 @@ export interface NodeEntry {
   /** Incremented whenever the live source is recycled to a new text version. */
   revision: number;
   originalNodes: ChildNode[] | null;
+  /** The exact replacement we own. Other siblings may be live page edits. */
+  renderedText?: { node: ChildNode; value: string };
+  /** Bounded title and section actually sent for the current revision. */
+  contextStamp?: string;
   /** Watcher on detached original nodes (translated mode, M-28). */
   originalWatcher: MutationObserver | null;
   translated: string | null;

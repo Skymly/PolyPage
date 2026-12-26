@@ -1,6 +1,7 @@
 /**
- * Provider capability projection. Content scripts consume booleans only.
+ * Provider capability projection. Credentials stay in the background.
  */
+import { asrInputFormats } from '../asr/audioFormats';
 import type { ProviderConfig } from '../shared/types';
 import type { GatewayCapabilities } from '../shared/nativeRpc';
 import {
@@ -14,12 +15,14 @@ import { isProviderConfigured } from '../translation/context';
 export interface ProviderCapabilities {
   vision: boolean;
   asr: boolean;
+  asrInputFormats?: string[];
+  supportsText?: boolean;
   streaming: boolean;
   /** Native-host only: why vision/ASR/streaming are off. */
   gatewayProbe?: GatewayProbe;
 }
 
-export type GatewayProbe = 'unprobed' | 'missing' | 'stale-protocol' | 'ok';
+export type GatewayProbe = 'unprobed' | 'missing' | 'backend-error' | 'stale-protocol' | 'ok';
 
 const NONE: ProviderCapabilities = { vision: false, asr: false, streaming: false };
 
@@ -44,6 +47,8 @@ export function providerCapabilities(
     return {
       vision: gateway.supportsVision === true,
       asr: gateway.supportsAsr === true,
+      ...(gateway.supportsText === false ? { supportsText: false } : {}),
+      ...(gateway.asrInputFormats != null ? { asrInputFormats: asrInputFormats(gateway.asrInputFormats) } : {}),
       streaming: gateway.supportsStreaming === true,
       gatewayProbe: 'ok',
     };

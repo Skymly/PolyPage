@@ -65,6 +65,8 @@ export interface GatewayCapabilities {
   /** 4.0 protocol v2 additions (absent on protocol=1 gateways). */
   supportsVision?: boolean;
   supportsAsr?: boolean;
+  /** Accepted audio containers, as lowercase filename extensions without dots. */
+  asrInputFormats?: string[];
   supportsText?: boolean;
   maxBinaryBytes?: number;
 }

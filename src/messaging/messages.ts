@@ -171,7 +171,7 @@ export type RuntimeResponseFor<M extends RuntimeMessage> =
   M extends { type: 'save-settings' } ? { ok: boolean; error?: string; settings?: Settings } :
   M extends { type: 'set-selection-translate' } ? { ok: boolean; error?: string } :
   M extends { type: 'get-viewer-settings' } ? ViewerSettings :
-  M extends { type: 'test-provider' } ? { ok: boolean; result?: string; latencyMs?: number; error?: string } :
+  M extends { type: 'test-provider' } ? { ok: boolean; result?: string; latencyMs?: number; error?: string; probeOnly?: boolean } :
   M extends { type: 'list-provider-models' } ? { ok: true; models: ProviderModel[] } | { ok: false; error: string } :
   M extends { type: 'opencode-go-quota' } ? { ok: true; status: OpenCodeGoQuotaStatus | null } | { ok: false; error: string } :
   M extends { type: 'get-cache-stats' } ? { entries: number } :
@@ -181,7 +181,7 @@ export type RuntimeResponseFor<M extends RuntimeMessage> =
   M extends { type: 'report-frame-state' } ? { ok: true } :
   M extends { type: 'cancel-translations' } ? { ok: true } :
   M extends { type: 'get-frame-states' } ? { frames: FrameStateEntry[] } :
-  M extends { type: 'host-status' } ? { installed: boolean; version?: string; protocol?: number; error?: string; browser?: 'firefox' | 'chromium'; reason?: string; probe?: 'unprobed' | 'missing' | 'stale-protocol' | 'ok' } :
+  M extends { type: 'host-status' } ? { installed: boolean; version?: string; protocol?: number; error?: string; browser?: 'firefox' | 'chromium'; reason?: string; probe?: 'unprobed' | 'missing' | 'backend-error' | 'stale-protocol' | 'ok' } :
   M extends { type: 'get-provider-stats' } ? { stats: Record<string, ProviderStats> } :
   M extends { type: 'get-export-payload' } ? { ok: boolean; entries?: ExportEntry[]; title?: string; url?: string; error?: string } :
   M extends { type: 'ocr-request' } ? OcrResponse :

@@ -1207,6 +1207,12 @@ async function checkHostStatus(): Promise<void> {
     const compat = document.getElementById('compat-status');
     if (res.installed) {
       const proto = typeof res.protocol === 'number' ? ` protocol ${res.protocol}` : '';
+      if (res.probe === 'backend-error') {
+        statusEl.textContent = res.reason ?? '网关已连接，后端能力查询失败';
+        statusEl.classList.add('bad');
+        if (compat) compat.textContent = statusEl.textContent;
+        return;
+      }
       if (res.probe === 'stale-protocol') {
         statusEl.textContent = `✓ 网关已连接${res.version ? `（版本 ${res.version}${proto}）` : proto}，协议过旧：视觉/转写不可用`;
         statusEl.classList.add('bad');
@@ -1444,7 +1450,7 @@ async function testProvider(): Promise<void> {
     if (revision !== providerTestRevision) return;
     if (res?.ok) {
       const latency = typeof res.latencyMs === 'number' ? `（${res.latencyMs}ms）` : '';
-      resultEl.textContent = `✓ 连接成功${latency}，示例译文：${res.result}`;
+      resultEl.textContent = res.probeOnly ? (res.result ?? '仅检测网关能力') : `✓ 连接成功${latency}，示例译文：${res.result}`;
       resultEl.classList.add('ok');
       await refreshStats();
       renderProviderList();

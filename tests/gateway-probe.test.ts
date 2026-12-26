@@ -87,3 +87,25 @@ describe('GatewayProbeRegistry', () => {
     expect(registry.kind('com.skymly.polypage.gateway.retry')).toBe('ok');
   });
 });
+
+it('isolates backends completing in reverse order and coalesces only exact pairs', async () => {
+  const registry = new GatewayProbeRegistry();
+  const host = 'com.skymly.polypage.gateway';
+  const gate = deferred();
+  const starts: string[] = [];
+  const query = (backend: string) => registry.probe(host, backend, async () => {
+    starts.push(backend);
+    if (backend === 'text') await gate.promise;
+    return { ping: { ok: true }, caps: { protocol: 2, backend, supportsAsr: backend === 'speech' } };
+  });
+  const first = query('text');
+  const duplicate = query('text');
+  const second = query('speech');
+  expect(starts).toEqual(['text','speech']);
+  expect((await second).caps?.supportsAsr).toBe(true);
+  expect(registry.state(host, 'text').probed).toBe(false);
+  gate.resolve();
+  expect(await first).toBe(await duplicate);
+  expect(registry.state(host, 'text').caps?.supportsAsr).toBe(false);
+  expect(registry.state(host, 'speech').caps?.supportsAsr).toBe(true);
+});

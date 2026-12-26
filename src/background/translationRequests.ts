@@ -1,4 +1,6 @@
-import { kindedFailure } from '../messaging/messages';
+import { probeNativeBackend } from './gatewayStatus';
+import { DEFAULT_NATIVE_HOST_NAME } from '../shared/constants';
+import { kindedFailure, type RuntimeResponseFor } from '../messaging/messages';
 import { bindStreamPort } from './streamPort';
 import { createProvider, toProviderError } from '../providers/provider';
 import { providerTestContext } from '../shared/providerTest';
@@ -157,9 +159,24 @@ export async function translationMemoryStats() {
   };
 }
 
-export async function handleTestProvider(provider: ProviderConfig): Promise<{ ok: boolean; result?: string; latencyMs?: number; error?: string }> {
+export async function handleTestProvider(provider: ProviderConfig): Promise<RuntimeResponseFor<{ type: 'test-provider'; provider: ProviderConfig }>> {
   const started = Date.now();
   try {
+    if (provider.type === 'native-host') {
+      const { ping, caps } = await probeNativeBackend(
+        provider.hostName?.trim() || DEFAULT_NATIVE_HOST_NAME, provider.backend?.trim() || '',
+      );
+      if (!ping.ok) return { ok: false, error: ping.error ?? '网关不可达' };
+      if (!caps) return { ok: false, error: '网关已连接，但后端能力查询失败，请检查后端配置。' };
+      if (caps.supportsText === false) {
+        if ((caps.protocol ?? 1) < 2) return { ok: false, error: '网关协议过旧，无法转写。' };
+        if (!caps.supportsAsr) return { ok: false, error: '网关已连接，后端不支持文本翻译或转写。' };
+        return {
+          ok: true, probeOnly: true, latencyMs: Date.now() - started,
+          result: '网关已连接，后端声明支持转写，不支持文本翻译。未上传音频，未实测转写。',
+        };
+      }
+    }
     const instance = createProvider(provider);
     const controller = new AbortController();
     const translated = await instance.translateTexts(

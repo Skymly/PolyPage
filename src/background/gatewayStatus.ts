@@ -7,7 +7,7 @@ import type { GatewayCapabilities } from '../shared/nativeRpc';
 import type { Settings } from '../shared/types';
 import { isProviderConfigured } from '../translation/context';
 import { nativeRequest, pingNativeHost } from './nativePort';
-import { GatewayProbeRegistry } from './gatewayProbe';
+import { GatewayProbeRegistry, type GatewayProbeResult } from './gatewayProbe';
 
 function detectBrowser(): 'firefox' | 'chromium' {
   return typeof navigator !== 'undefined' && /firefox/i.test(navigator.userAgent) ? 'firefox' : 'chromium';
@@ -41,31 +41,39 @@ function activeGatewayBackend(settings: Settings): string {
 
 type RefreshGateway = (hostName: string, backend: string) => Promise<void>;
 
+const BACKEND_FAILURE = '网关已连接，但后端能力查询失败，请检查后端名称和网关配置。';
+
+/** A successful ping says nothing about the selected backend. */
+export async function probeNativeBackend(hostName: string, backend: string): Promise<GatewayProbeResult> {
+  const ping = await pingNativeHost(hostName);
+  if (!ping.ok) return { ping, caps: null };
+  try {
+    const caps = await nativeRequest<GatewayCapabilities>(
+      hostName, 'capabilities', backend ? { backend } : {}, { timeoutMs: 8000 },
+    );
+    const flags = [caps?.supportsAsr, caps?.supportsText, caps?.supportsVision, caps?.supportsStreaming];
+    if (!caps || typeof caps !== 'object' || Array.isArray(caps) ||
+        (!caps.protocol && flags.every(flag => flag === undefined)) ||
+        (caps.protocol !== undefined && (!Number.isSafeInteger(caps.protocol) || caps.protocol < 1)) ||
+        (ping.protocol && caps.protocol && ping.protocol !== caps.protocol) ||
+        (backend && caps.backend !== undefined && caps.backend !== backend) ||
+        flags.some(flag => flag !== undefined && typeof flag !== 'boolean')) {
+      return { ping, caps: null };
+    }
+    return { ping, caps: { ...caps, protocol: caps.protocol ?? ping.protocol ?? 1 } };
+  } catch {
+    // Protocol 1 predates backend capabilities. Never grant v2 media from ping alone.
+    if (ping.protocol === 1) return { ping, caps: { protocol: 1 } };
+    return { ping, caps: null };
+  }
+}
+
 async function probeGatewayOnce(
   hostName: string,
   backend: string,
   refresh: RefreshGateway,
 ): Promise<void> {
-  await gatewayProbes.probe(hostName, backend, async () => {
-    const ping = await pingNativeHost(hostName);
-    if (!ping.ok) return { ping, caps: null };
-    try {
-      return {
-        ping,
-        caps: await nativeRequest<GatewayCapabilities>(
-          hostName,
-          'capabilities',
-          backend ? { backend } : {},
-          { timeoutMs: 8000 },
-        ),
-      };
-    } catch {
-      return {
-        ping,
-        caps: { protocol: typeof ping.protocol === 'number' ? ping.protocol : 1 },
-      };
-    }
-  });
+  await gatewayProbes.probe(hostName, backend, () => probeNativeBackend(hostName, backend));
   await refresh(hostName, backend);
 }
 
@@ -87,7 +95,9 @@ export function activeProviderCapabilities(settings: Settings) {
   const gateway = provider?.type === 'native-host'
     ? gatewayProbes.state(activeGatewayHost(settings), activeGatewayBackend(settings))
     : null;
-  return providerCapabilities(provider, instance, gateway?.caps, gateway?.probed ?? true);
+  const caps = providerCapabilities(provider, instance, gateway?.caps, gateway?.probed ?? true);
+  if (gateway?.ping?.ok && !gateway.caps) caps.gatewayProbe = 'backend-error';
+  return caps;
 }
 
 export function matchesGateway(settings: Settings, hostName: string, backend: string): boolean {
@@ -121,13 +131,11 @@ export async function hostStatus(
     installed: ping.ok,
     version: ping.version,
     protocol: state.caps?.protocol ?? ping.protocol,
-    error: ping.error,
+    error: probe === 'backend-error' ? BACKEND_FAILURE : ping.error,
     browser: detectBrowser(),
-    reason: ping.ok
-      ? probe === 'stale-protocol'
-        ? '网关协议过旧，视觉/转写不可用'
-        : undefined
-      : nativeFailureReason(ping.error),
+    reason: !ping.ok ? nativeFailureReason(ping.error)
+      : probe === 'backend-error' ? BACKEND_FAILURE
+      : probe === 'stale-protocol' ? '网关协议过旧，视觉/转写不可用' : undefined,
     probe,
   };
 }

@@ -10,6 +10,7 @@
  * kind "config", which the background's failover logic treats as a trigger
  * to try the fallback provider (spec 2.0 §5.6).
  */
+import { acceptsAudio, ASR_FORMAT_ERROR } from '../asr/audioFormats';
 import type { ProviderConfig } from '../shared/types';
 import { asrRequestTimeoutMs, DEFAULT_NATIVE_HOST_NAME } from '../shared/constants';
 import { deniedNativeHostMessage, isAllowedNativeHostName } from '../shared/nativeHostName';
@@ -159,6 +160,7 @@ export class NativeHostProvider implements TranslationProvider {
     if ((caps.protocol ?? 1) < 2 || !caps.supportsAsr) {
       throw new ProviderError('config', '本地网关不支持转写（需要协议 v2 且 supportsAsr）');
     }
+    if (!acceptsAudio(input.mime, caps.asrInputFormats)) throw new ProviderError('config', ASR_FORMAT_ERROR);
     const transferId = await this.uploadBinary(input.bytes, input.mime, signal);
     const result = await this.rpc<{ text?: unknown; segments?: unknown }>(
       'transcribe',

@@ -35,3 +35,11 @@ describe('native-host selected backend limits', () => {
     ).toEqual([['a', 'b']]);
   });
 });
+
+it.each([
+  [2, 99, 99, 99], [99, 99, 2, 99],
+  [99, 4, 99, 99], [99, 99, 99, 4],
+])('honors each isolated limit [%i,%i,%i,%i]', (items, chars, maxBatchItems, maxBatchChars) => {
+  expect(splitGatewayBatches(['aa','bb','cc','dd','ee'], items, chars, { maxBatchItems, maxBatchChars }))
+    .toEqual([['aa','bb'], ['cc','dd'], ['ee']]);
+});

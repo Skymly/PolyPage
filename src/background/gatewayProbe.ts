@@ -14,7 +14,7 @@ export interface GatewayProbeEntry {
   inflight: Promise<void> | null;
 }
 
-export type GatewayProbeKind = 'unprobed' | 'missing' | 'stale-protocol' | 'ok';
+export type GatewayProbeKind = 'unprobed' | 'missing' | 'backend-error' | 'stale-protocol' | 'ok';
 
 export interface GatewayProbeResult {
   ping: GatewayPing;
@@ -45,7 +45,8 @@ export class GatewayProbeRegistry {
   kind(hostName: string, backend = ''): GatewayProbeKind {
     const entry = this.state(hostName, backend);
     if (!entry.probed) return 'unprobed';
-    if (!entry.ping?.ok || !entry.caps) return 'missing';
+    if (!entry.ping?.ok) return 'missing';
+    if (!entry.caps) return 'backend-error';
     return (entry.caps.protocol ?? entry.ping.protocol ?? 1) < 2
       ? 'stale-protocol'
       : 'ok';

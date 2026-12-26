@@ -29,6 +29,15 @@ function item(str: string, x: number, yFromTop: number, fontSize = 10, width?: n
 }
 
 describe('extractLines', () => {
+  it('retains explicit spaces independent of their font size and does not double them', () => {
+    const lines = extractLines([
+      item('It is', 40, 110, 12, 22), item(' ', 62, 110, 10, 2.5), item('valid', 64.5, 110, 12),
+      item('普通', 40, 130, 12, 24), item('中文', 64, 130, 12),
+      item('Plain ', 40, 150, 12, 30), item('text', 75, 150, 12),
+      item('A', 40, 170, 12, 7), item(' ', 47, 170, 10, 80), item('B', 127, 170, 12),
+    ]);
+    expect(lines.map(l => l.text)).toEqual(['It is valid', '普通中文', 'Plain text', 'A', 'B']);
+  });
   it('groups items on the same visual line', () => {
     const lines = extractLines([
       item('Hello', 50, 100),
@@ -47,6 +56,69 @@ describe('extractLines', () => {
     ]);
     expect(lines).toHaveLength(2);
     expect(lines.map((l) => l.text)).toEqual(['left', 'right']);
+  });
+
+  it('uses the page rotation and visual text direction for all right-angle pages', () => {
+    for (const rotation of [0, 90, 180, 270]) {
+      const items = [
+        { str: 'First', width: 30, transform: [10, 0, 0, 10, 72, 500] },
+        { str: 'line.', width: 25, transform: [10, 0, 0, 10, 110, 500] },
+        { str: 'Second', width: 36, transform: [10, 0, 0, 10, 72, 480] },
+        { str: 'line.', width: 25, transform: [10, 0, 0, 10, 114, 480] },
+      ] satisfies TextItemLike[];
+      const lines = extractLines(items, {
+        rotation,
+        pageWidth: 792,
+        pageHeight: 612,
+        columnGapFactor: 80,
+        minColumnRun: 99,
+      });
+      expect(lines, `rotation ${rotation}`).toHaveLength(2);
+      expect(lines.map((line) => line.text).join(' | ')).not.toContain('First line. Second');
+      expect(lines.map((line) => line.text).join(' | ')).not.toContain('Second line. First');
+      const first = { text: 'First line.', bounds: [72, 497.8, 135, 510] };
+      const second = { text: 'Second line.', bounds: [72, 477.8, 139, 490] };
+      expect(clusterParagraphs(lines), `PDF-space bounds, rotation ${rotation}`).toMatchObject(
+        rotation === 90 || rotation === 180 ? [second, first] : [first, second],
+      );
+    }
+  });
+
+  it.each([0, 90, 180, 270])('places upright text on a page with Rotate %i', (rotation) => {
+    // Apply the inverse pdf.js viewport to the same two visible lines.
+    const run = (str: string, x: number, y: number) => ({
+      str, width: 24, transform: ({
+        0: [12, 0, 0, 12, x, 792 - y],
+        90: [0, 12, -12, 0, y, x],
+        180: [-12, 0, 0, -12, 612 - x, y],
+        270: [0, -12, 12, 0, 612 - y, 792 - x],
+      })[rotation]!,
+    });
+    const lines = extractLines([
+      run('line.', 108, 532), run('First', 76, 512),
+      run('Second', 76, 532), run('line.', 108, 512),
+    ], { rotation, pageWidth: 612, pageHeight: 792 });
+    const height = rotation % 180 ? 612 : 792;
+    expect(lines.map(l => [l.text, l.indent, l.right, l.y + height])).toEqual([
+      ['First line.', 76, 132, 512], ['Second line.', 76, 132, 532],
+    ]);
+    const [first, second] = clusterParagraphs(lines);
+    expect(first.bounds).toEqual(({
+      0: [76, 277.36, 132, 292],
+      90: [500, 76, 514.64, 132],
+      180: [480, 500, 536, 514.64],
+      270: [97.36, 660, 112, 716],
+    })[rotation]);
+    expect(second.bounds).not.toEqual(first.bounds);
+  });
+
+  it('uses the rotated CropBox for filtering and keeps the absolute PDF source position', () => {
+    const lines = extractLines([120, 205, 680].map((x,i) => ({
+      str: ['2026','123','4'][i], width: 30, transform: [0, 10, -10, 0, x, 95],
+    })), { rotation: 90, pageWidth: 600, pageHeight: 900, pageLeft: 100, pageBottom: 35 });
+    expect(lines.map(l => [l.indent, l.y])).toEqual([[60,-580],[60,-495],[60,-20]]);
+    const result = clusterPageFromLines(lines, {pageHeight: 900});
+    expect(result.paragraphs).toMatchObject([{text:'123',bounds:[195,95,207.2,125]}]);
   });
 });
 
@@ -102,6 +174,13 @@ describe('clusterParagraphs', () => {
 });
 
 describe('page number filtering (页码过滤)', () => {
+  it('allows page numbers and years on the edge when the filter is off', () => {
+    const items = [item('2026', 45, 24), item('123', 45, 350), item('4', 45, 760)];
+    for (const skipHeadersFooters of [false, true]) {
+      expect(clusterPage(items, { skipHeadersFooters }).paragraphs.map(p => p.text))
+        .toEqual(skipHeadersFooters ? ['123'] : ['2026', '123', '4']);
+    }
+  });
   it('detects plain numeric and roman page numbers', () => {
     expect(isPageNumberLine('12')).toBe(true);
     expect(isPageNumberLine('iv')).toBe(true);
@@ -140,6 +219,22 @@ describe('page number filtering (页码过滤)', () => {
 });
 
 describe('header/footer filtering (页眉页脚过滤)', () => {
+  it('preserves central text and digits after extraction with real viewport dimensions', () => {
+    const repeated = 'Applications are closed.';
+    const pages = Array.from({ length: 3 }, () => extractLines([
+      item(repeated, 40, 30), item(repeated, 40, 402),
+      item('123', 40, 450), item('2026', 40, 752), item(repeated, 40, 780),
+    ], { pageWidth: 612, pageHeight: 792, rotation: 0 }));
+    const headerFooterSet = collectRepeatingLines(pages);
+    expect(headerFooterSet).not.toContain('123');
+    for (const lines of pages) {
+      const result = clusterPageFromLines(lines, { headerFooterSet, pageHeight: 792 });
+      expect(result.scanned).toBe(false);
+      expect(result.paragraphs.map(p => p.text)).toEqual([repeated, '123']);
+      const unfiltered = clusterPageFromLines(lines, { headerFooterSet, skipHeadersFooters: false });
+      expect(unfiltered.paragraphs.map(p => p.text)).toEqual([repeated, repeated, '123', '2026', repeated]);
+    }
+  });
   it('collects lines repeating across page edges', () => {
     const pages: PdfLine[][] = [0, 1, 2, 3, 4].map((i) => [
       { y: 10, gapBefore: 0, indent: 50, fontSize: 9, text: 'ACME Conference 2026' },
@@ -160,6 +255,22 @@ describe('header/footer filtering (页眉页脚过滤)', () => {
     const without = clusterPage(items, { skipHeadersFooters: false, headerFooterSet: hf });
     expect(withFilter.paragraphs.map((p) => p.text)).toEqual(['The real content paragraph lives here.']);
     expect(without.paragraphs).toHaveLength(2);
+  });
+
+  it('filters repeated text only when it is physically at an edge', () => {
+    const hf = new Set(['applications are closed.']);
+    const lines: PdfLine[] = [
+      { y: -30, gapBefore: 0, indent: 0, fontSize: 10, text: 'Applications are closed.' },
+      { y: -390, gapBefore: 360, indent: 0, fontSize: 10, text: 'Applications are closed.' },
+      { y: -760, gapBefore: 370, indent: 0, fontSize: 10, text: 'Applications are closed.' },
+    ];
+    const result = clusterPageFromLines(lines, {
+      skipHeadersFooters: true,
+      headerFooterSet: hf,
+      pageHeight: 792,
+    });
+    expect(result.paragraphs.map((p) => p.text)).toEqual(['Applications are closed.']);
+    expect(result.scanned).toBe(false);
   });
 
   it('can be disabled globally (pdfViewer.skipHeadersFooters=false)', () => {
@@ -209,6 +320,11 @@ describe('two-column layouts', () => {
 });
 
 describe('table fixture (4.2 P2)', () => {
+  it('starts a new row at the first column even with 13pt baselines and 12pt type', () => {
+    const cells = ['Item', 'Price', 'Milk', '2.50', 'Bread', '3.50'];
+    const items = cells.map((t, i) => item(t, i % 2 ? 168 : 50, 110 + 13 * Math.floor(i / 2), 12));
+    expect(clusterPage(items, { cluster: clusterOptionsForPreset('table') }).paragraphs.map(p => p.text)).toEqual(cells);
+  });
   it('table preset keeps header cells from merging with left/right columns', () => {
     const items: TextItemLike[] = [
       item('Name', 50, 80, 10, 40),

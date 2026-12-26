@@ -52,7 +52,7 @@ Web Translator Extension **4.2**
 
 > Web Translator 4.2 / PolyPage 4.2
 
-版本号：`package.json` / `manifest.json` / 网关 `Version` 升为 **4.2.0**。
+4.2 首发时 `package.json`、`manifest.json` 和网关 `Version` 升至 **4.2.0**。当前三处均为 **4.2.1**。
 网关 `ProtocolVersion` **保持 2**（若新增可选 RPC，只增不改）。
 
 ---

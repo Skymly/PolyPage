@@ -10,7 +10,7 @@
  * single-shot translateTexts() result.
  */
 import { MAX_RETRIES } from '../shared/constants';
-import type { ErrorKind, ProviderConfig, ProviderType } from '../shared/types';
+import type { DocumentContext, ErrorKind, ProviderConfig, ProviderType } from '../shared/types';
 
 export class ProviderError extends Error {
   constructor(
@@ -34,6 +34,7 @@ export interface TranslationContext {
   domain?: string;
   /** Optional glossary text, available as {{glossary}} in prompt templates. */
   glossary?: string;
+  documentContext?: DocumentContext;
 }
 
 /** `separatedReasoning` indicates the response uses a distinct reasoning channel. */
@@ -140,11 +141,18 @@ export function createProvider(config: ProviderConfig): TranslationProvider {
 
 /* ------------------------------ shared http helpers -------------------------- */
 
-export function classifyHttpStatus(status: number): ErrorKind {
+export function classifyHttpStatus(status: number, detail = ''): ErrorKind {
+  if (status === 403 && isQuotaOrRateLimitMessage(detail)) return 'rate_limit';
   if (status === 401 || status === 403) return 'auth';
   if (status === 429) return 'rate_limit';
   if (status >= 500) return 'server';
   return 'config'; // 4xx (bad request, bad model name, context too long...)
+}
+
+function isQuotaOrRateLimitMessage(detail: string): boolean {
+  return /\b(?:rate[\s_-]*limit(?:ed|exceeded)?|quota(?:[\s_-]*(?:exceeded|exhausted|limit))?|user[\s_-]*rate[\s_-]*limit|resource[\s_-]*exhausted|daily[\s_-]*limit(?:ed|exceeded)?)\b/i.test(
+    detail,
+  );
 }
 
 export const RETRYABLE_HTTP: ReadonlySet<ErrorKind> = new Set<ErrorKind>([
@@ -184,8 +192,8 @@ export function httpApiBase(raw: string): string {
 }
 
 export function providerHttpError(res: Response, label: string, detail = ''): ProviderError {
-  const kind = classifyHttpStatus(res.status);
-  const suffix = detail ? `: ${detail}` : '';
+  const kind = classifyHttpStatus(res.status, detail);
+  const suffix = `：${httpFailureHint(kind)}`;
   return new ProviderError(
     kind,
     `${label} (HTTP ${res.status})${suffix}`,
@@ -215,7 +223,7 @@ export async function withTimeoutAndRetry<T>(
       const canRetry = attempt < retries && err.retryable && err.kind !== 'aborted';
       if (!canRetry) throw err;
       const delay = Math.min(err.retryAfterMs ?? 400 * (attempt + 1), 30_000);
-      await sleep(delay);
+      await sleep(delay, options.signal);
     }
   }
   throw toProviderError(lastError);
@@ -252,40 +260,43 @@ async function runOnce<T>(
 /** Normalize any thrown value into a ProviderError. */
 export function toProviderError(e: unknown): ProviderError {
   if (e instanceof ProviderError) return e;
-  if (e instanceof TypeError) return new ProviderError('network', `网络错误: ${e.message}`);
+  if (e instanceof TypeError) return new ProviderError('network', '网络错误，请检查服务地址、连接及跨域设置');
   const message = e instanceof Error ? e.message : String(e);
   return new ProviderError('unknown', message);
 }
 
-/** Read a short error message from an API error response body (best effort). */
-export async function readApiErrorMessage(res: Response): Promise<string> {
-  try {
-    const text = await res.text();
-    if (!text) return '';
-    try {
-      const json: unknown = JSON.parse(text);
-      if (json && typeof json === 'object') {
-        const record = json as Record<string, unknown>;
-        const candidate =
-          record.message ?? record.error ?? record.detail ?? record.description;
-        if (typeof candidate === 'string') return candidate.slice(0, 300);
-        if (
-          candidate &&
-          typeof candidate === 'object' &&
-          typeof (candidate as Record<string, unknown>).message === 'string'
-        ) {
-          return ((candidate as Record<string, unknown>).message as string).slice(0, 300);
-        }
-      }
-    } catch {
-      // not JSON — fall through to raw text
-    }
-    return text.slice(0, 300);
-  } catch {
-    return '';
+function httpFailureHint(kind: ErrorKind): string {
+  switch (kind) {
+    case 'auth': return '请检查认证信息与访问权限';
+    case 'rate_limit': return '请求受限，请检查额度或稍后重试';
+    case 'server': return '服务暂不可用，请稍后重试';
+    default: return '请检查请求参数、模型与接口地址';
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/** Only use server text to classify a 403. Never include echoed credentials,
+ * URLs, request headers or truncated fragments in an error sent to the UI. */
+export async function readApiErrorMessage(res: Response): Promise<string> {
+  if (res.status === 403) {
+    const body = await res.text().catch(() => '');
+    if (isQuotaOrRateLimitMessage(body)) return 'quota: ' + httpFailureHint('rate_limit');
+  } else {
+    await res.body?.cancel().catch(() => undefined);
+  }
+  return httpFailureHint(classifyHttpStatus(res.status));
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(new ProviderError('aborted', '请求已取消'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', abort);
+      resolve();
+    }, ms);
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
+  });
 }

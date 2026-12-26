@@ -5,14 +5,23 @@
  * sends recognized sentences through an injected translateTexts function.
  */
 import { engineNeedsVisionProvider } from './engine';
+import { DEFAULT_TESS_LANGS } from '../shared/constants';
 import type { OcrEngine } from './engine';
 import { LlmVisionEngine } from './llm-vision';
 import { TesseractEngine } from './tesseract';
 import { buildOcrCacheKey } from './resultCache';
 import type { OcrResultCache } from './resultCache';
-import { defaultFetchImage, defaultPrepareDataUrl, sha256Hex } from './imagePrep';
+import { defaultFetchImage, defaultPrepareImage, sha256Hex } from './imagePrep';
+import type { PreparedImage } from './imagePrep';
 import { persistSanitizedOutput, sanitizeOptionsFromSettings, sanitizeTranslation } from '../shared/sanitize';
-import type { ErrorKind, OcrEngineId, OcrSegment, ProviderConfig, Settings } from '../shared/types';
+import type {
+  ErrorKind,
+  OcrEngineId,
+  OcrSegment,
+  ProviderConfig,
+  Settings,
+  TranslationStageStatus,
+} from '../shared/types';
 import { providerSupportsVision, ProviderError, toProviderError } from '../providers/provider';
 import type { TranslationContext, TranslationProvider } from '../providers/provider';
 import { buildContext, effectiveLanguages, isProviderConfigured } from '../translation/context';
@@ -31,12 +40,21 @@ export interface OcrRoundTripDeps {
   cache: OcrResultCache;
   createProvider: (config: ProviderConfig) => TranslationProvider;
   /** Tesseract two-step only. Production wraps 翻译管线 with immediate: true. */
-  translateTexts: (texts: string[]) => Promise<string[]>;
+  translateTexts: (texts: string[], signal: AbortSignal) => Promise<string[] | {
+    translations: string[];
+    errors?: Array<{ index: number; kind?: ErrorKind; message: string }>;
+    actualProviderId?: string;
+  }>;
   fetchImage?: (
     url: string,
     signal: AbortSignal,
   ) => Promise<{ buffer: ArrayBuffer; mime: string }>;
   prepareDataUrl?: (buffer: ArrayBuffer, mime: string, maxEdgePx: number) => Promise<string>;
+  prepareImage?: (
+    buffer: ArrayBuffer,
+    mime: string,
+    maxEdgePx: number,
+  ) => Promise<PreparedImage>;
   createEngine?: (
     engineId: OcrEngineId,
     langs: string[],
@@ -56,6 +74,61 @@ function ocrSegmentsCacheable(segments: OcrSegment[], allowOcrOnly: boolean): bo
   if (segments.length === 0) return false;
   if (allowOcrOnly) return segments.every((s) => s.text.trim() !== '');
   return segments.every((s) => s.text.trim() === '' || s.translation.trim() !== '');
+}
+
+interface TextTranslationOutcome {
+  translations: string[];
+  errors: Array<{ index: number; kind?: ErrorKind; message: string }>;
+}
+
+function normalizeTextTranslationOutcome(
+  texts: string[],
+  result: string[] | { translations: string[]; errors?: Array<{ index: number; kind?: ErrorKind; message: string }> },
+): TextTranslationOutcome {
+  const translations = Array.isArray(result) ? result : result.translations;
+  const errors = Array.isArray(result) ? [] : [...(result.errors ?? [])];
+  for (let i = 0; i < texts.length; i += 1) {
+    if (typeof translations[i] !== 'string' || translations[i].trim() === '') {
+      if (!errors.some((item) => item.index === i)) {
+        errors.push({ index: i, kind: 'invalid_response', message: '翻译返回空结果' });
+      }
+    }
+  }
+  return {
+    translations: texts.map((_, i) => translations[i] ?? ''),
+    errors,
+  };
+}
+
+function translationStatus(
+  segments: OcrSegment[],
+  recognitionOnly: boolean,
+): TranslationStageStatus {
+  if (recognitionOnly) return 'recognition-only';
+  const missing = segments.filter((segment) => segment.translation.trim() === '').length;
+  if (missing === 0) return 'complete';
+  return missing === segments.length ? 'failed' : 'partial';
+}
+
+function translationErrorText(errors: Array<{ index: number; kind?: ErrorKind; message: string }>): string | undefined {
+  const messages = [...new Set(errors.map((item) => item.message.trim()).filter(Boolean))];
+  return messages.length > 0 ? messages.join('；') : undefined;
+}
+
+function scaleSegmentBox(
+  segment: OcrSegment,
+  prepared: PreparedImage,
+): OcrSegment {
+  if (!segment.bbox || (prepared.scaleX === 1 && prepared.scaleY === 1)) return segment;
+  return {
+    ...segment,
+    bbox: {
+      x0: segment.bbox.x0 * prepared.scaleX,
+      y0: segment.bbox.y0 * prepared.scaleY,
+      x1: segment.bbox.x1 * prepared.scaleX,
+      y1: segment.bbox.y1 * prepared.scaleY,
+    },
+  };
 }
 
 /** Sentinel cache provider when tesseract runs without a configured Provider (M-89). */
@@ -78,6 +151,7 @@ export class OcrRoundTrip {
 
   async recognize(input: OcrRecognizeInput): Promise<OcrResponse> {
     const settings = await this.deps.getSettings(true);
+    if (input.signal.aborted) return { ok: false, kind: 'aborted', error: '已取消' };
     if (!settings.imageTranslate.enabled) {
       return { ok: false, kind: 'config', error: '图片翻译已在设置中关闭' };
     }
@@ -112,48 +186,16 @@ export class OcrRoundTrip {
     try {
       const fetchImage = this.deps.fetchImage ?? defaultFetchImage;
       const { buffer, mime } = await fetchImage(input.url, input.signal);
+      input.signal.throwIfAborted();
       const cacheIdentity = await resolveOcrCacheIdentity(input, buffer);
-      const { source, target } = provider
+      const recognitionOnly = engineId === 'tesseract-wasm' && !instance;
+      const { source, target } = !recognitionOnly && provider
         ? effectiveLanguages(settings, provider)
         : { source: settings.defaultSourceLanguage, target: settings.defaultTargetLanguage };
-      const cacheProviderId = provider?.id ?? (engineId === 'tesseract-wasm' ? OCR_LOCAL_CACHE_PROVIDER : '');
-
-      if (settings.cacheEnabled && cacheProviderId) {
-        try {
-          const key = buildOcrCacheKey({
-            providerId: cacheProviderId,
-            engineId,
-            sourceLanguage: source,
-            targetLanguage: target,
-            glossaryVersion: settings.glossaryVersion,
-            identity: cacheIdentity,
-          });
-          const cached = await this.deps.cache.get(key);
-          if (cached) {
-            return {
-              ok: true,
-              segments: cached.map((seg) => ({
-                ...seg,
-                translation: sanitizeSegmentTranslation(seg.translation || '', settings),
-              })),
-              cached: true,
-              engine: engineId,
-            };
-          }
-        } catch {
-          /* fall through */
-        }
-      }
-
-      const prepare = this.deps.prepareDataUrl ?? defaultPrepareDataUrl;
-      const dataUrl = await prepare(buffer, mime, settings.imageTranslate.maxEdgePx);
-      const ctx: TranslationContext = provider
-        ? buildContext(settings, provider)
-        : {
-            sourceLanguage: settings.defaultSourceLanguage,
-            targetLanguage: settings.defaultTargetLanguage,
-            glossary: '',
-          };
+      const cacheProviderId = recognitionOnly
+        ? OCR_LOCAL_CACHE_PROVIDER
+        : provider?.id ?? '';
+      const cacheTranslationMode = recognitionOnly ? 'ocr-only' : 'translated';
 
       let tessLangs = settings.imageTranslate.tessLangs;
       if (engineId === 'tesseract-wasm' && this.deps.prepareTesseractLangs) {
@@ -163,53 +205,159 @@ export class OcrRoundTrip {
             settings.ocrPacks.extraLangs,
           );
         } catch {
-          tessLangs = settings.imageTranslate.tessLangs;
+          tessLangs = [...DEFAULT_TESS_LANGS];
+        }
+      }
+      const recognitionLanguages = engineId === 'tesseract-wasm' ? [...new Set(tessLangs)].sort() : [];
+      const cacheModel = recognitionOnly ? '' : provider?.model.trim() ?? '';
+      const buildCacheKey = () => buildOcrCacheKey({
+        providerId: cacheProviderId,
+        engineId,
+        sourceLanguage: source,
+        targetLanguage: target,
+        glossaryVersion: settings.glossaryVersion,
+        identity: cacheIdentity,
+        translationMode: cacheTranslationMode,
+        model: cacheModel,
+        recognitionLanguages,
+      });
+
+      if (settings.cacheEnabled && cacheProviderId) {
+        try {
+          const cached = await this.deps.cache.get(buildCacheKey());
+          if (input.signal.aborted) return { ok: false, kind: 'aborted', error: '已取消' };
+          if (cached) {
+            const cachedSegments = cached.map((seg) => ({
+              ...seg,
+              translation: sanitizeSegmentTranslation(seg.translation || '', settings),
+            }));
+            const cachedStatus = translationStatus(cachedSegments, recognitionOnly);
+            return {
+              ok: true,
+              segments: cachedSegments,
+              cached: true,
+              recognitionOnly,
+              engine: engineId,
+              translationStatus: cachedStatus,
+              ...(cachedStatus === 'failed' ? { translationError: '缓存译文为空，请重试翻译' } : {}),
+            };
+          }
+        } catch {
+          /* fall through */
         }
       }
 
+      input.signal.throwIfAborted();
+      const prepared = this.deps.prepareImage
+        ? await this.deps.prepareImage(buffer, mime, settings.imageTranslate.maxEdgePx)
+        : this.deps.prepareDataUrl
+          ? {
+              dataUrl: await this.deps.prepareDataUrl(buffer, mime, settings.imageTranslate.maxEdgePx),
+              scaleX: 1,
+              scaleY: 1,
+            }
+          : await defaultPrepareImage(buffer, mime, settings.imageTranslate.maxEdgePx);
+      const ctx: TranslationContext = provider
+        ? buildContext(settings, provider)
+        : {
+            sourceLanguage: settings.defaultSourceLanguage,
+            targetLanguage: settings.defaultTargetLanguage,
+            glossary: '',
+          };
+
+      input.signal.throwIfAborted();
       const engine = (this.deps.createEngine ?? defaultCreateEngine)(engineId, tessLangs, instance);
-      const result = await engine.recognize({ dataUrl }, ctx, input.signal);
+      const recognitionStart = performance.now();
+      const result = await engine.recognize({ dataUrl: prepared.dataUrl }, ctx, input.signal);
+      const recognitionMs = Math.round(performance.now() - recognitionStart);
       if (input.signal.aborted) throw new ProviderError('aborted', '已取消');
-      let segments: OcrSegment[] = result.segments.map((seg) => ({
+      let segments: OcrSegment[] = result.segments.map((seg) => scaleSegmentBox({
         ...seg,
         translation: sanitizeSegmentTranslation(seg.translation || '', settings),
-      }));
+      }, prepared));
+      let translationErrors: Array<{ index: number; kind?: ErrorKind; message: string }> = [];
 
       if (engine.id === 'tesseract-wasm' && instance && provider) {
         const texts = segments.map((s) => s.text);
         if (texts.length > 0) {
-          const translated = await this.deps.translateTexts(texts);
-          segments = segments.map((s, i) => ({
-            ...s,
-            translation: translated[i] ?? '',
-          }));
+          try {
+            const translatedResult = await this.deps.translateTexts(texts, input.signal);
+            if (input.signal.aborted) throw new ProviderError('aborted', '已取消');
+            const outcome = normalizeTextTranslationOutcome(texts, translatedResult);
+            translationErrors = outcome.errors;
+            segments = segments.map((s, i) => {
+              const error = outcome.errors.find((item) => item.index === i);
+              return {
+                ...s,
+                translation: sanitizeSegmentTranslation(outcome.translations[i], settings),
+                ...(error ? { translationError: error.message } : {}),
+              };
+            });
+            // Sanitization can turn a response into an empty string (for
+            // example, a reasoning-only response). It is still a translation
+            // failure and must not be cached as a completed result.
+            for (let i = 0; i < segments.length; i += 1) {
+              if (segments[i].translation.trim() === '' && !translationErrors.some((item) => item.index === i)) {
+                const error = { index: i, kind: 'invalid_response' as const, message: '翻译返回空结果' };
+                translationErrors.push(error);
+                segments[i] = { ...segments[i], translationError: error.message };
+              }
+            }
+          } catch (e) {
+            if (input.signal.aborted) throw e;
+            const err = toProviderError(e);
+            translationErrors = texts.map((_, index) => ({
+              index,
+              kind: err.kind,
+              message: err.message,
+            }));
+            segments = segments.map((segment) => ({
+              ...segment,
+              translation: '',
+              translationError: err.message,
+            }));
+            await this.deps.logError?.('ocr-translation', err.kind, `图片文字翻译失败: ${err.message}`, provider.id);
+          }
+        }
+      }
+      if (!recognitionOnly) {
+        for (let i = 0; i < segments.length; i += 1) {
+          if (segments[i].translation.trim() === '' && !translationErrors.some((item) => item.index === i)) {
+            const error = { index: i, kind: 'invalid_response' as const, message: '翻译返回空结果' };
+            translationErrors.push(error);
+            segments[i] = { ...segments[i], translationError: error.message };
+          }
         }
       }
 
-      if (provider) {
+      input.signal.throwIfAborted();
+      if (provider && engineId === 'llm-vision') {
         this.deps.recordStat?.(provider.id, true, Date.now() - started);
       }
 
       if (settings.cacheEnabled && persistSanitizedOutput(settings) && cacheProviderId && ocrSegmentsCacheable(segments, engineId === 'tesseract-wasm' && !instance)) {
         if (input.signal.aborted) throw new ProviderError('aborted', '已取消');
         try {
-          const key = buildOcrCacheKey({
-            providerId: cacheProviderId,
-            engineId: result.engine,
-            sourceLanguage: source,
-            targetLanguage: target,
-            glossaryVersion: settings.glossaryVersion,
-            identity: cacheIdentity,
-          });
-          await this.deps.cache.put(key, segments);
+          await this.deps.cache.put(buildCacheKey(), segments);
         } catch {
           /* cache best-effort */
         }
       }
-      return { ok: true, segments, cached: false, engine: result.engine };
+      input.signal.throwIfAborted();
+      return {
+        ok: true,
+        segments,
+        cached: false,
+        engine: result.engine,
+        ...(engineId === 'tesseract-wasm' ? { recognitionMs } : {}),
+        recognitionOnly,
+        translationStatus: translationStatus(segments, recognitionOnly),
+        ...(translationErrorText(translationErrors) ? { translationError: translationErrorText(translationErrors) } : {}),
+      };
     } catch (e) {
       const err = toProviderError(e);
-      if (provider) {
+      if (input.signal.aborted) return { ok: false, kind: 'aborted', error: '已取消' };
+      if (provider && engineId === 'llm-vision') {
         this.deps.recordStat?.(provider.id, false, Date.now() - started, err.message);
       }
       await this.deps.logError?.('ocr', err.kind, `图片翻译失败: ${err.message}`, provider?.id);

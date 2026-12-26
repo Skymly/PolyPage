@@ -18,6 +18,7 @@ interface PendingRequest {
   resolve: (result: unknown) => void;
   reject: (e: ProviderError) => void;
   timer: ReturnType<typeof setTimeout>;
+  cleanup: () => void;
   onNotification?: (method: string, params: unknown) => void;
 }
 
@@ -34,16 +35,18 @@ const connections = new Map<string, HostConnection>();
 
 function failAll(conn: HostConnection, message: string): void {
   for (const [, pending] of conn.pending) {
-    clearTimeout(pending.timer);
+    pending.cleanup();
     pending.reject(new ProviderError('config', message));
   }
   conn.pending.clear();
 }
 
 function scheduleIdleDisconnect(hostName: string, conn: HostConnection): void {
+  if (conn.dead || connections.get(hostName) !== conn) return;
   if (conn.idleTimer) clearTimeout(conn.idleTimer);
   conn.idleTimer = setTimeout(() => {
     conn.idleTimer = null;
+    if (conn.dead || connections.get(hostName) !== conn) return;
     if (conn.pending.size === 0) {
       disconnectHost(hostName, '空闲超时，已断开本地网关连接');
       return;
@@ -114,7 +117,7 @@ function connectHost(hostName: string): HostConnection {
     const pending = conn.pending.get(id);
     if (!pending) return;
     conn.pending.delete(id);
-    clearTimeout(pending.timer);
+    pending.cleanup();
     if (msg.error) {
       const kind = rpcCodeToErrorKind(msg.error.code);
       pending.reject(
@@ -128,7 +131,8 @@ function connectHost(hostName: string): HostConnection {
 
   port.onDisconnect.addListener(() => {
     conn.dead = true;
-    connections.delete(hostName);
+    if (conn.idleTimer) clearTimeout(conn.idleTimer);
+    if (connections.get(hostName) === conn) connections.delete(hostName);
     const err = chrome.runtime.lastError;
     const message = err?.message
       ? `本地网关连接断开：${err.message}`
@@ -142,6 +146,7 @@ function connectHost(hostName: string): HostConnection {
 
 export interface NativeRequestOptions {
   timeoutMs?: number;
+  signal?: AbortSignal;
   onNotification?: (method: string, params: unknown) => void;
   /** Called with the assigned request id (used for cancel semantics). */
   onId?: (id: number) => void;
@@ -157,6 +162,8 @@ export function nativeRequest<T = unknown>(
   params: unknown,
   options: NativeRequestOptions = {},
 ): Promise<T> {
+  const { signal } = options;
+  if (signal?.aborted) return Promise.reject(new ProviderError('aborted', '请求已取消'));
   const timeoutMs = options.timeoutMs ?? 60_000;
   let conn: HostConnection;
   try {
@@ -166,24 +173,37 @@ export function nativeRequest<T = unknown>(
   }
   const id = ++conn.seq;
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      conn.pending.delete(id);
-      nativeNotify(hostName, 'cancel', { id });
-      reject(new ProviderError('timeout', `本地网关响应超时（${timeoutMs}ms）: ${method}`));
+    const cancel = (error: ProviderError) => {
+      if (!conn.pending.delete(id)) return;
+      cleanup();
+      if (connections.get(hostName) === conn) nativeNotify(hostName, 'cancel', { id });
+      reject(error);
       scheduleIdleDisconnect(hostName, conn);
-    }, timeoutMs);
+    };
+    const abort = () => cancel(new ProviderError('aborted', '请求已取消'));
+    const timer = setTimeout(() =>
+      cancel(new ProviderError('timeout', `本地网关响应超时（${timeoutMs}ms）: ${method}`)), timeoutMs);
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+    };
     conn.pending.set(id, {
       resolve: resolve as (r: unknown) => void,
       reject,
       timer,
+      cleanup,
       onNotification: options.onNotification,
     });
-    options.onId?.(id);
     try {
       conn.port.postMessage({ jsonrpc: '2.0', id, method, params });
+      if (conn.pending.has(id)) {
+        if (signal?.aborted) abort();
+        else signal?.addEventListener('abort', abort, { once: true });
+      }
+      options.onId?.(id);
     } catch (e) {
       conn.pending.delete(id);
-      clearTimeout(timer);
+      cleanup();
       reject(
         new ProviderError(
           'config',

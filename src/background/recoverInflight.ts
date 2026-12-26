@@ -16,12 +16,26 @@ export function shouldDropInflightAfterAttempt(tabExists: boolean, delivered: bo
   return !tabExists || delivered;
 }
 
-/** Prefer an explicit translate.tabId (PDF viewer) over sender.tab, which can be missing on extension pages. */
+/**
+ * Prefer the browser-provided sender tab. Extension pages such as the PDF
+ * viewer have no sender.tab, so their explicit tabId remains the fallback.
+ */
 export function tabIdForTranslate(
   messageTabId: number | undefined,
   senderTabId: number | undefined,
 ): number | undefined {
-  return messageTabId ?? senderTabId;
+  return senderTabId ?? messageTabId;
+}
+
+export function translationIdentity(
+  messageTabId: number | undefined,
+  senderTabId: number | undefined,
+  senderFrameId: number | undefined,
+): { tabId?: number; frameId?: number } {
+  return {
+    tabId: tabIdForTranslate(messageTabId, senderTabId),
+    frameId: senderFrameId,
+  };
 }
 
 export async function settleInflightAfterAttempt(

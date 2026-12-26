@@ -24,6 +24,7 @@ interface LiveOverlay {
   img: HTMLImageElement;
   segments: OverlayBox[];
   host: HTMLElement;
+  onLoad: () => void;
 }
 
 const liveByImg = new WeakMap<HTMLImageElement, LiveOverlay>();
@@ -76,6 +77,11 @@ export function relayoutAll(): void {
       forgetOverlay(entry);
       continue;
     }
+    const currentSrc = entry.img.currentSrc || entry.img.src || '';
+    if (entry.host.getAttribute(OVERLAY_ATTR) !== currentSrc) {
+      forgetOverlay(entry);
+      continue;
+    }
     layoutHost(entry.host, entry.img, entry.segments);
   }
   if (live.size === 0) stopListening();
@@ -121,6 +127,7 @@ function layoutHost(host: HTMLElement, img: HTMLImageElement, segments: OverlayB
 }
 
 function forgetOverlay(entry: LiveOverlay): void {
+  entry.img.removeEventListener('load', entry.onLoad);
   entry.host.remove();
   live.delete(entry);
   liveByImg.delete(entry.img);
@@ -185,7 +192,16 @@ export function applyImageOverlay(img: HTMLImageElement, segments: OverlayBox[] 
     host.appendChild(block);
   });
   document.documentElement.appendChild(host);
-  const entry: LiveOverlay = { img, segments: usable, host };
+  const entry: LiveOverlay = { img, segments: usable, host, onLoad: () => undefined };
+  entry.onLoad = () => {
+    const currentSrc = img.currentSrc || img.src || '';
+    if (host.getAttribute(OVERLAY_ATTR) !== currentSrc) {
+      forgetOverlay(entry);
+    } else {
+      scheduleRelayout();
+    }
+  };
+  img.addEventListener('load', entry.onLoad);
   liveByImg.set(img, entry);
   live.add(entry);
   layoutHost(host, img, usable);

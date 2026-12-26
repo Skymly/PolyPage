@@ -7,12 +7,12 @@
   margin: 0.35em 0 0.55em;
   padding: 0.15em 0.6em;
   border-left: 3px solid rgba(79, 70, 229, 0.55);
-  color: rgba(30, 32, 40, 0.92);
+  color: #1e2028;
   font-size: 0.95em;
   line-height: 1.7;
   white-space: pre-wrap;
   word-break: break-word;
-  background: rgba(79, 70, 229, 0.05);
+  background: #f4f5ff;
   border-radius: 2px;
 }
 
@@ -32,7 +32,7 @@
 }
 .wt-bilingual-block.wt-bilingual-error {
   border-left-color: rgba(220, 80, 80, 0.75);
-  background: rgba(220, 80, 80, 0.06);
+  background: #fff2f2;
   color: #b23b3b;
   cursor: pointer;
 }
@@ -40,12 +40,15 @@
 /* Dark pages: keep inserted blocks readable. */
 @media (prefers-color-scheme: dark) {
   .wt-bilingual-block {
-    color: rgba(228, 230, 235, 0.92);
-    background: rgba(129, 121, 255, 0.09);
+    color: #e4e6eb;
+    background: #252636;
+  }
+  .wt-bilingual-block.wt-bilingual-pending {
+    color: #c3c6d5;
   }
   .wt-bilingual-block.wt-bilingual-error {
     color: #ff9c9c;
-    background: rgba(220, 80, 80, 0.1);
+    background: #361f25;
   }
 }
 

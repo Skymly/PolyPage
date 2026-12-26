@@ -15,7 +15,7 @@ const GATEWAY_CSPROJ = path.join(root, 'native-host/PolyPage.Gateway/PolyPage.Ga
 
 export const DEFAULT_GATEWAY_EXE = path.join(
   root,
-  'native-host/PolyPage.Gateway/bin/Release/net8.0/win-x64/publish/PolyPage.Gateway.exe',
+  'native-host/PolyPage.Gateway/bin/Release/net10.0/win-x64/publish/PolyPage.Gateway.exe',
 );
 
 export function gitHead(cwd = root) {

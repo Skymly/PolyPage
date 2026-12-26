@@ -6,17 +6,23 @@ using PolyPage.Gateway.Backends;
 //
 // Subcommands:
 //   (none)                 run as Native Messaging host on stdio
-//   --install [--allow O]  install registry keys + manifest (Windows, HKCU)
+//   --install [--allow O]  install registry keys + manifest; --allow replaces stored origins
 //   --uninstall            remove them
 //   --status               show installation status
 //   --host-name NAME       override the default host name for the above
+//   --protect-config       encrypt plaintext secrets in an existing config
 // ---------------------------------------------------------------------------
 
 var argsList = new List<string>(args);
 string hostName = Installer.DefaultHostName;
 var hostNameIndex = argsList.IndexOf("--host-name");
-if (hostNameIndex >= 0 && hostNameIndex + 1 < argsList.Count)
+if (hostNameIndex >= 0)
 {
+    if (hostNameIndex + 1 >= argsList.Count || !Installer.ValidHostName(argsList[hostNameIndex + 1]))
+    {
+        Console.Error.WriteLine("--host-name 需要有效的主机名。");
+        return 1;
+    }
     hostName = argsList[hostNameIndex + 1];
     argsList.RemoveRange(hostNameIndex, 2);
 }
@@ -43,6 +49,22 @@ if (argsList.Contains("--install"))
 }
 if (argsList.Contains("--uninstall")) return Installer.Uninstall();
 if (argsList.Contains("--status")) return Installer.Status();
+if (argsList.Contains("--protect-config"))
+{
+    try
+    {
+        var changed = await GatewayConfig.ProtectSecretsAsync();
+        Console.Error.WriteLine(changed
+            ? "gateway.json secrets protected"
+            : "gateway.json already protected");
+        return 0;
+    }
+    catch (Exception e)
+    {
+        Console.Error.WriteLine($"gateway.json was not changed: {e.Message}");
+        return 1;
+    }
+}
 
 using var log = new GatewayLog();
 try
@@ -77,6 +99,6 @@ try
 }
 catch (Exception e)
 {
-    log.Error($"fatal: {e}");
+    log.Error($"fatal: {e.GetType().Name}");
     return 1;
 }

@@ -93,6 +93,66 @@ describe('restore fidelity (M-18)', () => {
     translationChromeGone();
   });
 
+  it('restores a translated node while it is detached before clearing state', async () => {
+    const root = mountArticle();
+    const p = document.getElementById('p1') as HTMLElement;
+    const translator = translatorWithMap({ [ORIGINAL]: TRANSLATED });
+    await translator.translate('translated');
+    p.remove();
+    translator.restore();
+    expect(p.textContent).toBe(ORIGINAL);
+    expect(p.hasAttribute(DATA_ATTR)).toBe(false);
+    root.appendChild(p);
+    expect(p.textContent).toBe(ORIGINAL);
+    expect(root.querySelector(`.${BILINGUAL_CLASS}`)).toBeNull();
+  });
+
+  it.each(['translated', 'inline'] as const)('keeps a site rewrite while a %s node is detached', async mode => {
+    const root = mountArticle();
+    const p = document.getElementById('p1')!;
+    const translator = translatorWithMap({ [ORIGINAL]: TRANSLATED });
+    await translator.translate(mode);
+    p.remove();
+    const replacement = document.createElement('strong');
+    replacement.textContent = 'The site replaced this node while detached.';
+    p.replaceChildren(replacement);
+    translator.restore();
+    root.append(p);
+    expect(p.firstChild).toBe(replacement);
+    expect(p.hasAttribute(DATA_ATTR)).toBe(false);
+    translationChromeGone();
+  });
+
+  it.each(['translated', 'inline'] as const)('keeps a site rewrite just before restoring %s', async mode => {
+    mountArticle();
+    const p = document.getElementById('p1')!;
+    const translator = translatorWithMap({ [ORIGINAL]: TRANSLATED });
+    await translator.translate(mode);
+    const replacement = document.createElement('strong');
+    replacement.textContent = 'The publisher changed the paragraph before the debounced scan.';
+    p.replaceChildren(replacement);
+    translator.restore();
+    expect(p.firstChild).toBe(replacement);
+    translationChromeGone();
+  });
+
+  it.each(['bilingual', 'original_hover_translated', 'inline'] as const)(
+    'checks nested link identity and event binding after %s restore', async mode => {
+      document.body.innerHTML = '<p>Visit <strong><a href="/page">this reference</a></strong> for more information.</p>';
+      const link = document.querySelector('a')!;
+      let clicks = 0;
+      link.addEventListener('fixture', () => clicks++);
+      const translator = translatorWithMap({});
+      await translator.translate(mode);
+      translator.restore();
+      const after = document.querySelector('strong > a')!;
+      expect(after.outerHTML).toBe('<a href="/page">this reference</a>');
+      expect(after === link).toBe(mode !== 'inline');
+      after.dispatchEvent(new Event('fixture'));
+      expect(clicks).toBe(mode === 'inline' ? 0 : 1);
+    },
+  );
+
   it('inline → bilingual → restore recovers the original article', async () => {
     const root = mountArticle();
     const before = htmlWithoutWtId(root);
@@ -102,6 +162,53 @@ describe('restore fidelity (M-18)', () => {
     translator.restore();
     expect(htmlWithoutWtId(root)).toBe(before);
     translationChromeGone();
+  });
+
+  it('exports inline segment results and carries them into bilingual mode', async () => {
+    const root = mountArticle();
+    const translator = translatorWithMap({ [ORIGINAL]: TRANSLATED });
+    await translator.translate('inline');
+
+    const exported = translator.collectExport().entries[0];
+    expect(exported.status).toBe('done');
+    expect(exported.translated).toContain(TRANSLATED);
+
+    await translator.setMode('bilingual');
+    expect(root.querySelector(`.${BILINGUAL_CLASS}`)?.textContent).toContain(TRANSLATED);
+    expect(translator.state()).toMatchObject({ translated: 1, pending: 0, failed: 0 });
+  });
+
+  it('joins two completed segments in order in the export and after switching modes', async () => {
+    document.body.innerHTML = '<div>Outer paragraph text.<ul>Nested list text.</ul></div>';
+    const translator = translatorWithMap({ 'Outer paragraph text.': '首段', 'Nested list text.': '次段' });
+    await translator.translate('inline');
+    expect(document.querySelectorAll(`.${INLINE_DST_CLASS}`)).toHaveLength(2);
+    expect(translator.collectExport().entries).toMatchObject([{ status: 'done', translated: '首段 次段' }]);
+    await translator.setMode('bilingual');
+    expect(document.querySelector(`.${BILINGUAL_CLASS}`)?.textContent).toBe('首段 次段');
+    expect(translator.state()).toMatchObject({ translated: 1, pending: 0, failed: 0 });
+    translator.restore();
+  });
+
+  it('formally restores nested inline markup and attributes from the webpage entry', async () => {
+    document.body.innerHTML = `
+      <article id="root">
+        <p id="p1">Start <strong data-mark="bold">important words</strong>
+          <a href="/details" data-link="keep">linked words</a> end.</p>
+      </article>
+    `;
+    const root = document.getElementById('root') as HTMLElement;
+    const before = htmlWithoutWtId(root);
+    const translator = translatorWithMap({});
+
+    await translator.translate('inline');
+    expect(document.querySelector(`#p1 strong .${INLINE_SRC_CLASS}`)).not.toBeNull();
+    expect(document.querySelector('#p1 strong[data-mark="bold"]')).not.toBeNull();
+    translator.restore();
+
+    expect(htmlWithoutWtId(root)).toBe(before);
+    expect(document.querySelector('#p1 strong[data-mark="bold"]')?.textContent).toBe('important words');
+    expect(document.querySelector('#p1 a[data-link="keep"]')?.getAttribute('href')).toBe('/details');
   });
 
   it('bilingual → inline → restore recovers the original article', async () => {

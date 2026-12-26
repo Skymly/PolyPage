@@ -13,13 +13,27 @@
  */
 import { TASK_TABLE_MAX } from '../shared/constants';
 import { openIndexedDb, type IdbOpenCache } from '../shared/idbOpen';
-import type { TaskRecord } from '../shared/types';
+import type { ResumeReply, ResumeTask, TaskRecord } from '../shared/types';
 import { hashText } from '../shared/utils';
 
 export interface TaskStore {
   add(record: TaskRecord): Promise<void>;
   deleteMany(match: (rec: TaskRecord) => boolean): Promise<void>;
   getAll(): Promise<TaskRecord[]>;
+}
+
+let taskRecordSequence = 0;
+
+function newTaskRecordId(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  taskRecordSequence += 1;
+  return `${Date.now()}-${taskRecordSequence}-${Math.random().toString(36).slice(2)}`;
+}
+
+function identity(record: TaskRecord): string | undefined {
+  return record.recordId ?? (record.id === undefined ? undefined : `legacy:${record.id}`);
 }
 
 /** In-memory store for unit tests and environments without IndexedDB. */
@@ -103,6 +117,11 @@ export class IdbTaskStore implements TaskStore {
 
 /** High-level task table with ring eviction and resume queries. */
 export class TaskTable {
+  // Tag at insertion, before a concurrent viewer pull can see the first row.
+  // The next service-worker instance can recover every previous generation.
+  private readonly generation = `${newTaskRecordId()}:`;
+  private sequence = 0;
+
   constructor(
     private readonly store: TaskStore,
     private readonly maxRecords: number = TASK_TABLE_MAX,
@@ -114,10 +133,13 @@ export class TaskTable {
     frameId: number,
     items: { key: string; text: string }[],
     pageUrl?: string,
-  ): Promise<void> {
+  ): Promise<string[]> {
     const ts = Date.now();
+    const ids: string[] = [];
     for (const item of items) {
+      const recordId = this.generation + ++this.sequence;
       await this.store.add({
+        recordId,
         tabId,
         frameId,
         taskKey: item.key,
@@ -126,17 +148,21 @@ export class TaskTable {
         state: 'inflight',
         ts,
       });
+      ids.push(recordId);
     }
     await this.prune();
+    return ids;
   }
 
   /** Delete completed tasks (idempotent: absent records are fine). */
-  async markDone(tabId: number, keys: string[], frameId?: number): Promise<void> {
-    if (keys.length === 0) return;
+  async markDone(tabId: number, keys: string[], frameId?: number, recordIds?: string[]): Promise<void> {
+    if (keys.length === 0 || recordIds?.length === 0) return;
     const keySet = new Set(keys);
+    const ids = recordIds && new Set(recordIds);
     await this.store.deleteMany(
       (r) =>
         r.tabId === tabId &&
+        (!ids || (!!r.recordId && ids.has(r.recordId))) &&
         keySet.has(r.taskKey) &&
         (frameId === undefined || r.frameId === frameId),
     );
@@ -150,6 +176,10 @@ export class TaskTable {
       .sort((a, b) => a.ts - b.ts);
   }
 
+  async listRecoverable(): Promise<TaskRecord[]> {
+    return (await this.listInflight()).filter(record => !record.recordId?.startsWith(this.generation));
+  }
+
   /** Clear every record of a closed tab. */
   async removeTab(tabId: number): Promise<void> {
     await this.store.deleteMany((r) => r.tabId === tabId);
@@ -159,19 +189,45 @@ export class TaskTable {
     return (await this.store.getAll()).length;
   }
 
+  /** Pushes are matched against a captured snapshot. Pulls cross two messages
+   * and must echo row identities to exclude writes between read and reply. */
+  async acknowledge(snapshot: TaskRecord[], reply?: ResumeReply, requireId = false): Promise<void> {
+    if (reply?.ok !== true || !Array.isArray(reply.acceptedTasks)) return;
+    const signature = (key: string, hash: string, id?: string) => JSON.stringify([key, hash, requireId ? id : null]);
+    const accepted = new Set(reply.acceptedTasks
+      .filter(t => typeof t?.key === 'string' && typeof t.textHash === 'string' &&
+        (!requireId || typeof t.recordId === 'string'))
+      .map(t => signature(t.key, t.textHash, t.recordId)));
+    await this.removeRecords(snapshot.filter(r =>
+      r.state === 'inflight' && accepted.has(signature(r.taskKey, r.textHash, identity(r)))));
+  }
+
+  /** Remove only records from a previously read resume snapshot. */
+  async removeRecords(records: TaskRecord[]): Promise<void> {
+    if (records.length === 0) return;
+    const ids = new Set(records.map(identity).filter((id): id is string => !!id));
+    const legacy = records.filter((record) => !identity(record));
+    await this.store.deleteMany((record) => {
+      const id = identity(record);
+      if (id) return ids.has(id);
+      return legacy.some(
+        (candidate) =>
+          candidate.tabId === record.tabId &&
+          candidate.frameId === record.frameId &&
+          candidate.taskKey === record.taskKey &&
+          candidate.textHash === record.textHash &&
+          candidate.pageUrl === record.pageUrl &&
+          candidate.ts === record.ts,
+      );
+    });
+  }
+
   /** Ring eviction: keep only the newest maxRecords entries. */
   private async prune(): Promise<void> {
     const all = await this.store.getAll();
     if (all.length <= this.maxRecords) return;
     const sorted = [...all].sort((a, b) => a.ts - b.ts);
-    const evictKeys = new Set(
-      sorted.slice(0, all.length - this.maxRecords).map(
-        (r) => `${r.tabId}|${r.frameId}|${r.taskKey}|${r.ts}`,
-      ),
-    );
-    await this.store.deleteMany((r) =>
-      evictKeys.has(`${r.tabId}|${r.frameId}|${r.taskKey}|${r.ts}`),
-    );
+    await this.removeRecords(sorted.slice(0, all.length - this.maxRecords));
   }
 }
 
@@ -179,9 +235,41 @@ export class TaskTable {
 export function resumePayloadForTab(
   records: TaskRecord[],
   pageUrl: string | undefined,
-): Array<{ key: string; textHash: string }> {
+  includeIds = false,
+): ResumeTask[] {
   return records
     .filter((r) => r.state === 'inflight')
     .filter((r) => !r.pageUrl || !pageUrl || r.pageUrl === pageUrl)
-    .map((r) => ({ key: r.taskKey, textHash: r.textHash }));
+    .map((r) => ({ key: r.taskKey, textHash: r.textHash, ...(includeIds ? { recordId: identity(r) } : {}) }));
+}
+
+/** Build independent resume payloads so equal keys in different frames stay isolated. */
+export function resumePayloadsByFrame(
+  records: TaskRecord[],
+  pageUrl: string | undefined,
+): Map<number, Array<{ key: string; textHash: string }>> {
+  const byFrame = new Map<number, Array<{ key: string; textHash: string }>>();
+  for (const frameRecords of resumeRecordsByFrame(records, pageUrl).values()) {
+    for (const record of frameRecords) {
+      const tasks = byFrame.get(record.frameId) ?? [];
+      tasks.push({ key: record.taskKey, textHash: record.textHash });
+      byFrame.set(record.frameId, tasks);
+    }
+  }
+  return byFrame;
+}
+
+export function resumeRecordsByFrame(
+  records: TaskRecord[],
+  pageUrl: string | undefined,
+): Map<number, TaskRecord[]> {
+  const byFrame = new Map<number, TaskRecord[]>();
+  for (const record of records) {
+    if (record.state !== 'inflight') continue;
+    if (record.pageUrl && pageUrl && record.pageUrl !== pageUrl) continue;
+    const tasks = byFrame.get(record.frameId) ?? [];
+    tasks.push(record);
+    byFrame.set(record.frameId, tasks);
+  }
+  return byFrame;
 }

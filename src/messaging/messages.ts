@@ -49,9 +49,12 @@ import type {
   ProviderConfig,
   ProviderModel,
   ProviderStats,
+  ResumeReply,
+  ResumeTask,
   Settings,
   SettingsSummary,
   TranslateResults,
+  TranslationStageStatus,
   TranslationItem,
   ViewerSettings,
 } from '../shared/types';
@@ -64,12 +67,12 @@ export function withProtocol<T extends object>(message: T): T & { v: number } {
   return { ...message, v: PROTOCOL_VERSION };
 }
 
-/** Absent v stays compatible; a numeric v must match PROTOCOL_VERSION. */
+/** Absent v and the previous extension protocol stay compatible. */
 export function protocolVersionOk(raw: unknown): boolean {
   if (raw === null || typeof raw !== 'object') return true;
   const v = (raw as { v?: unknown }).v;
   if (v === undefined) return true;
-  return v === PROTOCOL_VERSION;
+  return v === PROTOCOL_VERSION || v === PROTOCOL_VERSION - 1;
 }
 
 export function kindedFailure(kind: ErrorKind, error: string): { ok: false; kind: ErrorKind; error: string } {
@@ -81,12 +84,13 @@ export function kindedFailure(kind: ErrorKind, error: string): { ok: false; kind
 export type RuntimeMessage =
   | { type: 'translate'; v?: number; items: TranslationItem[]; domain?: string; pageLanguage?: string | null; tabId?: number }
   | { type: 'translate-selection'; v?: number; text: string; domain?: string }
+  | { type: 'translate-draft'; v?: number; texts: string[]; domain?: string }
   /** 3.0: low-latency single-text path for subtitle cues (no batch window). */
   | { type: 'translate-cue'; v?: number; text: string; domain?: string }
   | { type: 'get-content-settings'; v?: number }
   | { type: 'get-settings-summary'; v?: number }
   | { type: 'get-full-settings'; v?: number }
-  | { type: 'save-settings'; v?: number; settings: unknown; replaceAll?: boolean }
+  | { type: 'save-settings'; v?: number; settings: unknown; baseSettings?: unknown; replaceAll?: boolean }
   | { type: 'set-selection-translate'; v?: number; enabled: boolean }
   | { type: 'get-viewer-settings'; v?: number }
   | { type: 'test-provider'; v?: number; provider: ProviderConfig }
@@ -139,14 +143,26 @@ export type RuntimeMessage =
   | { type: 'ocr-pack-progress'; v?: number }
   | { type: 'ocr-pack-remove'; v?: number; lang: string }
   /** 3.0 H / M-03: PDF viewer pulls persisted inflight after it has pages. */
-  | { type: 'get-inflight'; v?: number; tabId?: number };
+  | { type: 'get-inflight'; v?: number; tabId?: number }
+  | { type: 'ack-inflight'; v?: number; tabId?: number; acceptedTasks: ResumeTask[] };
 
 export type OcrResponse =
-  | { ok: true; segments: OcrSegment[]; cached: boolean; engine: string }
+  | {
+      ok: true;
+      segments: OcrSegment[];
+      cached: boolean;
+      engine: string;
+      recognitionOnly?: boolean;
+      /** Local recognition time, excluding text translation. Omitted for cache hits. */
+      recognitionMs?: number;
+      translationStatus?: TranslationStageStatus;
+      translationError?: string;
+    }
   | { ok: false; kind: ErrorKind; error: string };
 
 export type RuntimeResponseFor<M extends RuntimeMessage> =
   M extends { type: 'translate' } ? TranslateResults :
+  M extends { type: 'translate-draft' } ? TranslateResults :
   M extends { type: 'translate-selection' } ? { ok: boolean; translated?: string; language?: string; error?: string; kind?: ErrorKind } :
   M extends { type: 'translate-cue' } ? { ok: boolean; translated?: string; error?: string; kind?: ErrorKind } :
   M extends { type: 'get-content-settings' } ? ContentSettings :
@@ -170,7 +186,7 @@ export type RuntimeResponseFor<M extends RuntimeMessage> =
   M extends { type: 'get-export-payload' } ? { ok: boolean; entries?: ExportEntry[]; title?: string; url?: string; error?: string } :
   M extends { type: 'ocr-request' } ? OcrResponse :
   M extends { type: 'ocr-cancel' } ? { ok: true } :
-  M extends { type: 'mark-feedback' } ? { ok: true } :
+  M extends { type: 'mark-feedback' } ? { ok: boolean; error?: string } :
   M extends { type: 'get-feedback-log' } ? { entries: FeedbackEntry[] } :
   M extends { type: 'delete-feedback-entry' } ? { ok: true } :
   M extends { type: 'clear-feedback-log' } ? { ok: true } :
@@ -183,13 +199,16 @@ export type RuntimeResponseFor<M extends RuntimeMessage> =
   M extends { type: 'ocr-pack-download' } ? { ok: boolean; error?: string } :
   M extends { type: 'ocr-pack-progress' } ? { packs: Array<{ id: string; name: string; bytes: number; status: string; received?: number; error?: string; bundled?: boolean }> } :
   M extends { type: 'ocr-pack-remove' } ? { ok: boolean; error?: string } :
-  M extends { type: 'get-inflight' } ? { tasks: Array<{ key: string; textHash: string }> } :
+  M extends { type: 'get-inflight' } ? { tasks: ResumeTask[] } :
+  M extends { type: 'ack-inflight' } ? { ok: boolean } :
   never;
 
 export type AsrResponse =
   | {
       ok: true;
-      cues: Array<{ start: number; end: number; text: string; translation?: string }>;
+      cues: Array<{ start: number; end: number; text: string; translation?: string; translationError?: string }>;
+      translationStatus?: TranslationStageStatus;
+      translationError?: string;
     }
   | { ok: false; kind: ErrorKind; error: string };
 
@@ -220,10 +239,14 @@ export function sendRuntime<M extends RuntimeMessage>(
 
 export const STREAM_PORT_NAME = 'wt-stream';
 
-export type StreamPortInit = { items: TranslationItem[]; domain?: string };
+/**
+ * Stream callers send page context only. The service worker derives tabId and
+ * frameId from Port.sender so a page cannot choose another frame's scope.
+ */
+export type StreamPortInit = { items: TranslationItem[]; domain?: string; pageLanguage?: string | null };
 export type StreamPortMessage =
   | { type: 'delta'; key: string; delta: string }
-  | { type: 'done'; key: string; text: string }
+  | { type: 'done'; key: string; text: string; actualProviderId?: string; actualProviderName?: string }
   | { type: 'error'; key: string; kind: string; message: string }
   | { type: 'finished' };
 
@@ -249,20 +272,24 @@ export type TabCommand =
   | { type: 'wt:translate-image'; v?: number; url: string }
   /** 3.0 (pillar G): toggle the subtitle layer on the active video. */
   | { type: 'wt:toggle-subtitles'; v?: number }
+  | { type: 'wt:export-srt'; v?: number }
   /** 3.0 (pillar H): repeat the last selection translation (Alt+Q). */
   | { type: 'wt:repeat-selection'; v?: number }
   /** 3.0 (pillar H): re-submit persisted in-flight tasks after SW restart. */
   | { type: 'wt:resume-inflight'; v?: number; tasks: Array<{ key: string; textHash: string }> }
   | { type: 'wt:transcribe-media'; v?: number; force?: boolean }
-  | { type: 'wt:asr-partial'; v?: number; cues: Array<{ start: number; end: number; text: string }> }
+  | { type: 'wt:replay-asr'; v?: number }
+  | { type: 'wt:asr-partial'; v?: number; requestId?: string; cues: Array<{ start: number; end: number; text: string }> }
   /** M-43: SW broadcasts projected content settings after a settings write. */
   | { type: 'wt:settings-changed'; v?: number; settings: ContentSettings };
 
 export type TabCommandResponse<C extends TabCommand> =
   C extends { type: 'wt:get-state' } ? PageState :
   C extends { type: 'wt:collect-export' } ? { entries: ExportEntry[]; title: string } :
+  C extends { type: 'wt:export-srt' } ? { srt: string; title: string } :
   C extends { type: 'wt:open-pdf-viewer' } ? { ok: true; url: string } :
-  C extends { type: 'wt:transcribe-media' } ? { ok: boolean; skipped?: string; error?: string } :
+  C extends { type: 'wt:resume-inflight' } ? ResumeReply :
+  C extends { type: 'wt:transcribe-media' | 'wt:replay-asr' } ? { ok: boolean; cancelled?: boolean; skipped?: string; error?: string } :
   { ok: true };
 
 /** SW → PDF viewer extension page (not a content script). */
@@ -270,17 +297,17 @@ export const VIEWER_RESUME_TYPE = 'viewer:resume-inflight' as const;
 
 export function sendViewerResume(
   tabId: number,
-  tasks: Array<{ key: string; textHash: string }>,
-): Promise<{ ok: true }> {
+  tasks: ResumeTask[],
+): Promise<ResumeReply> {
   return new Promise((resolve, reject) => {
     try {
       chrome.runtime.sendMessage(
         withProtocol({ type: VIEWER_RESUME_TYPE, tabId, tasks }),
-        (response: { ok?: boolean } | undefined) => {
+        (response: ResumeReply | undefined) => {
           const err = chrome.runtime.lastError;
           if (err) reject(new Error(err.message ?? 'viewer resume failed'));
           else if (response?.ok !== true) reject(new Error('viewer resume not accepted'));
-          else resolve({ ok: true });
+          else resolve(response);
         },
       );
     } catch (e) {
@@ -289,8 +316,10 @@ export function sendViewerResume(
   });
 }
 
-/** Top frame only — media commands must not fan out under all_frames (M-51). */
-export const MEDIA_COMMAND_FRAME_ID = 0;
+/** Top frame only — commands must not fan out under all_frames (M-51). */
+export const TOP_FRAME_ID = 0;
+/** Media commands target the top frame. */
+export const MEDIA_COMMAND_FRAME_ID = TOP_FRAME_ID;
 
 export function sendTabCommand<C extends TabCommand>(
   tabId: number,

@@ -8,8 +8,9 @@
  */
 import { MEDIA_COMMAND_FRAME_ID, sendRuntime, sendTabCommand } from '../messaging/messages';
 import type { ExportEntry } from '../messaging/messages';
-import type { DisplayMode, FrameStateEntry, PageState } from '../shared/types';
+import type { DisplayMode, FrameStateEntry, PageState, SettingsSummary } from '../shared/types';
 import { renderModeItem } from './modeDom';
+import { looksLikePdf, pdfEntryVisible } from './pdfEntry';
 
 const MODE_META: Record<DisplayMode, { name: string; desc: string }> = {
   original: { name: '原文', desc: '显示原始内容' },
@@ -27,6 +28,8 @@ const $ = <T extends HTMLElement>(id: string): T => {
 };
 
 let activeTabId: number | null = null;
+let subtitleFrameId: number | null = null;
+let srtFrameId = MEDIA_COMMAND_FRAME_ID;
 
 async function resolveActiveTab(): Promise<void> {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -66,23 +69,27 @@ function aggregate(frames: FrameStateEntry[]): PageState | null {
 }
 
 async function fetchAggregated(): Promise<Aggregated> {
-  // Prefer the background's frame aggregation (2.0); fall back to a direct
-  // content-script query (1.0 behavior) when nothing was reported yet.
-  try {
-    const res = await sendRuntime({ type: 'get-frame-states', ...(activeTabId !== null ? { tabId: activeTabId } : {}) });
-    if (res.frames.length > 0) {
-      return { state: aggregate(res.frames), frames: res.frames, reachable: true };
-    }
-  } catch {
-    /* background busy — try direct */
-  }
-  if (activeTabId === null) return { state: null, frames: [], reachable: false };
-  try {
-    const state = await sendTabCommand(activeTabId, { type: 'wt:get-state' });
-    return { state, frames: [{ frameId: 0, state }], reachable: true };
-  } catch {
-    return { state: null, frames: [], reachable: false };
-  }
+  const tabId = activeTabId;
+  if (tabId === null) return { state: null, frames: [], reachable: false };
+  // Reports discover frame IDs. Only live replies can describe a dynamic player.
+  const reports = await sendRuntime({ type: 'get-frame-states', tabId }).catch(() => null);
+  const ids = new Set([MEDIA_COMMAND_FRAME_ID, ...(reports?.frames ?? []).map(f => f.frameId)]);
+  const live = await Promise.all([...ids].map(async frameId => {
+    const state = await sendTabCommand(tabId, { type: 'wt:get-state' }, { frameId }).catch(() => null);
+    return state && typeof state.active === 'boolean' ? { frameId, state } : null;
+  }));
+  const frames = live.filter((entry): entry is FrameStateEntry => entry !== null);
+  return { state: aggregate(frames), frames, reachable: frames.length > 0 };
+}
+
+const notices = new Map<string, string>();
+function notice(key: string, text?: string): void {
+  if (text) notices.set(key, text);
+  else notices.delete(key);
+  const box = $('info-error');
+  box.textContent = [...new Set(notices.values())].join('；');
+  box.classList.toggle('hidden', notices.size === 0);
+  $('dismiss-notice').classList.toggle('hidden', ![...notices.keys()].some(k => k !== 'page'));
 }
 
 function renderAggregated(agg: Aggregated): void {
@@ -116,6 +123,8 @@ function renderAggregated(agg: Aggregated): void {
     pill.className = 'pill pill-active';
   }
 
+  renderMediaRow(state, agg.frames);
+  notice('page', state?.lastError ? `最近错误：${state.lastError}` : undefined);
   if (!state) return;
 
   $<HTMLElement>('info-progress').textContent = state.active
@@ -142,21 +151,12 @@ function renderAggregated(agg: Aggregated): void {
   if (state.viewportOnly) hints.push('已降级为仅视口翻译（页面条目过多）');
   if (state.inlineDowngraded) hints.push('部分段落超出段内对照预算，已降级为段落双语');
   if (state.autoSkipped) hints.push('页面语言与目标语言相同，已跳过自动翻译');
-  renderMediaRow(state);
   const hintBox = $<HTMLDivElement>('info-hints');
   if (hints.length > 0) {
     hintBox.textContent = hints.join('；');
     hintBox.classList.remove('hidden');
   } else {
     hintBox.classList.add('hidden');
-  }
-
-  const errBox = $<HTMLDivElement>('info-error');
-  if (state.lastError) {
-    errBox.textContent = `最近错误：${state.lastError}`;
-    errBox.classList.remove('hidden');
-  } else {
-    errBox.classList.add('hidden');
   }
 
   // Sync mode selection.
@@ -206,26 +206,29 @@ async function command(type: 'wt:translate' | 'wt:restore' | 'wt:retry-failed' |
   setTimeout(() => void refresh(), 250);
 }
 
+let refreshId = 0;
 async function refresh(): Promise<void> {
+  const id = ++refreshId;
   const agg = await fetchAggregated();
-  renderAggregated(agg);
+  if (id === refreshId) renderAggregated(agg);
 }
 
 async function loadSummary(): Promise<void> {
   try {
     const summary = await sendRuntime({ type: 'get-settings-summary' });
-    lastSummary = { asrEnabled: summary.asrEnabled, asrSupported: summary.asrSupported };
+    lastSummary = {
+      asrEnabled: summary.asrEnabled,
+      asrSupported: summary.asrSupported,
+      subtitlesEnabled: summary.subtitlesEnabled,
+      pdfViewerEnabled: summary.pdfViewerEnabled,
+    };
     $<HTMLElement>('info-provider').textContent = summary.providerConfigured
       ? summary.providerName
       : `${summary.providerName}（未配置）`;
     $<HTMLElement>('info-target').textContent = summary.targetLanguage;
     const toggle = $<HTMLInputElement>('toggle-selection');
     toggle.checked = summary.selectionTranslate !== 'off';
-    if (!summary.providerConfigured) {
-      const errBox = $<HTMLDivElement>('info-error');
-      errBox.textContent = '尚未配置翻译服务，请先打开设置填写 API。';
-      errBox.classList.remove('hidden');
-    }
+    notice('settings', summary.providerConfigured ? undefined : '尚未配置翻译服务，请先打开设置填写 API。');
   } catch {
     // background not ready yet; state polling will still work
   }
@@ -306,10 +309,9 @@ async function exportAs(format: 'html' | 'md'): Promise<void> {
     } else {
       download(`${safeTitle}.bilingual.md`, buildMarkdownExport(title, res.entries), 'text/markdown;charset=utf-8');
     }
+    notice('export');
   } catch (e) {
-    const errBox = $<HTMLDivElement>('info-error');
-    errBox.textContent = e instanceof Error ? e.message : String(e);
-    errBox.classList.remove('hidden');
+    notice('export', e instanceof Error ? e.message : String(e));
   }
 }
 
@@ -317,38 +319,50 @@ async function exportAs(format: 'html' | 'md'): Promise<void> {
 
 let activeTabUrl = '';
 
-function looksLikePdf(url: string): boolean {
-  try {
-    const u = new URL(url);
-    return u.pathname.toLowerCase().endsWith('.pdf');
-  } catch {
-    return false;
-  }
+/** Show PDF reader / subtitle entries based on the current tab + page state. */
+let lastSummary: Pick<SettingsSummary, 'asrEnabled' | 'asrSupported' | 'subtitlesEnabled' | 'pdfViewerEnabled'> | null = null;
+
+function canTranslateSubtitles(state: PageState): boolean {
+  return !!lastSummary?.subtitlesEnabled && !state.blacklisted &&
+    (state.subtitles === 'on' || state.subtitles === 'off' ||
+    (state.subtitleVideos ?? 0) > 0);
 }
 
-/** Show PDF reader / subtitle entries based on the current tab + page state. */
-let lastSummary: { asrEnabled?: boolean; asrSupported?: boolean } | null = null;
-
-function renderMediaRow(state: PageState | null): void {
+function renderMediaRow(state: PageState | null, frames: FrameStateEntry[]): void {
   const pdfBtn = $<HTMLButtonElement>('btn-open-pdf');
   const subBtn = $<HTMLButtonElement>('btn-toggle-subtitles');
   const asrBtn = $<HTMLButtonElement>('btn-transcribe');
   const hint = $<HTMLDivElement>('media-hint');
 
-  pdfBtn.classList.toggle('hidden', !looksLikePdf(activeTabUrl));
+  const pdfVisible = pdfEntryVisible(activeTabUrl, lastSummary?.pdfViewerEnabled ?? true);
+  pdfBtn.classList.toggle('hidden', !pdfVisible);
+  const localPdf = $<HTMLAnchorElement>('open-local-pdf');
+  localPdf.classList.toggle('hidden', !pdfVisible);
 
-  const subtitleVideos = state?.subtitleVideos ?? 0;
-  const hasSubtitles = state?.subtitles !== undefined && state.subtitles !== 'unavailable';
-  subBtn.classList.toggle('hidden', !(hasSubtitles || subtitleVideos > 0));
-  if (hasSubtitles || subtitleVideos > 0) {
-    subBtn.textContent = state?.subtitles === 'on' ? '关闭字幕翻译' : '字幕翻译';
+  const candidates = frames.filter(f => canTranslateSubtitles(f.state));
+  const subtitleFrame = candidates.find(f => f.frameId === MEDIA_COMMAND_FRAME_ID) ??
+    candidates.find(f => f.state.subtitles === 'on') ?? candidates[0];
+  subtitleFrameId = subtitleFrame?.frameId ?? null;
+  const subtitleVideos = subtitleFrame?.state.subtitleVideos ?? 0;
+  const subtitlesOn = subtitleFrame?.state.subtitles === 'on';
+  srtFrameId = subtitlesOn && subtitleFrame ? subtitleFrame.frameId : MEDIA_COMMAND_FRAME_ID;
+  $('btn-export-srt').classList.toggle('hidden', !(subtitlesOn || state?.asrActive));
+  subBtn.classList.toggle('hidden', !subtitleFrame);
+  if (subtitleFrame) {
+    subBtn.textContent = subtitlesOn ? '关闭字幕翻译' : '字幕翻译';
   }
-  const captionless = state?.captionlessMedia ?? 0;
-  const showAsr = (lastSummary?.asrEnabled ?? true) && captionless > 0 && subtitleVideos === 0;
+  const top = frames.find(f => f.frameId === MEDIA_COMMAND_FRAME_ID)?.state;
+  const captionless = top?.captionlessMedia ?? 0;
+  const showAsr = !top?.blacklisted && (top?.asrActive || ((lastSummary?.asrEnabled ?? true) && captionless > 0));
   asrBtn.classList.toggle('hidden', !showAsr);
-  asrBtn.disabled = !(lastSummary?.asrSupported ?? false);
+  asrBtn.disabled = !top?.asrActive && !(lastSummary?.asrSupported ?? false);
   asrBtn.title = lastSummary?.asrSupported ? '从当前播放位置转写并翻译' : '当前翻译服务不支持转写';
-  asrBtn.textContent = state?.asrActive ? '关闭转写字幕' : '转写并翻译';
+  asrBtn.textContent = top?.asrActive ? '关闭转写字幕' : '转写并翻译';
+  const replay = $('btn-replay-asr');
+  replay.classList.toggle('hidden', !top?.asrWindow);
+  if (top?.asrWindow) {
+    replay.textContent = `回放转写字幕（${Math.floor(top.asrWindow.start)}–${Math.ceil(top.asrWindow.end)} 秒）`;
+  }
 
   if (state?.pageLanguage) {
     const row = $<HTMLDivElement>('row-language');
@@ -357,10 +371,11 @@ function renderMediaRow(state: PageState | null): void {
   }
 
   const hints: string[] = [];
-  if (!looksLikePdf(activeTabUrl) && !hasSubtitles && subtitleVideos === 0) {
+  if (!looksLikePdf(activeTabUrl) && !subtitleFrame && !showAsr) {
     hint.classList.add('hidden');
   } else {
-    if (looksLikePdf(activeTabUrl)) hints.push('检测到 PDF：可用双语阅读器逐页翻译');
+    if (looksLikePdf(activeTabUrl) && pdfVisible) hints.push('检测到 PDF：可用双语阅读器逐页翻译');
+    else if (looksLikePdf(activeTabUrl)) hints.push('PDF 双语阅读器已在设置中关闭');
     if (subtitleVideos > 0) hints.push(`检测到 ${subtitleVideos} 个带字幕的视频`);
     if (showAsr) hints.push(`检测到 ${captionless} 个无字幕媒体`);
     hint.textContent = hints.join('；');
@@ -386,21 +401,55 @@ async function main(): Promise<void> {
   await detectPdfTab();
   await refresh();
 
+  $('dismiss-notice').addEventListener('click', () => {
+    for (const key of notices.keys()) if (key !== 'page') notice(key);
+  });
   $<HTMLButtonElement>('btn-open-pdf').addEventListener('click', () => {
-    void sendRuntime({ type: 'pdf-open', url: activeTabUrl }).catch(() => undefined);
+    void sendRuntime({ type: 'pdf-open', url: activeTabUrl }).then((res) => {
+      notice('pdf', res.ok ? undefined : res.error ?? '无法打开 PDF 阅读器');
+    }).catch(() => {
+      notice('pdf', '无法打开 PDF 阅读器，请稍后重试。');
+    });
   });
   $<HTMLButtonElement>('btn-toggle-subtitles').addEventListener('click', () => {
-    if (activeTabId === null) return;
-    void sendTabCommand(activeTabId, { type: 'wt:toggle-subtitles' }, { frameId: MEDIA_COMMAND_FRAME_ID })
+    if (activeTabId === null || subtitleFrameId === null) return;
+    void sendTabCommand(activeTabId, { type: 'wt:toggle-subtitles' }, { frameId: subtitleFrameId })
       .then(() => setTimeout(() => void refresh(), 250))
       .catch(() => undefined);
   });
-  $<HTMLButtonElement>('btn-transcribe').addEventListener('click', () => {
+  $('btn-export-srt').addEventListener('click', async () => {
     if (activeTabId === null) return;
-    void sendTabCommand(activeTabId, { type: 'wt:transcribe-media' }, { frameId: MEDIA_COMMAND_FRAME_ID })
-      .then(() => setTimeout(() => void refresh(), 400))
-      .catch(() => undefined);
+    const status = $('srt-status');
+    try {
+      const { srt, title } = await sendTabCommand(activeTabId, { type: 'wt:export-srt' },
+        { frameId: srtFrameId });
+      if (!srt) {
+        status.textContent = '请先播放一条字幕并等待译文，再导出。';
+        return;
+      }
+      const filename = (title || 'video').replace(/[\\/:*?"<>|]/g, '_').slice(0, 60);
+      download(`${filename}.bilingual.srt`, srt, 'application/x-subrip;charset=utf-8');
+      status.textContent = '已导出当前媒体已译字幕';
+    } catch {
+      status.textContent = '无法读取当前字幕，请重新打开播放器后重试。';
+    }
   });
+  let mediaCommandId = 0;
+  async function mediaCommand(type: 'wt:transcribe-media' | 'wt:replay-asr'): Promise<void> {
+    if (activeTabId === null) return;
+    const id = ++mediaCommandId;
+    try {
+      const result = await sendTabCommand(activeTabId, { type }, { frameId: MEDIA_COMMAND_FRAME_ID });
+      if (id !== mediaCommandId) return;
+      notice('media', !result?.ok ? result?.error ?? '无法开始转写，请重试'
+        : result.skipped ? '选中的媒体已有字幕，请使用字幕翻译或点击其他播放器' : undefined);
+    } catch (error) {
+      if (id === mediaCommandId) notice('media', error instanceof Error ? error.message : String(error));
+    }
+    void refresh();
+  }
+  $('btn-transcribe').addEventListener('click', () => void mediaCommand('wt:transcribe-media'));
+  $('btn-replay-asr').addEventListener('click', () => void mediaCommand('wt:replay-asr'));
 
   $<HTMLButtonElement>('btn-translate').addEventListener('click', () => void command('wt:translate'));
   $<HTMLButtonElement>('btn-restore').addEventListener('click', () => void command('wt:restore'));

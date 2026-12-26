@@ -3,12 +3,14 @@ import {
   applyLruTouch,
   buildCacheKey,
   cacheClear,
+  cacheDelete,
+  cacheStats,
   cacheFingerprint,
   cacheGet,
   cachePut,
   uniqueKeepOrder,
 } from '../src/storage/cache';
-import { ocrCacheClear } from '../src/ocr/resultCache';
+import { ChromeOcrCache, ocrCacheClear } from '../src/ocr/resultCache';
 import {
   CACHE_INDEX_KEY,
   CACHE_KEY_PREFIX,
@@ -61,6 +63,17 @@ describe('cacheFingerprint (M-24)', () => {
     const a = defaultProvider();
     expect(buildCacheKey('p', 'English', '简体中文', 'Hello', 0, cacheFingerprint(a))).toBe(
       buildCacheKey('p', 'English', '简体中文', 'Hello', 0, cacheFingerprint({ ...a })),
+    );
+  });
+
+  it('changes when gateway backend or DeepL formality changes', () => {
+    const base = defaultProvider();
+    expect(cacheFingerprint(base)).not.toBe(cacheFingerprint({ ...base, type: 'native-host', backend: 'one' }));
+    expect(cacheFingerprint({ ...base, type: 'native-host', backend: 'one' })).not.toBe(
+      cacheFingerprint({ ...base, type: 'native-host', backend: 'two' }),
+    );
+    expect(cacheFingerprint({ ...base, type: 'deepl', formality: 'more' })).not.toBe(
+      cacheFingerprint({ ...base, type: 'deepl', formality: 'less' }),
     );
   });
 });
@@ -131,20 +144,84 @@ describe('ocrCacheClear (M-80)', () => {
 });
 
 
-describe('cacheFingerprint (M-24)', () => {
-  it('changes the cache key when the model changes', () => {
-    const a = defaultProvider();
-    const b = { ...a, model: 'other-model' };
-    expect(cacheFingerprint(a)).not.toBe(cacheFingerprint(b));
-    expect(buildCacheKey('p', 'English', '简体中文', 'Hello', 0, cacheFingerprint(a))).not.toBe(
-      buildCacheKey('p', 'English', '简体中文', 'Hello', 0, cacheFingerprint(b)),
-    );
+describe('production cache persistence', () => {
+  it.each([{systemPrompt:'different'}, {userPromptTemplate:'{{texts}} !'}, {temperature:0.789}])(
+    'partitions by a single changed field %j', change => {
+      const base = defaultProvider();
+      expect(cacheFingerprint({...base,...change})).not.toBe(cacheFingerprint(base));
+    });
+  const args = ['p','en','zh'] as const;
+  const fill = Array.from({length:3000},(_,i)=>({text:`k${i}`,translated:`t${i}`}));
+  const query = (text: string) => ({key:text,text});
+  const add = () => cachePut([{text:'new',translated:'fresh'}],...args);
+
+  it('persists read recency across a full cache eviction and restart', async () => {
+    const store = mockLocalStore();
+    await cachePut(fill,...args);
+    expect(await cacheStats()).toEqual({entries:3000});
+    await cacheGet([query('k0')],...args);
+    await add();
+    vi.resetModules();
+    const reopened=await import('../src/storage/cache');
+    expect(await reopened.cacheGet(['k0','k1','new'].map(query),...args)).toEqual(new Map([['k0','t0'],['new','fresh']]));
+    expect(await reopened.cacheStats()).toEqual({entries:3000});
+    expect(store.size).toBe(3001);
+    expect(store.has(CACHE_KEY_PREFIX+buildCacheKey(...args,'k1'))).toBe(false);
   });
 
-  it('keeps the same key when only the provider id is unchanged', () => {
-    const a = defaultProvider();
-    expect(buildCacheKey('p', 'English', '简体中文', 'Hello', 0, cacheFingerprint(a))).toBe(
-      buildCacheKey('p', 'English', '简体中文', 'Hello', 0, cacheFingerprint({ ...a })),
-    );
+  it.each(['set','remove','delete'] as const)('recovers from a failed %s at capacity', async op => {
+    const store = mockLocalStore();
+    await cachePut(fill,...args);
+    const local = chrome.storage.local;
+    vi.spyOn(local,op === 'delete' ? 'set' : op).mockRejectedValueOnce(new Error('injected failure'));
+    await expect(op === 'delete' ? cacheDelete(['k1'],...args) : add()).rejects.toThrow('injected failure');
+    vi.resetModules();
+    const reopened=await import('../src/storage/cache');
+    const stats=await reopened.cacheStats();
+    const keys=fill.map(row=>query(row.text)).concat(query('new'));
+    expect((await reopened.cacheGet(keys,...args)).size).toBe(stats.entries);
+    expect(stats.entries).toBe(3000);
+    expect(store.size).toBe(3001);
+    await reopened.cachePut([{text:'more',translated:'ok'}],...args);
+    expect((await reopened.cacheGet([query('more')],...args)).get('more')).toBe('ok');
+    expect(store.size).toBe(3001);
+    await reopened.cacheClear();
+    expect(store.size).toBe(0);
+  });
+
+  it('serializes OCR entity, index, cleanup and clear across adapters', async () => {
+    const store=mockLocalStore();
+    const cache=new ChromeOcrCache();
+    const local=chrome.storage.local;
+    const original=local.set.bind(local);
+    let fail=true;
+    local.set=async (data: Record<string,unknown>)=>{
+      if (fail && OCR_CACHE_INDEX_KEY in data) { fail=false; throw Error('failed index'); }
+      await original(data);
+    };
+    await expect(cache.put('bad',[])).rejects.toThrow('failed index');
+    expect(await new ChromeOcrCache().get('bad')).toBeUndefined();
+    await Promise.all(Array.from({length:501},(_,i)=>cache.put(`ocr${i}`,[])));
+    expect(store.size).toBe(501);
+    expect(await cache.get('ocr0')).toBeUndefined();
+    expect(await cache.get('ocr500')).toEqual([]);
+    let release!:()=>void;
+    const pending=new Promise<void>(resolve=>{release=resolve});
+    let started!:()=>void;
+    const entered=new Promise<void>(resolve=>{started=resolve});
+    local.set=async (data:Record<string,unknown>)=>{
+      if (OCR_CACHE_KEY_PREFIX+'late' in data) { started(); await pending; }
+      await original(data);
+    };
+    const writing=new ChromeOcrCache().put('late',[]);
+    await entered;
+    const clearing=ocrCacheClear();
+    await Promise.resolve();
+    release();
+    await Promise.all([writing,clearing]);
+    expect(store.size).toBe(0);
+    expect(await cache.get('late')).toBeUndefined();
+    await cache.put('again',[]);
+    expect(store.size).toBe(2);
   });
 });

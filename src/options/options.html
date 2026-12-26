@@ -87,6 +87,10 @@
             <label for="default-target">默认目标语言</label>
             <input id="default-target" type="text" placeholder="简体中文" />
           </div>
+            <div class="field-row">
+              <label for="draft-target">输入框翻译目标语言</label>
+              <input id="draft-target" type="text" placeholder="英语" />
+            </div>
           <div class="field-row">
             <label for="min-text-length">最短翻译文本长度（字符）</label>
             <input id="min-text-length" type="number" min="1" max="200" step="1" />
@@ -159,6 +163,17 @@
                 <input id="f-model" type="text" placeholder="gpt-4o-mini" spellcheck="false" />
                 <select id="provider-model-select" class="hidden"></select>
                 <p id="provider-model-status" class="hint" role="status"></p>
+                <p id="provider-model-migration-hint" class="hint" hidden></p>
+              </div>
+              <div class="field hidden" id="field-transcription-model">
+                <label for="f-transcription-model">转写模型</label>
+                <input id="f-transcription-model" type="text" placeholder="whisper-1" spellcheck="false" />
+                <p class="hint">只用于 /audio/transcriptions。字幕需要分段时间戳（verbose_json）；OpenAI 官方接口请用 whisper-1。</p>
+              </div>
+              <div class="field hidden" id="field-thinking-level">
+                <label for="f-thinking-level">思考级别</label>
+                <select id="f-thinking-level" aria-describedby="thinking-level-hint"></select>
+                <p id="thinking-level-hint" class="hint" hidden></p>
               </div>
             </div>
 
@@ -194,7 +209,7 @@
               <div class="field">
                 <label
                   >Body 模板（JSON；变量：{{texts}} 数组 / {{text}} 单条 / {{sourceLanguage}}
-                  {{targetLanguage}} {{model}} {{apiKey}}）</label
+                  {{targetLanguage}} {{model}} {{apiKey}} {{domain}} {{documentTitle}} {{section}} {{glossary}}）</label
                 >
                 <textarea id="f-body-template" rows="5"></textarea>
               </div>
@@ -345,7 +360,7 @@
         <section id="failover" class="card">
           <h2>故障转移链（Failover）</h2>
           <p class="hint">
-            活动 Provider 在重试用尽后仍失败（网络/超时/限流/服务端错误，或本地网关不可用）时，按此链条顺序接管。
+            活动服务重试后仍失败（网络、超时、限流、服务端错误或本机网关不可用）时，未完成的原文和相关上下文将按列表顺序重发给备用文本服务。跳过当前服务、停用和重复项。图片和音轨不会转发给备用服务。
           </p>
           <div id="failover-list" class="failover-list"></div>
           <div class="btn-row">
@@ -356,9 +371,8 @@
 
         <section id="glossary" class="card">
           <h2>术语表</h2>
-          <p class="hint">
-            术语表会注入到 System Prompt 的 {{glossary}} 变量；每次编辑自动递增版本号并使旧缓存失效。
-          </p>
+          <p class="hint" id="glossary-service"></p>
+          <p class="hint">保存修改后，在网页切回原文并重新翻译即可使用新译名。</p>
           <div id="glossary-list" class="glossary-list"></div>
           <div class="btn-row">
             <button id="glossary-add" class="btn">+ 添加术语</button>
@@ -416,7 +430,13 @@
                 </select>
               </div>
               <div class="field">
-                <label class="checkbox"><input type="checkbox" id="r-viewport" /> 仅视口翻译（虚拟列表）</label>
+                <label>翻译范围
+                  <select id="r-viewport">
+                    <option value="">继承匹配规则</option>
+                    <option value="true">仅视口（虚拟列表）</option>
+                    <option value="false">整页</option>
+                  </select>
+                </label>
               </div>
               <div class="field">
                 <label class="checkbox"><input type="checkbox" id="r-enabled" /> 启用</label>
@@ -636,6 +656,7 @@
 
         <div class="save-bar">
           <button id="save" class="btn btn-primary">保存全部设置</button>
+          <button id="retry-load" class="btn hidden" type="button">重新读取设置</button>
           <span id="save-hint" class="hint"></span>
         </div>
 
@@ -675,6 +696,7 @@
 
         <section id="backup" class="card">
           <h2>导入 / 导出配置</h2>
+          <p class="hint">导出当前草稿，不会自动保存。备份不含 API Key、自定义请求头和句子记忆。导回备份会覆盖现有设置并清除原有密钥与请求头，需重新填写。请单独检查地址和模板中手写的敏感信息。</p>
           <div class="btn-row">
             <button id="export" class="btn">导出 JSON</button>
             <button id="import" class="btn">导入 JSON</button>

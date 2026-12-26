@@ -8,7 +8,9 @@
  */
 import { BATCH_WINDOW_MS, MAX_CONCURRENT_REQUESTS } from '../shared/constants';
 import { createThinkDeltaFilter, persistSanitizedOutput, sanitizeOptionsFromSettings, sanitizeTranslation } from '../shared/sanitize';
-import type { ErrorKind, ProviderConfig, Settings, TranslateResults } from '../shared/types';
+import type { DocumentContext, ErrorKind, GlossaryEntry, ProviderConfig, Settings, TranslateResults } from '../shared/types';
+import { boundedDocumentContext, glossaryFits, matchedTerms } from '../shared/documentContext';
+import { hashText } from '../shared/utils';
 import {
   ProviderError,
   providerSupportsStreaming,
@@ -23,14 +25,19 @@ import {
   failoverEligible,
   isProviderConfigured,
 } from './context';
+import { providerBatchBudget } from '../providers/batch-limits';
+import type { TranslationContext } from '../providers/provider';
 
 export interface PipelineItem {
   text: string;
+  /** A reply uses automatic source detection and the user's writing language. */
+  draft?: boolean;
   /** Participates in the translation cache key; never sent to a Provider or TM. */
   cacheScope?: string;
   key?: string;
   domain?: string;
   pageLanguage?: string | null;
+  documentContext?: DocumentContext;
   tabId?: number;
   frameId?: number;
 }
@@ -61,11 +68,12 @@ export interface PipelineDeps {
     tabId: number | undefined,
     frameId: number | undefined,
     items: Array<{ key: string; text: string }>,
-  ) => Promise<void> | void;
+  ) => Promise<string[] | void> | void;
   completeTasks?: (
     tabId: number | undefined,
     keys: string[],
-    frameId?: number,
+    frameId: number | undefined,
+    recordIds: string[],
   ) => Promise<void> | void;
 }
 
@@ -80,10 +88,21 @@ function applyOutputSanitize(
 interface ItemResult {
   translated?: string;
   error?: { kind: ErrorKind; message: string };
+  actualProviderId?: string;
   actualProviderName?: string;
 }
 
+// Only for the lifetime of an in-flight stream. Never include provider
+// configuration in cache or TM keys, diagnostics, or extension messages.
+function streamSettingsKey(settings: Settings): string {
+  return JSON.stringify([settings.providers, settings.failoverChain, settings.defaultSourceLanguage,
+    settings.defaultTargetLanguage, settings.draftTargetLanguage, settings.languageDetection,
+    settings.glossary, settings.glossaryVersion, sanitizeOptionsFromSettings(settings)]);
+}
+
 interface QueueItem {
+  draft?: boolean;
+  recordId?: string;
   requestId: number;
   resultKey: string;
   providerId: string;
@@ -92,35 +111,182 @@ interface QueueItem {
   key: string;
   domain?: string;
   pageLanguage?: string | null;
+  documentContext?: DocumentContext;
+  /** Hash of the document labels, site and glossary. Used only for local reuse. */
+  contextKey: string;
+  streamSettings?: string;
   tabId?: number;
   frameId?: number;
+  frame?: FrameWork;
   stream: boolean;
-  immediate: boolean;
+  subscribers?: StreamSubscribers;
   signal?: AbortSignal;
   onDelta?: (delta: string) => void;
   resolve: (r: ItemResult) => void;
 }
 
+interface FrameWork {
+  tabId: number;
+  cancelled: boolean;
+  refs: number;
+}
+
+const aborted = (): ItemResult => ({ error: { kind: 'aborted', message: '请求已取消' } });
+const cancelled = (item: QueueItem): boolean => !!(item.frame?.cancelled || item.signal?.aborted);
+
+/** Each port owns its own result and disconnect listener. Only the shared
+ * controller reaches the provider, so one disconnect cannot cancel siblings. */
+class StreamSubscribers {
+  readonly controller = new AbortController();
+  private readonly listeners = new Set<{ delta: (piece: string) => void; finish: (result: ItemResult) => void }>();
+
+  add(delta: (piece: string) => void, resolve: (result: ItemResult) => void, signal?: AbortSignal): void {
+    const listener = { delta, finish: (result: ItemResult) => {
+      signal?.removeEventListener('abort', leave);
+      this.listeners.delete(listener);
+      resolve(result);
+    } };
+    const leave = () => {
+      listener.finish(aborted());
+      if (!this.listeners.size) this.controller.abort();
+    };
+    this.listeners.add(listener);
+    signal?.addEventListener('abort', leave, { once: true });
+  }
+
+  emit(piece: string): void {
+    for (const listener of this.listeners) listener.delta(piece);
+  }
+
+  finish(result: ItemResult): void {
+    for (const listener of this.listeners) listener.finish(result);
+  }
+}
+
+interface InflightRequest {
+  controller: AbortController;
+  frameId?: number;
+}
+
+function frameCancellationKey(tabId: number, frameId?: number): string {
+  return `${tabId}:${frameId ?? 0}`;
+}
+
+/** Split a pending batch according to the provider that will actually receive it. */
+interface BatchPlan {
+  batches: QueueItem[][];
+  rejected: Array<{ item: QueueItem; reason: string }>;
+}
+
+function splitBatchForProvider(
+  settings: Settings,
+  provider: ProviderConfig,
+  items: QueueItem[],
+  requestLanguages?: Pick<TranslationContext, 'sourceLanguage' | 'targetLanguage'>,
+): BatchPlan {
+  const batches: QueueItem[][] = [];
+  const rejected: Array<{ item: QueueItem; reason: string }> = [];
+  let batch: QueueItem[] = [];
+  let batchTerms = new Set<GlossaryEntry>();
+  const fits = (
+    candidate: QueueItem[],
+    terms: Iterable<GlossaryEntry>,
+  ): { ok: true } | { ok: false; reason: string } => {
+    if (!glossaryFits([...terms])) {
+      return { ok: false, reason: '匹配的术语表超过单次请求上限' };
+    }
+    const context = itemContext(
+      settings,
+      provider,
+      candidate[0],
+      candidate.map((item) => item.text),
+      requestLanguages,
+    );
+    const budget = providerBatchBudget(provider, candidate.map((item) => item.text), context);
+    return budget.ok ? { ok: true } : { ok: false, reason: budget.reason ?? '请求超过服务上限' };
+  };
+  for (const item of items) {
+    const terms = matchedTerms(settings.glossary, [item.text]);
+    const combined = new Set([...batchTerms, ...terms]);
+    const solo = fits([item], terms);
+    if (!solo.ok) {
+      if (batch.length > 0) batches.push(batch);
+      batch = [];
+      batchTerms = new Set();
+      rejected.push({ item, reason: solo.reason });
+      continue;
+    }
+    const candidate = [...batch, item];
+    const combinedFit = fits(candidate, combined);
+    if (batch.length > 0 && !combinedFit.ok) {
+      batches.push(batch);
+      batch = [item];
+      batchTerms = new Set(terms);
+    } else {
+      batch = candidate;
+      batchTerms = combined;
+    }
+  }
+  if (batch.length > 0) batches.push(batch);
+  return { batches, rejected };
+}
+
+function reuseIdentity(provider: ProviderConfig, item: QueueItem): { fingerprint: string; tmScope: string } {
+  const model = cacheFingerprint(provider);
+  if (!item.contextKey) return { fingerprint: model, tmScope: '' };
+  // The endpoint and HTTP body template determine whether a backend receives
+  // the references. Changing either must retranslate context-sensitive rows.
+  const route = hashText(JSON.stringify([
+    provider.type, provider.baseUrl, provider.backend, provider.method, provider.bodyTemplate, provider.formality,
+  ]));
+  const fingerprint = model + ':' + route + ':' + item.contextKey;
+  return { fingerprint, tmScope: provider.id + ':' + fingerprint };
+}
+
+function itemContext(
+  settings: Settings,
+  provider: ProviderConfig,
+  item: QueueItem,
+  texts: string[],
+  requestLanguages?: Pick<TranslationContext, 'sourceLanguage' | 'targetLanguage'>,
+): TranslationContext {
+  const ctx = buildContext(settings, provider, item.domain, item.pageLanguage, item.documentContext, texts);
+  const draftContext = item.draft
+    ? { ...ctx, sourceLanguage: 'auto', targetLanguage: settings.draftTargetLanguage }
+    : ctx;
+  return requestLanguages
+    ? {
+        ...draftContext,
+        sourceLanguage: requestLanguages.sourceLanguage,
+        targetLanguage: requestLanguages.targetLanguage,
+      }
+    : draftContext;
+}
+
 export class TranslationPipeline {
   private readonly queue: QueueItem[] = [];
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
-  private flushing = false;
-  private pendingFlush = false;
+  private readonly jobs: Array<() => Promise<void>> = [];
+  private running = 0;
+  private readonly streams = new Set<QueueItem>();
   private requestSeq = 0;
-  private readonly inflightByTab = new Map<number, Set<AbortController>>();
-  /** Tabs whose work was cancelled; failover must not start a new controller. */
-  private readonly cancelledTabs = new Set<number>();
+  private readonly inflightByTab = new Map<number, Set<InflightRequest>>();
+  private readonly frames = new Map<string, FrameWork>();
 
   constructor(private readonly deps: PipelineDeps) {}
 
   cancelTab(tabId: number): void {
-    this.cancelledTabs.add(tabId);
+    for (const [key, frame] of this.frames) {
+      if (frame.tabId !== tabId) continue;
+      frame.cancelled = true;
+      this.frames.delete(key);
+    }
     const set = this.inflightByTab.get(tabId);
     if (set) {
       this.inflightByTab.delete(tabId);
-      for (const controller of set) {
+      for (const request of set) {
         try {
-          controller.abort();
+          request.controller.abort();
         } catch {
           /* ignore */
         }
@@ -138,36 +304,105 @@ export class TranslationPipeline {
     this.queue.push(...kept);
   }
 
+  cancelFrame(tabId: number, frameId?: number): void {
+    const key = frameCancellationKey(tabId, frameId);
+    const frame = this.frames.get(key);
+    if (frame) frame.cancelled = true;
+    this.frames.delete(key);
+    const set = this.inflightByTab.get(tabId);
+    if (set) {
+      for (const request of set) {
+        if ((request.frameId ?? 0) !== (frameId ?? 0)) continue;
+        try {
+          request.controller.abort();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    const kept: QueueItem[] = [];
+    for (const item of this.queue) {
+      if (
+        item.tabId === tabId &&
+        (item.frameId ?? 0) === (frameId ?? 0)
+      ) {
+        item.resolve({ error: { kind: 'aborted', message: '请求已取消' } });
+      } else {
+        kept.push(item);
+      }
+    }
+    this.queue.length = 0;
+    this.queue.push(...kept);
+  }
+
   async translate(items: PipelineItem[], options: TranslateOptions = {}): Promise<TranslateResults> {
+    // Capture ownership before the first await. A restart allocates fresh work;
+    // old dequeued jobs still see their own cancelled frame.
+    const frames = new Map<string, FrameWork>();
+    for (const item of items) {
+      if (item.tabId === undefined) continue;
+      const key = frameCancellationKey(item.tabId, item.frameId);
+      if (frames.has(key)) continue;
+      const frame = this.frames.get(key) ?? { tabId: item.tabId, cancelled: false, refs: 0 };
+      frame.refs++;
+      this.frames.set(key, frame);
+      frames.set(key, frame);
+    }
+    try {
+      return await this.enqueue(items, options, frames);
+    } finally {
+      for (const [key, frame] of frames) {
+        if (--frame.refs === 0 && this.frames.get(key) === frame) this.frames.delete(key);
+      }
+    }
+  }
+
+  private async enqueue(items: PipelineItem[], options: TranslateOptions, frames: Map<string, FrameWork>): Promise<TranslateResults> {
     const settings = await this.deps.getSettings();
     const providerId = settings.activeProviderId;
     const requestId = ++this.requestSeq;
-    for (const item of items) {
-      if (item.tabId !== undefined) this.cancelledTabs.delete(item.tabId);
-    }
+    const streamSettings = options.onDelta ? streamSettingsKey(settings) : undefined;
     const pending = items.map((item, index) => {
+      const frame = item.tabId === undefined ? undefined : frames.get(frameCancellationKey(item.tabId, item.frameId));
+      const documentContext = boundedDocumentContext(item.documentContext);
+      const contextKey = documentContext || item.domain
+        ? hashText(JSON.stringify([item.domain, documentContext]))
+        : '';
       const resultKey = item.key && item.key !== '' ? item.key : `anon-${requestId}-${index}`;
       return new Promise<{ resultKey: string; outcome: ItemResult }>((resolve) => {
-        if (options.signal?.aborted) {
-          resolve({
-            resultKey,
-            outcome: { error: { kind: 'aborted', message: '请求已取消' } },
-          });
+        const finish = (outcome: ItemResult) => resolve({ resultKey, outcome });
+        if (options.signal?.aborted || frame?.cancelled) {
+          finish(aborted());
           return;
         }
+        const onDelta = options.onDelta;
+        const delta = (piece: string) => onDelta?.(resultKey, piece);
         const dup =
           item.key &&
           item.key !== '' &&
           item.key !== 'selection' &&
-          this.queue.find(
+          (onDelta ? [...this.streams] : this.queue).find(
             (q) =>
+              !cancelled(q) &&
+              q.stream === !!onDelta &&
+              (q.stream || q.signal === options.signal) &&
               q.tabId === item.tabId &&
               q.frameId === item.frameId &&
               q.key === item.key &&
+              q.providerId === providerId &&
+              q.pageLanguage === item.pageLanguage &&
+              q.domain === item.domain &&
+              JSON.stringify(q.documentContext) === JSON.stringify(documentContext) &&
+              q.streamSettings === streamSettings &&
+              q.draft === item.draft &&
               q.text === item.text &&
               (q.cacheScope ?? '') === (item.cacheScope ?? ''),
           );
         if (dup) {
+          if (dup.subscribers) {
+            dup.subscribers.add(delta, finish, options.signal);
+            return;
+          }
           const inner = dup.resolve;
           dup.resolve = (outcome) => {
             inner(outcome);
@@ -175,25 +410,39 @@ export class TranslationPipeline {
           };
           return;
         }
-        this.queue.push({
+        const subscribers = onDelta ? new StreamSubscribers() : undefined;
+        subscribers?.add(delta, finish, options.signal);
+        const queued: QueueItem = {
           requestId,
           resultKey,
           providerId,
           text: item.text,
           cacheScope: item.cacheScope,
-          key: item.key ?? '',
+          // Draft work has a result key for this RPC, but no resumable page node.
+          key: item.draft ? '' : (item.key ?? ''),
+          draft: item.draft,
           domain: item.domain,
           pageLanguage: item.pageLanguage,
+          documentContext,
+          contextKey,
+          streamSettings,
           tabId: item.tabId,
           frameId: item.frameId,
-          stream: typeof options.onDelta === 'function',
-          immediate: options.immediate === true,
-          signal: options.signal,
-          onDelta: options.onDelta
-            ? (delta) => options.onDelta!(resultKey, delta)
-            : undefined,
-          resolve: (outcome) => resolve({ resultKey, outcome }),
-        });
+          frame,
+          stream: !!subscribers,
+          subscribers,
+          signal: subscribers?.controller.signal ?? options.signal,
+          onDelta: subscribers ? piece => subscribers.emit(piece) : undefined,
+          resolve: outcome => {
+            const result = cancelled(queued) ? aborted() : outcome;
+            if (subscribers) {
+              this.streams.delete(queued);
+              subscribers.finish(result);
+            } else finish(result);
+          },
+        };
+        if (subscribers) this.streams.add(queued);
+        this.queue.push(queued);
       });
     });
     if (pending.length > 0) this.schedule(options.immediate === true);
@@ -201,12 +450,15 @@ export class TranslationPipeline {
 
     const results: TranslateResults = { results: {}, errors: {} };
     let actualProviderName: string | undefined;
+    let actualProviderId: string | undefined;
     for (const { resultKey, outcome } of settled) {
       if (outcome.translated !== undefined) results.results[resultKey] = outcome.translated;
       else if (outcome.error) results.errors[resultKey] = outcome.error;
       else results.errors[resultKey] = { kind: 'unknown', message: '未知错误' };
       if (outcome.actualProviderName) actualProviderName = outcome.actualProviderName;
+      if (outcome.actualProviderId) actualProviderId = outcome.actualProviderId;
     }
+    if (actualProviderId) results.actualProviderId = actualProviderId;
     if (actualProviderName) results.actualProviderName = actualProviderName;
     return results;
   }
@@ -231,60 +483,61 @@ export class TranslationPipeline {
     }
   }
 
-  private async flushQueue(): Promise<void> {
-    if (this.flushing) {
-      this.pendingFlush = true;
-      return;
-    }
-    this.flushing = true;
-    try {
-      do {
-        this.pendingFlush = false;
-        await this.flushOnce();
-      } while (this.pendingFlush);
-    } finally {
-      this.flushing = false;
+  private pump(): void {
+    while (this.running < MAX_CONCURRENT_REQUESTS && this.jobs.length) {
+      const job = this.jobs.shift()!;
+      this.running++;
+      void job().finally(() => {
+        this.running--;
+        this.pump();
+      });
     }
   }
 
-  private async flushOnce(): Promise<void> {
+  private async flushQueue(): Promise<void> {
     const items = this.queue.splice(0, this.queue.length);
     if (items.length === 0) return;
-    const settings = await this.deps.getSettings(true);
+    try {
+      const settings = await this.deps.getSettings(true);
+      await this.planJobs(items, settings);
+    } catch {
+      for (const item of items) item.resolve({ error: { kind: 'config', message: '无法读取翻译设置或准备请求，请重试' } });
+    }
+  }
 
+  private async planJobs(items: QueueItem[], settings: Settings): Promise<void> {
     const groups = new Map<string, QueueItem[]>();
+    const glossaryKey = settings.glossary.length ? hashText(JSON.stringify(settings.glossary)) : '';
+    const streamSettings = items.some(item => item.stream) ? streamSettingsKey(settings) : undefined;
     for (const item of items) {
-      const key = `${item.providerId}|${item.tabId ?? -1}|${item.frameId ?? -1}|${item.domain ?? ''}|${item.pageLanguage ?? ''}`;
+      if (cancelled(item)) {
+        item.resolve(aborted());
+        continue;
+      }
+      if (glossaryKey) item.contextKey += ':' + glossaryKey;
+      if (item.stream) item.streamSettings = streamSettings;
+      const key = JSON.stringify([item.providerId, item.tabId, item.frameId, item.pageLanguage,
+        item.contextKey, !!item.draft, item.signal && (item.stream || item.tabId === undefined) ? item.requestId : null]);
       const list = groups.get(key) ?? [];
       list.push(item);
       groups.set(key, list);
     }
 
-    const jobs: Array<() => Promise<void>> = [];
     for (const group of groups.values()) {
-      jobs.push(...(await this.jobsForGroup(settings, group)));
-    }
-
-    let index = 0;
-    const allImmediate = items.length > 0 && items.every((i) => i.immediate);
-    const workerCount = Math.min(
-      allImmediate ? Math.max(jobs.length, 1) : MAX_CONCURRENT_REQUESTS,
-      Math.max(jobs.length, 0),
-    );
-    const workers = Array.from({ length: workerCount }, async () => {
-      while (index < jobs.length) {
-        const job = jobs[index++];
-        await job();
+      try {
+        this.jobs.push(...await this.jobsForGroup(settings, group));
+      } catch {
+        for (const item of group) item.resolve({ error: { kind: 'config', message: '无法准备翻译请求，请检查设置' } });
       }
-    });
-    await Promise.all(workers);
+    }
+    this.pump();
   }
 
   private async jobsForGroup(settings: Settings, group: QueueItem[]): Promise<Array<() => Promise<void>>> {
     const providerId = group[0].providerId;
     const groupTabId = group[0].tabId;
     const groupFrameId = group[0].frameId;
-    if (this.tabWasCancelled(groupTabId)) {
+    if (cancelled(group[0])) {
       this.resolveBatchAborted(group, groupTabId);
       return [];
     }
@@ -301,13 +554,14 @@ export class TranslationPipeline {
       await this.deps.logError?.('background', 'config', `Provider "${provider?.name ?? providerId}": ${message}`, providerId);
       return [];
     }
-    const ctx = buildContext(settings, provider, group[0].domain, group[0].pageLanguage);
+    const ctx = itemContext(settings, provider, group[0], []);
     const source = ctx.sourceLanguage;
     const target = ctx.targetLanguage;
-    const fingerprint = cacheFingerprint(provider);
+    const requestLanguages = { sourceLanguage: source, targetLanguage: target };
+    const { fingerprint, tmScope } = reuseIdentity(provider, group[0]);
 
     let hits = new Map<string, string>();
-    if (settings.cacheEnabled) {
+    if (settings.cacheEnabled && persistSanitizedOutput(settings)) {
       try {
         hits = await this.deps.cache.get(
           group.map((g, i) => ({ key: String(i), text: cacheLookupText(g) })),
@@ -349,13 +603,18 @@ export class TranslationPipeline {
         /* best-effort */
       }
     }
-    if (settings.translationMemory.enabled && misses.length > 0) {
+    if (
+      settings.translationMemory.enabled &&
+      persistSanitizedOutput(settings) &&
+      misses.length > 0
+    ) {
       try {
         const pair = tmLangPair(source, target);
         const tmHits = await this.deps.tm.lookup(
           misses.map((m, i) => ({ key: String(i), text: m.text })),
           pair,
           settings.glossaryVersion,
+          tmScope,
         );
         const still: QueueItem[] = [];
         misses.forEach((item, i) => {
@@ -379,42 +638,47 @@ export class TranslationPipeline {
     const resumeItems = misses.filter((m) => m.key !== '' && m.key !== 'selection' && !m.stream);
     if (resumeItems.length > 0) {
       try {
-        await this.deps.recordInflight?.(
+        const ids = await this.deps.recordInflight?.(
           groupTabId,
           groupFrameId,
           resumeItems.map((m) => ({ key: m.key, text: cacheLookupText(m) })),
         );
+        if (ids) resumeItems.forEach((item, i) => { item.recordId = ids[i]; });
       } catch {
         /* best-effort */
       }
     }
 
     const jobs: Array<() => Promise<void>> = [];
+    const schedule = (items: QueueItem[], run: () => Promise<void>) => {
+      jobs.push(async () => {
+        try {
+          await run();
+        } catch {
+          for (const item of items) item.resolve({ error: { kind: 'unknown', message: '翻译请求异常结束，请重试' } });
+        }
+      });
+    };
     const streamItems = misses.filter((m) => m.stream);
     const batchItems = misses.filter((m) => !m.stream);
 
     for (const item of streamItems) {
-      jobs.push(() => this.runStreamWithFailover(settings, provider, item));
+      schedule([item], () => this.runStreamWithFailover(settings, provider, item, requestLanguages));
     }
 
-    let chars = 0;
-    let batch: QueueItem[] = [];
-    const batches: QueueItem[][] = [];
-    for (const item of batchItems) {
-      if (
-        batch.length > 0 &&
-        (batch.length >= provider.maxBatchItems || chars + item.text.length > provider.maxBatchChars)
-      ) {
-        batches.push(batch);
-        batch = [];
-        chars = 0;
-      }
-      batch.push(item);
-      chars += item.text.length;
+    const plan = splitBatchForProvider(settings, provider, batchItems, requestLanguages);
+    if (plan.rejected.length > 0) {
+      await this.resolveBatchRejected(plan.rejected, groupTabId, groupFrameId);
     }
-    if (batch.length > 0) batches.push(batch);
-    for (const b of batches) {
-      jobs.push(() => this.runBatchWithFailover(settings, provider, b, groupTabId, groupFrameId));
+    for (const b of plan.batches) {
+      schedule(b, () => this.runBatchWithFailover(
+        settings,
+        provider,
+        b,
+        groupTabId,
+        groupFrameId,
+        requestLanguages,
+      ));
     }
     return jobs;
   }
@@ -425,6 +689,7 @@ export class TranslationPipeline {
     batch: QueueItem[],
     tabId?: number,
     frameId?: number,
+    requestLanguages?: Pick<TranslationContext, 'sourceLanguage' | 'targetLanguage'>,
   ): Promise<void> {
     const chain = buildFailoverChain(settings, primary.id);
     const attempts: ProviderConfig[] = [primary];
@@ -433,22 +698,41 @@ export class TranslationPipeline {
       if (next) attempts.push(next);
     }
 
-    for (let i = 0; i < attempts.length; i++) {
-      if (this.tabWasCancelled(tabId)) {
-        this.resolveBatchAborted(batch, tabId);
+    let remaining = [...batch];
+    for (let i = 0; i < attempts.length && remaining.length > 0; i++) {
+      if (cancelled(remaining[0])) {
+        this.resolveBatchAborted(remaining, tabId);
         return;
       }
       const provider = attempts[i];
-      const error = await this.runBatch(
-        settings,
-        provider,
-        batch,
-        tabId,
-        frameId,
-        primary.id,
-        i > 0 ? provider.name : undefined,
-      );
-      if (!error) {
+      const failed: QueueItem[] = [];
+      let firstError: { kind: ErrorKind; message: string } | null = null;
+      const plan = splitBatchForProvider(settings, provider, remaining, requestLanguages);
+      if (plan.rejected.length > 0) {
+        await this.resolveBatchRejected(plan.rejected, tabId, frameId);
+      }
+      for (const subBatch of plan.batches) {
+        if (cancelled(subBatch[0])) {
+          this.resolveBatchAborted(subBatch, tabId);
+          continue;
+        }
+        const error = await this.runBatch(
+          settings,
+          provider,
+          subBatch,
+          tabId,
+          frameId,
+          primary.id,
+          i > 0 ? provider.id : undefined,
+          i > 0 ? provider.name : undefined,
+          requestLanguages,
+        );
+        if (error) {
+          failed.push(...subBatch);
+          firstError ??= error;
+        }
+      }
+      if (failed.length === 0) {
         if (i > 0) {
           await this.deps.logError?.(
             'failover',
@@ -459,18 +743,15 @@ export class TranslationPipeline {
         }
         return;
       }
-      if (this.tabWasCancelled(tabId)) {
-        this.resolveBatchAborted(batch, tabId);
+      if (cancelled(failed[0])) {
+        this.resolveBatchAborted(failed, tabId);
         return;
       }
+      const error = firstError!;
       const eligible = failoverEligible(error.kind, provider.type);
       if (!eligible || i === attempts.length - 1) {
-        for (const item of batch) item.resolve({ error: { kind: error.kind, message: error.message } });
-        await this.deps.completeTasks?.(
-          tabId,
-          batch.map((b) => b.key).filter((k) => k !== '' && k !== 'selection'),
-          frameId,
-        );
+        for (const item of failed) item.resolve({ error: { kind: error.kind, message: error.message } });
+        await this.completeBatch(failed, tabId, frameId);
         await this.deps.logError?.(
           'background',
           error.kind,
@@ -485,6 +766,7 @@ export class TranslationPipeline {
         `Provider "${provider.name}" 失败（${error.kind}），尝试链条下一个服务`,
         provider.id,
       );
+      remaining = failed;
     }
   }
 
@@ -499,7 +781,9 @@ export class TranslationPipeline {
     tabId?: number,
     frameId?: number,
     cacheOwnerId?: string,
+    actualProviderId?: string,
     actualProviderName?: string,
+    requestLanguages?: Pick<TranslationContext, 'sourceLanguage' | 'targetLanguage'>,
   ): Promise<{ kind: ErrorKind; message: string } | null> {
     let instance: TranslationProvider;
     try {
@@ -510,7 +794,7 @@ export class TranslationPipeline {
     }
     const started = Date.now();
     const controller = new AbortController();
-    this.registerInflight(tabId, controller);
+    this.registerInflight(tabId, frameId, controller);
     const onExternal = (): void => controller.abort();
     const extras = [...new Set(batch.map((b) => b.signal).filter((s): s is AbortSignal => !!s))];
     for (const extra of extras) extra.addEventListener('abort', onExternal);
@@ -519,23 +803,28 @@ export class TranslationPipeline {
         throw new ProviderError('aborted', '请求已取消');
       }
       const texts = batch.map((b) => b.text);
-      const ctx = buildContext(settings, providerConfig, batch[0]?.domain, batch[0]?.pageLanguage);
-      const fingerprint = cacheFingerprint(providerConfig);
+      const ctx = itemContext(settings, providerConfig, batch[0], texts, requestLanguages);
+      const budget = providerBatchBudget(providerConfig, texts, ctx);
+      if (!budget.ok) {
+        return { kind: 'config', message: budget.reason ?? '请求超过服务上限' };
+      }
       const cacheId = cacheOwnerId ?? providerConfig.id;
+      const cacheOwner = settings.providers.find((p) => p.id === cacheId) ?? providerConfig;
+      const { fingerprint, tmScope } = reuseIdentity(cacheOwner, batch[0]);
       const translated = await instance.translateTexts(texts, ctx, controller.signal);
+      if (controller.signal.aborted) throw new ProviderError('aborted', '请求已取消');
       const successes: { body: string; cacheText: string; translated: string }[] = [];
-      const doneKeys: string[] = [];
       batch.forEach((item, i) => {
         const t = translated[i];
         if (typeof t === 'string' && t.trim() !== '') {
           const cleaned = applyOutputSanitize(t, settings);
           if (!cleaned.ok) {
             item.resolve({ error: { kind: 'invalid_response', message: '译文卫生层剥离后为空' } });
-            if (item.key !== '' && item.key !== 'selection') doneKeys.push(item.key);
             return;
           }
           item.resolve({
             translated: cleaned.text,
+            ...(actualProviderId ? { actualProviderId } : {}),
             ...(actualProviderName ? { actualProviderName } : {}),
           });
           successes.push({
@@ -543,10 +832,8 @@ export class TranslationPipeline {
             cacheText: cacheLookupText(item),
             translated: cleaned.text,
           });
-          if (item.key !== '' && item.key !== 'selection') doneKeys.push(item.key);
         } else {
           item.resolve({ error: { kind: 'invalid_response', message: '该条目缺少翻译结果' } });
-          if (item.key !== '' && item.key !== 'selection') doneKeys.push(item.key);
         }
       });
       if (successes.length > 0) {
@@ -575,12 +862,13 @@ export class TranslationPipeline {
             tmLangPair(ctx.sourceLanguage, ctx.targetLanguage),
             settings.translationMemory.maxEntries,
             settings.glossaryVersion,
+            tmScope,
           );
         } catch {
           /* TM write is best-effort */
         }
       }
-      await this.deps.completeTasks?.(tabId, doneKeys, frameId);
+      await this.completeBatch(batch, tabId, frameId);
       return null;
     } catch (e) {
       const err = toProviderError(e);
@@ -590,7 +878,7 @@ export class TranslationPipeline {
       return { kind: err.kind, message: err.message };
     } finally {
       for (const extra of extras) extra.removeEventListener('abort', onExternal);
-      this.unregisterInflight(tabId, controller);
+      this.unregisterInflight(tabId, frameId, controller);
     }
   }
 
@@ -598,6 +886,7 @@ export class TranslationPipeline {
     settings: Settings,
     primary: ProviderConfig,
     item: QueueItem,
+    requestLanguages: Pick<TranslationContext, 'sourceLanguage' | 'targetLanguage'>,
   ): Promise<void> {
     const chain = buildFailoverChain(settings, primary.id);
     const attempts: ProviderConfig[] = [primary];
@@ -607,7 +896,7 @@ export class TranslationPipeline {
     }
 
     for (let i = 0; i < attempts.length; i++) {
-      if (this.tabWasCancelled(item.tabId)) {
+      if (cancelled(item)) {
         item.resolve({ error: { kind: 'aborted', message: '请求已取消' } });
         return;
       }
@@ -619,7 +908,9 @@ export class TranslationPipeline {
         item,
         emitDeltas,
         primary.id,
+        i > 0 ? provider.id : undefined,
         i > 0 ? provider.name : undefined,
+        requestLanguages,
       );
       if (!error) {
         if (i > 0) {
@@ -632,7 +923,7 @@ export class TranslationPipeline {
         }
         return;
       }
-      if (this.tabWasCancelled(item.tabId)) {
+      if (cancelled(item)) {
         item.resolve({ error: { kind: 'aborted', message: '请求已取消' } });
         return;
       }
@@ -662,7 +953,9 @@ export class TranslationPipeline {
     item: QueueItem,
     emitDeltas: boolean,
     cacheOwnerId: string,
+    actualProviderId?: string,
     actualProviderName?: string,
+    requestLanguages?: Pick<TranslationContext, 'sourceLanguage' | 'targetLanguage'>,
   ): Promise<{ kind: ErrorKind; message: string } | null> {
     let instance: TranslationProvider;
     try {
@@ -673,22 +966,27 @@ export class TranslationPipeline {
     }
     const started = Date.now();
     const controller = new AbortController();
-    this.registerInflight(item.tabId, controller);
+    this.registerInflight(item.tabId, item.frameId, controller);
     const onExternal = (): void => controller.abort();
     item.signal?.addEventListener('abort', onExternal);
     try {
       if (item.signal?.aborted) {
         return { kind: 'aborted', message: '请求已取消' };
       }
-      const ctx = buildContext(settings, providerConfig, item.domain, item.pageLanguage);
-      const fingerprint = cacheFingerprint(providerConfig);
+      const ctx = itemContext(settings, providerConfig, item, [item.text], requestLanguages);
+      const budget = providerBatchBudget(providerConfig, [item.text], ctx);
+      if (!budget.ok) {
+        return { kind: 'config', message: budget.reason ?? '请求超过服务上限' };
+      }
+      const cacheOwner = settings.providers.find((p) => p.id === cacheOwnerId) ?? providerConfig;
+      const { fingerprint, tmScope } = reuseIdentity(cacheOwner, item);
       let full: string;
       const streaming = providerSupportsStreaming(instance);
       // Selection previews wait for a known answer boundary. The existing
       // hover path also holds incomplete tags and never emits a corrective append.
       const deltaFilter = emitDeltas ? createThinkDeltaFilter(item.key !== 'selection') : null;
       const pushDelta = (delta: string, separatedReasoning?: boolean): void => {
-        if (!deltaFilter) return;
+        if (!deltaFilter || controller.signal.aborted) return;
         const piece = deltaFilter(delta, separatedReasoning);
         if (piece) item.onDelta?.(piece);
       };
@@ -704,6 +1002,7 @@ export class TranslationPipeline {
         full = translated[0] ?? '';
         if (full !== '') pushDelta(full);
       }
+      if (controller.signal.aborted) throw new ProviderError('aborted', '请求已取消');
       if (typeof full !== 'string' || full.trim() === '') {
         this.deps.recordStat?.(providerConfig.id, false, Date.now() - started, 'invalid_response');
         return { kind: 'invalid_response', message: '缺少翻译结果' };
@@ -735,6 +1034,7 @@ export class TranslationPipeline {
             tmLangPair(ctx.sourceLanguage, ctx.targetLanguage),
             settings.translationMemory.maxEntries,
             settings.glossaryVersion,
+            tmScope,
           );
         } catch {
           /* best-effort */
@@ -742,11 +1042,9 @@ export class TranslationPipeline {
       }
       item.resolve({
         translated: cleaned.text,
+        ...(actualProviderId ? { actualProviderId } : {}),
         ...(actualProviderName ? { actualProviderName } : {}),
       });
-      if (item.key !== '' && item.key !== 'selection') {
-        await this.deps.completeTasks?.(item.tabId, [item.key], item.frameId);
-      }
       return null;
     } catch (e) {
       const err = toProviderError(e);
@@ -756,38 +1054,69 @@ export class TranslationPipeline {
       return { kind: err.kind, message: err.message };
     } finally {
       item.signal?.removeEventListener('abort', onExternal);
-      this.unregisterInflight(item.tabId, controller);
+      this.unregisterInflight(item.tabId, item.frameId, controller);
     }
   }
 
-  private tabWasCancelled(tabId: number | undefined): boolean {
-    return tabId !== undefined && this.cancelledTabs.has(tabId);
+  private completeBatch(batch: QueueItem[], tabId?: number, frameId?: number): Promise<void> | void {
+    const tasks = batch.filter(item => item.key !== '' && item.key !== 'selection' && !item.stream);
+    if (!tasks.length) return;
+    return this.deps.completeTasks?.(
+      tabId, tasks.map(t => t.key), frameId, tasks.flatMap(t => t.recordId ? [t.recordId] : []),
+    );
   }
 
   private resolveBatchAborted(batch: QueueItem[], tabId?: number): void {
     for (const item of batch) item.resolve({ error: { kind: 'aborted', message: '请求已取消' } });
-    void this.deps.completeTasks?.(
-      tabId,
-      batch.map((b) => b.key).filter((k) => k !== '' && k !== 'selection'),
-      batch[0]?.frameId,
-    );
+    void this.completeBatch(batch, tabId, batch[0]?.frameId);
   }
 
-  private registerInflight(tabId: number | undefined, controller: AbortController): void {
+  private async resolveBatchRejected(
+    rejected: Array<{ item: QueueItem; reason: string }>,
+    tabId?: number,
+    frameId?: number,
+  ): Promise<void> {
+    for (const { item, reason } of rejected) {
+      item.resolve({ error: { kind: 'config', message: `单条请求无法发送（超过服务请求上限）：${reason}` } });
+    }
+    await this.completeBatch(rejected.map(r => r.item), tabId, frameId);
+    if (rejected.length > 0) {
+      await this.deps.logError?.(
+        'background',
+        'config',
+        `有 ${rejected.length} 条文本超过当前 Provider 的请求上限`,
+      );
+    }
+  }
+
+  private registerInflight(
+    tabId: number | undefined,
+    frameId: number | undefined,
+    controller: AbortController,
+  ): void {
     if (tabId === undefined) return;
     let set = this.inflightByTab.get(tabId);
     if (!set) {
       set = new Set();
       this.inflightByTab.set(tabId, set);
     }
-    set.add(controller);
+    set.add({ controller, frameId });
   }
 
-  private unregisterInflight(tabId: number | undefined, controller: AbortController): void {
+  private unregisterInflight(
+    tabId: number | undefined,
+    frameId: number | undefined,
+    controller: AbortController,
+  ): void {
     if (tabId === undefined) return;
     const set = this.inflightByTab.get(tabId);
     if (!set) return;
-    set.delete(controller);
+    for (const request of set) {
+      if (request.controller === controller && (request.frameId ?? 0) === (frameId ?? 0)) {
+        set.delete(request);
+        break;
+      }
+    }
     if (set.size === 0) this.inflightByTab.delete(tabId);
   }
 }

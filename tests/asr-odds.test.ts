@@ -4,6 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   ASR_FULL_CONFIRM_CAP_SECONDS,
+  fullCapturePrompt,
   resolveCaptureDuration,
   shouldCommitCueFetch,
 } from '../src/content/media';
@@ -47,11 +48,19 @@ describe('resolveCaptureDuration (M-88)', () => {
     });
     expect(resolved.duration).toBe(90);
   });
+
+  it('states the hard cap and uncovered tail in the full-capture confirmation', () => {
+    const prompt = fullCapturePrompt(90, 3600);
+    expect(prompt).toContain('最多 30 分钟');
+    expect(prompt).toContain('约 1800 秒将不会被覆盖');
+    expect(fullCapturePrompt(90, 400)).not.toContain('不会被覆盖');
+  });
 });
 
 describe('shouldCommitCueFetch (M-88)', () => {
   it('drops a late translation after restore', () => {
     expect(shouldCommitCueFetch(1, 2, false)).toBe(false);
+    expect(shouldCommitCueFetch(1, 2, true)).toBe(false);
     expect(shouldCommitCueFetch(3, 3, true)).toBe(true);
   });
 });

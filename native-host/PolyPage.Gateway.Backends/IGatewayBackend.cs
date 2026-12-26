@@ -1,7 +1,7 @@
 namespace PolyPage.Gateway.Backends;
 
 /// <summary>Translation language context passed from the extension.</summary>
-public sealed record TranslateContext(string Source, string Target);
+public sealed record TranslateContext(string Source, string Target, string DocumentTitle = "", string Section = "", string Glossary = "");
 
 /// <summary>Capabilities a backend advertises.</summary>
 public sealed record BackendCapabilities(
@@ -9,7 +9,8 @@ public sealed record BackendCapabilities(
     int MaxBatchItems,
     int MaxBatchChars,
     bool SupportsVision = false,
-    bool SupportsAsr = false);
+    bool SupportsAsr = false,
+    bool SupportsText = true);
 
 /// <summary>One OCR/vision segment (spec 4.0 §6.2 translate.image).</summary>
 public sealed record ImageSegment(string Text, string Translation);
@@ -27,7 +28,16 @@ public sealed record TranscriptResult(string Text, IReadOnlyList<TranscriptSegme
 public sealed record BackendInfo(string Id, string Name, string Kind);
 
 /// <summary>Health probe result (spec 2.0 §5.2: health method).</summary>
-public sealed record BackendHealth(bool Ok, string Detail);
+public sealed record BackendHealth(bool Ok, string Detail)
+{
+    public static BackendHealth HttpConfiguration(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return new(false, "未配置 HTTP 地址");
+        return !Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")
+            ? new(false, "HTTP 地址无效")
+            : new(false, "已配置 HTTP 地址，未探测连通性");
+    }
+}
 
 /// <summary>
 /// A translation executor inside the gateway (spec 2.0 §5.4 item 3).

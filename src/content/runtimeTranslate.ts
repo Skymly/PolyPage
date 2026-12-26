@@ -19,7 +19,7 @@ export type TranslateItemsFn = (
 export const defaultRuntimeTranslateItems: TranslateItemsFn = async (items, opts) => {
   const domain = opts?.domain ?? (typeof location !== 'undefined' ? location.hostname : undefined);
   if (opts?.onDelta) {
-    return streamViaPort(items, opts.onDelta, domain, opts.signal);
+    return streamViaPort(items, opts.onDelta, domain, opts.signal, opts.pageLanguage);
   }
   return sendRuntime({
     type: 'translate',
@@ -34,6 +34,7 @@ function streamViaPort(
   onDelta: (key: string, delta: string) => void,
   domain?: string,
   signal?: AbortSignal,
+  pageLanguage?: string | null,
 ): Promise<TranslateResults> {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
@@ -44,6 +45,8 @@ function streamViaPort(
       if (settled) return false;
       settled = true;
       signal?.removeEventListener('abort', abort);
+      port.onMessage.removeListener?.(receive);
+      port.onDisconnect.removeListener?.(disconnected);
       try {
         port.disconnect();
       } catch {
@@ -58,16 +61,20 @@ function streamViaPort(
       if (close()) reject(signal?.reason);
     };
     signal?.addEventListener('abort', abort, { once: true });
-    port.onMessage.addListener((raw: unknown) => {
+    const receive = (raw: unknown) => {
       if (settled) return;
       const msg = raw as StreamPortMessage;
       if (msg.type === 'delta') onDelta(msg.key, msg.delta);
-      else if (msg.type === 'done') results.results[msg.key] = msg.text;
+      else if (msg.type === 'done') {
+        results.results[msg.key] = msg.text;
+        if (msg.actualProviderId) results.actualProviderId = msg.actualProviderId;
+        if (msg.actualProviderName) results.actualProviderName = msg.actualProviderName;
+      }
       else if (msg.type === 'error') {
         results.errors[msg.key] = { kind: (msg.kind as ErrorKind) ?? 'unknown', message: msg.message };
       } else if (msg.type === 'finished') finish();
-    });
-    port.onDisconnect.addListener(() => {
+    };
+    const disconnected = () => {
       void chrome.runtime.lastError;
       if (settled) return;
       for (const item of items) {
@@ -76,8 +83,12 @@ function streamViaPort(
         }
       }
       finish();
-    });
-    const init: StreamPortInit = { items, domain };
+    };
+    port.onMessage.addListener(receive);
+    port.onDisconnect.addListener(disconnected);
+    // tabId/frameId intentionally come from the trusted Port.sender in the
+    // service worker; content code must not be able to select another frame.
+    const init: StreamPortInit = { items, domain, pageLanguage };
     try {
       port.postMessage(init);
     } catch (error) {

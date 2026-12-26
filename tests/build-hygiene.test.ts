@@ -14,11 +14,15 @@ describe('build hygiene (M-90)', () => {
     expect(src).toContain('scripts/build.mjs');
   });
 
-  it('verifyDist requires the tesseract wasm sibling', () => {
-    const src = readFileSync(resolve('scripts/build.mjs'), 'utf8');
-    expect(src).toContain("'vendor/tesseract-core-simd-lstm.wasm'");
+  it('ships one copy of the pinned WebAssembly core, embedded in the offline wrapper', () => {
     const hashes = JSON.parse(readFileSync(resolve('scripts/vendor-hashes.json'), 'utf8'));
-    expect(hashes.files['tesseract-core-simd-lstm.wasm']).toMatch(/^[0-9a-f]{64}$/);
+    const name = 'tesseract-core-simd-lstm.wasm';
+    const core = readFileSync(resolve(`node_modules/tesseract.js-core/${name}`));
+    const wrapper = readFileSync(resolve(`vendor/${name}.js`), 'utf8');
+    expect(WebAssembly.validate(core)).toBe(true);
+    expect(wrapper.includes(core.toString('base64'))).toBe(true);
+    expect(hashes.files[`${name}.js`]).toMatch(/^[0-9a-f]{64}$/);
+    expect(hashes.files[name]).toBeUndefined();
   });
 
   it('vendor files are not subject to checkout EOL conversion', () => {

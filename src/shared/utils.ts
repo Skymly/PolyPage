@@ -84,9 +84,38 @@ export function chunkItems<T>(
 
 /** Strip markdown code fences that models sometimes wrap around JSON. */
 export function stripCodeFences(text: string): string {
-  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenced) return fenced[1].trim();
-  return text.trim();
+  const trimmed = text.trim();
+  const opening = /^```[^\r\n]*\r?\n/.exec(trimmed);
+  if (!opening || !trimmed.endsWith('```')) return trimmed;
+  return trimmed.slice(opening[0].length, -3).trim();
+}
+
+/**
+ * Remove reasoning blocks that surround a structured answer. An unclosed
+ * leading block cannot produce a trustworthy translation and is discarded.
+ * Inline mentions remain available to the normal parser.
+ */
+export function stripReasoningBlocks(text: string): string {
+  const pair = /<think\b[^>]*>[\s\S]*?<\/think>/gi;
+  let visible = text.replace(pair, (match, offset: number) => {
+    const prefix = text.slice(0, offset);
+    return prefix.trim() === '' || /\n\s*$/.test(prefix) ? '' : match;
+  });
+  const open = /<think\b[^>]*>/i.exec(visible);
+  if (
+    open &&
+    (visible.slice(0, open.index).trim() === '' || /\n\s*$/.test(visible.slice(0, open.index)))
+  ) {
+    visible = visible.slice(0, open.index);
+  }
+  const close = /<\/think>/i.exec(visible);
+  if (
+    close &&
+    (visible.slice(0, close.index).trim() === '' || /\n\s*$/.test(visible.slice(0, close.index)))
+  ) {
+    visible = visible.slice(close.index + close[0].length);
+  }
+  return visible;
 }
 
 /**
@@ -96,10 +125,29 @@ export function stripCodeFences(text: string): string {
  * (unless N === 1, in which case the whole reply is the translation).
  */
 export function parseBatchTranslation(content: string, expectedCount: number): string[] | null {
-  const cleaned = stripCodeFences(content).trim();
+  const cleaned = stripCodeFences(stripReasoningBlocks(content)).trim();
   if (cleaned === '') return null;
 
-  if (expectedCount === 1) return [cleaned];
+  if (expectedCount === 1) {
+    // Some OpenAI-compatible and Ollama endpoints honor the batch prompt even
+    // for one item and return ["translation"]. Unwrap that exact array while
+    // retaining plain-text compatibility.
+    const start = cleaned.indexOf('[');
+    const end = cleaned.lastIndexOf(']');
+    if (start >= 0 && end > start) {
+      try {
+        const parsed: unknown = JSON.parse(cleaned.slice(start, end + 1));
+        if (Array.isArray(parsed)) {
+          return parsed.length === 1 && typeof parsed[0] === 'string'
+            ? [parsed[0]]
+            : null;
+        }
+      } catch {
+        // A non-JSON bracketed translation may still be valid plain text.
+      }
+    }
+    return [cleaned];
+  }
 
   // 1) Try JSON array (search for the outermost [...] in the reply).
   const start = cleaned.indexOf('[');

@@ -45,7 +45,7 @@ public class FrameCodecTests
     public async Task WriteFrameRejectsAbove1MB()
     {
         var output = new MemoryStream();
-        var tooBig = new byte[NativeMessaging.MaxMessageBytes + 1];
+        var tooBig = new byte[1048577];
         await Assert.ThrowsAsync<InvalidOperationException>(
             () => NativeMessaging.WriteFrameAsync(output, tooBig, CancellationToken.None));
     }
@@ -54,11 +54,34 @@ public class FrameCodecTests
     public async Task ReadFrameRejectsDeclaredLengthAbove1MB()
     {
         var input = new MemoryStream();
-        var header = BitConverter.GetBytes(NativeMessaging.MaxMessageBytes + 1);
+        var header = BitConverter.GetBytes(1048577);
         input.Write(header);
+        input.Write(new byte[1048577]);
         input.Position = 0;
-        await Assert.ThrowsAsync<InvalidDataException>(
+        var error = await Assert.ThrowsAsync<InvalidDataException>(
             () => NativeMessaging.ReadFrameAsync(input, CancellationToken.None)!);
+        Assert.Contains("帧长度",error.Message);
+        Assert.Equal(4,input.Position);
+    }
+
+    [Theory]
+    [InlineData(1048575)]
+    [InlineData(1048576)]
+    public async Task PayloadDoesNotIncludePrefix(int size)
+    {
+        using var stream=new MemoryStream();
+        await NativeMessaging.WriteFrameAsync(stream,new byte[size],default);
+        Assert.Equal(size+4,stream.Length);
+        stream.Position=0;
+        Assert.Equal(size,(await NativeMessaging.ReadFrameAsync(stream,default))!.Length);
+    }
+
+    [Fact]
+    public async Task TruncatedPrefixFails()
+    {
+        var error=await Assert.ThrowsAsync<InvalidDataException>(
+            ()=>NativeMessaging.ReadFrameAsync(new MemoryStream(new byte[]{10,0,0}),default));
+        Assert.Contains("帧头",error.Message);
     }
 
     [Fact]
@@ -68,7 +91,8 @@ public class FrameCodecTests
         input.Write(BitConverter.GetBytes(100));
         input.Write(new byte[10]);
         input.Position = 0;
-        await Assert.ThrowsAsync<InvalidDataException>(
+        var error=await Assert.ThrowsAsync<InvalidDataException>(
             () => NativeMessaging.ReadFrameAsync(input, CancellationToken.None)!);
+        Assert.Contains("正文",error.Message);
     }
 }

@@ -35,8 +35,46 @@ public static class Installer
 
     private static string InstallDir => GatewayConfig.InstallDir;
     private static string InstalledExe => Path.Combine(InstallDir, InstalledExecutableFileName(HostName));
-    private static string ManifestPath => Path.Combine(InstallDir, $"{HostName}.json");
-    private static string FirefoxManifestPath => Path.Combine(InstallDir, $"{HostName}.firefox.json");
+    private static string ManifestPath => ManifestPaths(InstallDir, HostName).Chromium;
+    private static string FirefoxManifestPath => ManifestPaths(InstallDir, HostName).Firefox;
+
+    public static bool ValidHostName(string name) =>
+        Regex.IsMatch(name, @"\A[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*\z");
+
+    public static (string Chromium, string Firefox) ManifestPaths(string root, string name)
+    {
+        if (!ValidHostName(name)) throw new ArgumentException("非法主机名", nameof(name));
+        // '@' cannot occur in a host name. Keep existing paths for ordinary hosts.
+        var reserved = name.Equals("gateway", StringComparison.OrdinalIgnoreCase) ||
+                       name.EndsWith(".firefox", StringComparison.OrdinalIgnoreCase);
+        return (Path.Combine(root, (reserved ? "chromium@" : "") + name + ".json"),
+            Path.Combine(root, name + ".firefox.json"));
+    }
+
+    public static bool OwnsManifest(string path, string name, bool firefox)
+    {
+        if (!File.Exists(path)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
+            var item = doc.RootElement;
+            return item.ValueKind == JsonValueKind.Object &&
+                item.TryGetProperty("name", out var host) && host.ValueKind == JsonValueKind.String &&
+                name.Equals(host.GetString(), StringComparison.OrdinalIgnoreCase) &&
+                item.TryGetProperty(firefox ? "allowed_extensions" : "allowed_origins", out var allowed) &&
+                allowed.ValueKind == JsonValueKind.Array;
+        }
+        catch (JsonException) { return false; }
+    }
+
+    private static string ExistingChromiumManifest
+    {
+        get
+        {
+            var legacy = Path.Combine(InstallDir, HostName + ".json");
+            return !File.Exists(ManifestPath) && OwnsManifest(legacy, HostName, false) ? legacy : ManifestPath;
+        }
+    }
 
     /// <summary>
     /// Default host keeps the historical exe name. Other host names (smoke, side-by-side)
@@ -45,7 +83,8 @@ public static class Installer
     public static string InstalledExecutableFileName(string hostName) =>
         string.Equals(hostName, DefaultHostName, StringComparison.OrdinalIgnoreCase)
             ? "PolyPage.Gateway.exe"
-            : $"{hostName}.exe";
+            : hostName.Equals("PolyPage.Gateway", StringComparison.OrdinalIgnoreCase)
+                ? $"custom@{hostName}.exe" : $"{hostName}.exe";
 
     public static bool IsChromeExtensionOrigin(string origin) =>
         !string.IsNullOrWhiteSpace(origin) && ChromeExtensionOrigin.IsMatch(origin.Trim());
@@ -110,6 +149,13 @@ public static class Installer
             }
         }
 
+        if ((File.Exists(ManifestPath) && !OwnsManifest(ManifestPath, HostName, false)) ||
+            (File.Exists(FirefoxManifestPath) && !OwnsManifest(FirefoxManifestPath, HostName, true)) ||
+            PathsEqual(ManifestPath, GatewayConfig.ConfigPath) || PathsEqual(FirefoxManifestPath, GatewayConfig.ConfigPath))
+        {
+            Console.Error.WriteLine("清单路径被其他主机或配置占用，请检查安装目录。");
+            return 1;
+        }
         Directory.CreateDirectory(InstallDir);
 
         // 1. Copy the gateway binary into the install dir (unless it is the
@@ -127,11 +173,12 @@ public static class Installer
 
         // 2. Chromium manifest: allowed_origins only. Firefox uses a sibling file.
         var storedOrigins = new List<string>();
-        if (File.Exists(ManifestPath))
+        var existingPath = ExistingChromiumManifest;
+        if (File.Exists(existingPath))
         {
             try
             {
-                var existing = JsonDocument.Parse(File.ReadAllText(ManifestPath));
+                using var existing = JsonDocument.Parse(File.ReadAllText(existingPath));
                 if (existing.RootElement.TryGetProperty("allowed_origins", out var arr) &&
                     arr.ValueKind == JsonValueKind.Array)
                 {
@@ -152,7 +199,7 @@ public static class Installer
         {
             try
             {
-                var existingFx = JsonDocument.Parse(File.ReadAllText(FirefoxManifestPath));
+                using var existingFx = JsonDocument.Parse(File.ReadAllText(FirefoxManifestPath));
                 if (existingFx.RootElement.TryGetProperty("allowed_extensions", out var fxArr) &&
                     fxArr.ValueKind == JsonValueKind.Array)
                 {
@@ -242,11 +289,14 @@ public static class Installer
         }
         try
         {
-            if (File.Exists(ManifestPath)) File.Delete(ManifestPath);
-            if (File.Exists(FirefoxManifestPath)) File.Delete(FirefoxManifestPath);
+            if (!PathsEqual(ManifestPath, GatewayConfig.ConfigPath) && OwnsManifest(ManifestPath, HostName, false))
+                File.Delete(ManifestPath);
+            if (!PathsEqual(FirefoxManifestPath, GatewayConfig.ConfigPath) && OwnsManifest(FirefoxManifestPath, HostName, true))
+                File.Delete(FirefoxManifestPath);
             if (File.Exists(InstalledExe)) File.Delete(InstalledExe);
             if (RemovesGatewayConfig(HostName)
                 && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("POLYPAGE_GATEWAY_CONFIG"))
+                && !OwnsManifest(GatewayConfig.ConfigPath, "gateway", false)
                 && File.Exists(GatewayConfig.ConfigPath))
             {
                 File.Delete(GatewayConfig.ConfigPath);
@@ -264,7 +314,8 @@ public static class Installer
     public static int Status()
     {
         Console.WriteLine($"host name : {HostName}");
-        Console.WriteLine($"manifest  : {(File.Exists(ManifestPath) ? ManifestPath : "未安装")}");
+        var manifest = ExistingChromiumManifest;
+        Console.WriteLine($"manifest  : {(OwnsManifest(manifest, HostName, false) ? manifest : "未安装")}");
         Console.WriteLine($"exe       : {(File.Exists(InstalledExe) ? InstalledExe : "未安装")}");
         if (OperatingSystem.IsWindows())
         {
@@ -279,9 +330,9 @@ public static class Installer
                 var fxValue = fxKey?.GetValue(null) as string;
                 Console.WriteLine($"registry  : HKCU\\{MozillaRegistryRoot}\\{HostName} = {fxValue ?? "（未注册）"}");
             }
-            Console.WriteLine($"firefox   : {(File.Exists(FirefoxManifestPath) ? FirefoxManifestPath : "未安装")}");
+            Console.WriteLine($"firefox   : {(OwnsManifest(FirefoxManifestPath, HostName, true) ? FirefoxManifestPath : "未安装")}");
         }
-        return File.Exists(ManifestPath) && File.Exists(InstalledExe) ? 0 : 1;
+        return OwnsManifest(manifest, HostName, false) && File.Exists(InstalledExe) ? 0 : 1;
     }
 
     private static bool PathsEqual(string a, string b)

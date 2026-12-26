@@ -13,9 +13,9 @@
  * 4.1: schema v5. Migration v4 -> v5 only adds defaults (spec 4.1 §9.3);
  * v5 settings remain readable by 4.0 code (regression-tested in
  * tests/migration5.test.ts).
- * 4.2: schema v6. Migration v5 -> v6 only adds defaults (spec 4.2 §9.3);
- * v6 settings remain readable by 4.1 code (regression-tested in
- * tests/migration6.test.ts).
+ * 4.2: schema v6. Migration v5 -> v6 only adds defaults (spec 4.2 §9.3).
+ * tests/migration6.test.ts checks field preservation. Testing a downgrade
+ * requires the separate 4.1 source tree (scripts/check-settings-41.mjs).
  */
 import {
   BUILTIN_SITE_RULES,
@@ -35,7 +35,8 @@ import {
   defaultSettings,
   defaultProvider,
 } from '../shared/constants';
-import { parseDisplayMode } from '../shared/types';
+import { parseThinkingLevel } from '../shared/modelThinking';
+import { parseDisplayMode, supportsProviderModelList } from '../shared/types';
 import type {
   AsrSettings,
   DisplayMode,
@@ -56,16 +57,43 @@ import type {
   TranslationMemorySettings,
 } from '../shared/types';
 import { normalizeSiteRule } from '../shared/siteRules';
-import { isAllowedNativeHostName } from '../shared/nativeHostName';
+import { invalidGetAuth } from '../shared/providerValidation';
+import { invalidNativeHost, isAllowedNativeHostName } from '../shared/nativeHostName';
 import { clamp } from '../shared/utils';
+import { readStoredSettings, settingsOperation, writeStoredSettings } from './providerCredentials';
 
 export async function loadSettings(): Promise<Settings> {
-  const data = await chrome.storage.local.get(SETTINGS_STORAGE_KEY);
-  return normalizeSettings(data[SETTINGS_STORAGE_KEY]);
+  return settingsOperation(() => readStoredSettings(normalizeSettings));
 }
 
 export async function saveSettings(settings: Settings): Promise<void> {
-  await chrome.storage.local.set({ [SETTINGS_STORAGE_KEY]: settings });
+  await settingsOperation(() => writeStoredSettings(settings));
+}
+
+/** Options can save before onInstalled finishes. Check and seed in the same queue slot. */
+export function initializeSettings(): Promise<void> {
+  return settingsOperation(async () => {
+    const existing = await chrome.storage.local.get(SETTINGS_STORAGE_KEY);
+    if (existing[SETTINGS_STORAGE_KEY] === undefined) await writeStoredSettings(defaultSettings());
+  });
+}
+
+/** Queue the entire read/modify/write, including competing Options and popup edits. */
+export function updateSettings(change: (current: Settings) => Settings): Promise<Settings> {
+  return settingsOperation(async () => {
+    const next = change(await readStoredSettings(normalizeSettings));
+    await writeStoredSettings(next);
+    return next;
+  });
+}
+
+export function settingsWithOcrPack(current: Settings, id: string, enabled: boolean): Settings {
+  const update = (list: string[]) => enabled ? [...new Set([...list, id])] : list.filter(lang => lang !== id);
+  return {
+    ...current,
+    ocrPacks: { extraLangs: update(current.ocrPacks.extraLangs) },
+    imageTranslate: { ...current.imageTranslate, tessLangs: update(current.imageTranslate.tessLangs) },
+  };
 }
 
 /**
@@ -80,16 +108,71 @@ export function applyFullSettingsSave(
   current: Settings,
   mode: SettingsSaveMode,
 ): Settings {
-  if (mode === 'replace') return incoming;
+  const glossaryChanged = JSON.stringify(incoming.glossary) !== JSON.stringify(current.glossary);
+  const glossaryVersion = glossaryChanged
+    ? Math.max(current.glossaryVersion + 1, incoming.glossaryVersion)
+    : Math.max(current.glossaryVersion, incoming.glossaryVersion);
+  if (mode === 'replace') {
+    return { ...incoming, glossaryVersion };
+  }
   const extraLangs = [...current.ocrPacks.extraLangs];
   return {
     ...incoming,
+    glossaryVersion,
     ocrPacks: { extraLangs },
     imageTranslate: {
       ...incoming.imageTranslate,
-      tessLangs: [...new Set([...incoming.imageTranslate.tessLangs, ...extraLangs])],
+      tessLangs: [...new Set([
+        ...incoming.imageTranslate.tessLangs.filter(id => !incoming.ocrPacks.extraLangs.includes(id)),
+        ...extraLangs,
+      ])],
     },
   };
+}
+
+function sameValue(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * Merge a stale Options draft by applying only fields changed since its load.
+ * Popup/background writes made while the page was open remain intact.
+ */
+export function mergeSettingsDraft(incoming: Settings, base: Settings, current: Settings): Settings {
+  const next: Settings = { ...current };
+  const keys = Object.keys(incoming) as Array<keyof Settings>;
+  for (const key of keys) {
+    if (key === 'providers' || key === 'ocrPacks' || key === 'schemaVersion') continue;
+    if (!sameValue(incoming[key], base[key])) {
+      if (key === 'imageTranslate') {
+        next.imageTranslate = { ...incoming.imageTranslate,
+          tessLangs: incoming.imageTranslate.tessLangs.filter(id =>
+            !base.ocrPacks.extraLangs.includes(id) || current.ocrPacks.extraLangs.includes(id)),
+        };
+      } else Object.assign(next, { [key]: incoming[key] });
+    }
+  }
+
+  const sameProviderIds =
+    incoming.providers.length === base.providers.length &&
+    incoming.providers.every((provider, index) => provider.id === base.providers[index]?.id);
+  if (!sameProviderIds) {
+    if (!sameValue(incoming.providers, base.providers)) next.providers = incoming.providers;
+    return next;
+  }
+  const currentById = new Map(current.providers.map((provider) => [provider.id, provider]));
+  next.providers = incoming.providers.map((incomingProvider, index) => {
+    const baseProvider = base.providers[index];
+    const currentProvider = currentById.get(incomingProvider.id);
+    if (!baseProvider || !currentProvider) return incomingProvider;
+    const merged = { ...currentProvider };
+    for (const key of Object.keys(incomingProvider) as Array<keyof ProviderConfig>) {
+      if (!sameValue(incomingProvider[key], baseProvider[key])) merged[key] = incomingProvider[key] as never;
+    }
+    // Type changes must discard fields that belonged to the previous connection.
+    return normalizeProvider(merged) ?? incomingProvider;
+  });
+  return next;
 }
 
 const PROVIDER_TYPES: ProviderType[] = [
@@ -143,8 +226,12 @@ export function normalizeSettings(raw: unknown): Settings {
     : [];
   const siteRules = [...userRules];
   for (const builtin of BUILTIN_SITE_RULES) {
-    if (!siteRules.some((s) => s.id === builtin.id)) {
+    const saved = siteRules.find(rule => rule.id === builtin.id);
+    if (!saved) {
       siteRules.push({ ...builtin });
+    } else if (saved.id === 'builtin-youtube' && saved.match.length === 1 && saved.match[0] === '*.youtube.com') {
+      // Upgrade the old default host list while keeping disabled rules and custom selectors.
+      saved.match = [...builtin.match];
     }
   }
 
@@ -181,6 +268,10 @@ export function normalizeSettings(raw: unknown): Settings {
       typeof r.defaultTargetLanguage === 'string' && r.defaultTargetLanguage.trim() !== ''
         ? r.defaultTargetLanguage
         : defaults.defaultTargetLanguage,
+    draftTargetLanguage:
+      typeof r.draftTargetLanguage === 'string' && r.draftTargetLanguage.trim()
+        ? r.draftTargetLanguage.trim()
+        : defaults.draftTargetLanguage,
     cacheEnabled: r.cacheEnabled !== false,
     minTextLength:
       typeof r.minTextLength === 'number' && Number.isFinite(r.minTextLength)
@@ -401,6 +492,9 @@ export function normalizeProvider(raw: unknown): ProviderConfig | null {
     enabled: r.enabled !== false,
   };
 
+  const thinkingLevel = parseThinkingLevel(r.thinkingLevel);
+  if (thinkingLevel && supportsProviderModelList(type)) provider.thinkingLevel = thinkingLevel;
+
   if (type === 'custom-http') {
     provider.method =
       r.method === 'GET' || r.method === 'PUT' || r.method === 'PATCH' ? r.method : 'POST';
@@ -418,12 +512,16 @@ export function normalizeProvider(raw: unknown): ProviderConfig | null {
     provider.region = str(r.region);
   }
   if (type === 'native-host') {
+    provider.baseUrl = '';
+    provider.headers = {};
+    provider.apiKey = '';
     const host = str(r.hostName, DEFAULT_NATIVE_HOST_NAME).trim() || DEFAULT_NATIVE_HOST_NAME;
     provider.hostName = isAllowedNativeHostName(host) ? host : DEFAULT_NATIVE_HOST_NAME;
     provider.backend = str(r.backend);
     provider.fallbackProviderId = str(r.fallbackProviderId);
   }
   if (type === 'openai-compatible') {
+    provider.transcriptionModel = str(r.transcriptionModel);
     provider.supportsVision = r.supportsVision === true;
     provider.supportsAsr = r.supportsAsr === true;
     provider.supportsStreaming = r.supportsStreaming !== false;
@@ -441,9 +539,18 @@ export function normalizeProvider(raw: unknown): ProviderConfig | null {
 
 /** Basic validation for settings imported from a JSON file. */
 export function validateImportedSettings(raw: unknown): Settings | null {
-  if (raw === null || typeof raw !== 'object') return null;
-  const candidate = (raw as { settings?: unknown }).settings ?? raw;
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const wrapper = raw as { app?: unknown; settings?: unknown };
+  const candidate = Object.prototype.hasOwnProperty.call(wrapper, 'settings') ? wrapper.settings : raw;
+  if (Object.prototype.hasOwnProperty.call(wrapper, 'settings') &&
+      wrapper.app !== 'polypage-web-translator') return null;
+  if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) return null;
+  const rawSettings = candidate as { providers?: unknown };
+  if (!Array.isArray(rawSettings.providers) || rawSettings.providers.length === 0) return null;
+  if (rawSettings.providers.some(invalidNativeHost)) return null;
+  if (!rawSettings.providers.every((provider) => normalizeProvider(provider) !== null)) return null;
   const normalized = normalizeSettings(candidate);
+  if (normalized.providers.some(invalidGetAuth)) return null;
   // Require at least one usable provider: a base URL for HTTP types, or a
   // configured native-host provider.
   const usable = normalized.providers.some(

@@ -15,7 +15,7 @@ public static class NativeMessaging
     /// <summary>Read one frame; returns null on clean end of stream.</summary>
     public static async Task<byte[]?> ReadFrameAsync(Stream input, CancellationToken ct)
     {
-        var header = await ReadExactAsync(input, 4, ct);
+        var header = await ReadExactAsync(input, 4, ct, header: true);
         if (header is null) return null;
         var length = BinaryPrimitives.ReadInt32LittleEndian(header);
         if (length <= 0 || length > MaxMessageBytes)
@@ -23,7 +23,7 @@ public static class NativeMessaging
             throw new InvalidDataException($"非法 Native Messaging 帧长度: {length}");
         }
         var payload = await ReadExactAsync(input, length, ct);
-        if (payload is null) throw new InvalidDataException("流在帧中途结束");
+        if (payload is null) throw new InvalidDataException("帧正文缺失");
         return payload;
     }
 
@@ -41,7 +41,7 @@ public static class NativeMessaging
         await output.FlushAsync(ct);
     }
 
-    private static async Task<byte[]?> ReadExactAsync(Stream input, int count, CancellationToken ct)
+    private static async Task<byte[]?> ReadExactAsync(Stream input, int count, CancellationToken ct, bool header = false)
     {
         var buffer = new byte[count];
         var read = 0;
@@ -50,7 +50,7 @@ public static class NativeMessaging
             var n = await input.ReadAsync(buffer.AsMemory(read, count - read), ct);
             if (n == 0)
             {
-                return read == 0 ? null : throw new InvalidDataException("流在帧中途结束");
+                return read == 0 ? null : throw new InvalidDataException(header ? "帧头截断" : "帧正文截断");
             }
             read += n;
         }

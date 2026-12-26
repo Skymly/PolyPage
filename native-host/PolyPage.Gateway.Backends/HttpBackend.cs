@@ -45,10 +45,7 @@ public sealed class HttpBackend : IGatewayBackend
 
     public Task<BackendHealth> ProbeAsync(CancellationToken ct)
     {
-        var ok = !string.IsNullOrWhiteSpace(_config.Url);
-        return Task.FromResult(ok
-            ? new BackendHealth(true, $"已配置：{_config.Url}")
-            : new BackendHealth(false, "未配置 url"));
+        return Task.FromResult(BackendHealth.HttpConfiguration(_config.Url));
     }
 
     public async Task<string[]> TranslateAsync(IReadOnlyList<string> texts, TranslateContext ctx, CancellationToken ct)
@@ -86,7 +83,10 @@ public sealed class HttpBackend : IGatewayBackend
                 "PATCH" => HttpMethod.Patch,
                 _ => HttpMethod.Post,
             };
-            using var req = new HttpRequestMessage(method, _config.Url);
+            var requestUrl = method == HttpMethod.Get
+                ? AddGetQuery(_config.Url, texts, ctx)
+                : _config.Url;
+            using var req = new HttpRequestMessage(method, requestUrl);
             foreach (var header in _config.Headers)
             {
                 req.Headers.TryAddWithoutValidation(header.Key, header.Value);
@@ -103,7 +103,7 @@ public sealed class HttpBackend : IGatewayBackend
             {
                 req.Content = new StringContent(RenderBody(texts, ctx), Encoding.UTF8, "application/json");
             }
-            using var res = await Http.SendAsync(req, timeoutCts.Token);
+            using var res = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
             if (!res.IsSuccessStatusCode)
             {
                 throw new GatewayBackendException(ClassifyStatus((int)res.StatusCode),
@@ -125,7 +125,7 @@ public sealed class HttpBackend : IGatewayBackend
         }
         catch (HttpRequestException e)
         {
-            throw new GatewayBackendException(RpcCodes.Network, $"后端 {Id} 网络错误：{e.Message}", e);
+            throw new GatewayBackendException(RpcCodes.Network, $"后端 {Id} 网络错误，请检查服务地址和连接", e);
         }
     }
 
@@ -134,16 +134,18 @@ public sealed class HttpBackend : IGatewayBackend
         // {{texts}}/{{text}} are JSON values (quoted arrays/strings). Language and
         // apiKey sit inside JSON string literals in the documented templates, so
         // they must be escaped, not spliced (M-71).
-        var rendered = _config.BodyTemplate
-            .Replace("{{texts}}", JsonSerializer.Serialize(texts))
-            .Replace("{{text}}", JsonSerializer.Serialize(texts.Count > 0 ? texts[0] : ""));
         var stringVars = new Dictionary<string, string>
         {
+            ["texts"] = JsonSerializer.Serialize(texts),
+            ["text"] = JsonSerializer.Serialize(texts.Count > 0 ? texts[0] : ""),
             ["sourceLanguage"] = TemplateHelper.EscapeForJson(ctx.Source),
             ["targetLanguage"] = TemplateHelper.EscapeForJson(ctx.Target),
+            ["documentTitle"] = TemplateHelper.EscapeForJson(ctx.DocumentTitle),
+            ["section"] = TemplateHelper.EscapeForJson(ctx.Section),
+            ["glossary"] = TemplateHelper.EscapeForJson(ctx.Glossary),
             ["apiKey"] = TemplateHelper.EscapeForJson(_config.ApiKey),
         };
-        rendered = TemplateHelper.Render(rendered, stringVars);
+        var rendered = TemplateHelper.Render(_config.BodyTemplate, stringVars);
         try
         {
             using var _ = JsonDocument.Parse(rendered);
@@ -153,6 +155,19 @@ public sealed class HttpBackend : IGatewayBackend
             throw new GatewayBackendException(RpcCodes.Config, $"后端 {Id} 的 body 模板替换变量后不是合法 JSON");
         }
         return rendered;
+    }
+
+    private static string AddGetQuery(string rawUrl, IReadOnlyList<string> texts, TranslateContext ctx)
+    {
+        var pairs = new List<string>();
+        if (texts.Count == 1) pairs.Add($"text={Uri.EscapeDataString(texts[0])}");
+        foreach (var text in texts) pairs.Add($"q={Uri.EscapeDataString(text)}");
+        pairs.Add($"source={Uri.EscapeDataString(ctx.Source)}");
+        pairs.Add($"target={Uri.EscapeDataString(ctx.Target)}");
+        var separator = rawUrl.Contains('?')
+            ? (rawUrl.EndsWith('?') || rawUrl.EndsWith('&') ? "" : "&")
+            : "?";
+        return rawUrl + separator + string.Join("&", pairs);
     }
 
     private string[] ParseResult(JsonElement json, int expectedCount)

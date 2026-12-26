@@ -7,6 +7,27 @@ namespace PolyPage.Gateway.Tests;
 public sealed class InstallerTests
 {
     [Fact]
+    public void CustomHostPathsCannotAliasManifestsOrSettings()
+    {
+        using var temp = new LogFixture();
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { Path.Combine(temp.Root,"gateway.json") };
+        foreach (var host in new[] { Installer.DefaultHostName, "GaTeWaY", Installer.DefaultHostName+".FiReFoX",
+            Installer.DefaultHostName+".firefox.firefox", "gateway.firefox", "com.example.test" })
+        {
+            var (chromium, firefox)=Installer.ManifestPaths(temp.Root,host);
+            Assert.True(paths.Add(chromium));
+            Assert.True(paths.Add(firefox));
+            if (host == Installer.DefaultHostName || host=="com.example.test")
+                Assert.Equal(Path.Combine(temp.Root,host+".json"),chromium);
+            Assert.Equal(chromium,Installer.ManifestPaths(temp.Root,host.ToLowerInvariant()).Chromium,ignoreCase:true);
+        }
+        Assert.Throws<ArgumentException>(()=>Installer.ManifestPaths(temp.Root,@"..\gateway"));
+        var old=Path.Combine(temp.Root,"other.firefox.json");
+        File.WriteAllText(old,JsonSerializer.Serialize(Installer.ChromiumManifest("other.firefox","fixture.exe",[])));
+        Assert.False(Installer.OwnsManifest(old,"other",true));
+        Assert.True(Installer.OwnsManifest(old,"other.firefox",false));
+    }
+    [Fact]
     public void DefaultHostKeepsHistoricalExeName()
     {
         Assert.Equal("PolyPage.Gateway.exe", Installer.InstalledExecutableFileName(Installer.DefaultHostName));
@@ -43,6 +64,19 @@ public sealed class InstallerTests
     {
         var stored = new[] { "chrome-extension://placeholder/" };
         Assert.Equal(stored, Installer.ResolveOrigins(stored, []));
+    }
+
+    [Fact]
+    public void ExplicitAllowArgumentsKeepAllProvidedOriginsAndOnlyThoseOrigins()
+    {
+        var stored = new[] { "chrome-extension://oldidoldidoldidoldidoldidoldido/" };
+        var next = Installer.ResolveOrigins(
+            stored,
+            ["chrome-extension://firstfirstfirstfirstfirstfirst/", "chrome-extension://secondsecondsecondsecondsecondsecond/"]);
+        Assert.Equal(
+            ["chrome-extension://firstfirstfirstfirstfirstfirst/", "chrome-extension://secondsecondsecondsecondsecondsecond/"],
+            next);
+        Assert.DoesNotContain(stored[0], next);
     }
 
     [Fact]

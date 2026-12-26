@@ -6,14 +6,15 @@
  * immediate path (translate-cue) and renders in a self-drawn Shadow DOM
  * layer. Closing restores everything with zero residue (spec §7.1 item 7).
  *
- * P1: `subtitleSelectors` site rules watch self-drawn subtitle DOM
- * (e.g. YouTube caption segments) and translate in place with hover-to-see-
- * original (spec §7.2).
+ * Site rules identify player-drawn captions. The companion translation leaves
+ * the player's source nodes intact, including when the player reuses a node.
  */
 import { sendRuntime } from '../messaging/messages';
 import type { SubtitleState } from '../shared/types';
-import { CueScheduler, activeCueText, mergeMemoryCues, stripVttTags } from './subtitleScheduler';
+import { CueScheduler, mergeMemoryCues, stripVttTags } from './subtitleScheduler';
 import type { CueLike } from './subtitleScheduler';
+import { DomCaptionSession } from './domCaptions';
+import { bilingualSrt, translatedIntervals } from './subtitleExport';
 import {
   DEFAULT_SUBTITLE_STYLE,
   cueLineOrder,
@@ -75,21 +76,25 @@ const SUB_CSS = `
 }
 .wt-sub-box {
   position: fixed; z-index: 2147483646; pointer-events: none;
-  display: flex; flex-direction: column; align-items: center; gap: 2px;
+  display: flex; flex-direction: column; align-items: center;
   font-family: system-ui, -apple-system, sans-serif;
   text-align: center; max-width: 86vw;
 }
 .wt-sub-pos-top { align-items: center; }
 .wt-sub-pos-bottom { align-items: center; }
-.wt-sub-row { padding: 2px 10px; border-radius: 4px; background: rgba(0,0,0,.62); color: #fff; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+.wt-sub-row { pointer-events: auto; padding: 2px 10px; border-radius: 4px; background: rgba(0,0,0,.62); color: #fff; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
 .wt-sub-src { font-size: .82em; color: #d8dbe4; }
 .wt-sub-dst { font-size: 1em; }
+/* Keep the controls contiguous so the pointer can travel from either row to
+   the button without crossing a gap. Only the rows and visible button hit-test. */
 .wt-sub-mark {
-  pointer-events: auto; display: none; margin-top: 2px;
+  pointer-events: none; opacity: 0;
   border: 1px solid rgba(255,255,255,.45); background: rgba(0,0,0,.55);
   color: #fff; border-radius: 4px; font-size: 11px; padding: 0 8px; cursor: pointer;
 }
-.wt-sub-box:hover .wt-sub-mark { display: inline-block; }
+.wt-sub-box:hover .wt-sub-mark, .wt-sub-mark:focus-visible { pointer-events: auto; opacity: 1; }
+.wt-sub-mark:focus-visible { outline: 2px solid white; outline-offset: 1px; }
+.wt-sub-mark:disabled { opacity: 1; }
 `;
 
 interface CueHost {
@@ -98,7 +103,9 @@ interface CueHost {
 }
 
 class VideoSubtitleController {
-  private savedModes: { track: TextTrack; mode: TextTrackMode }[] = [];
+  private selected: { track: TextTrack; mode: TextTrackMode } | null = null;
+  private fullscreenTrack: HTMLTrackElement | null = null;
+  private showingOriginal = false;
   private timer: number | null = null;
   private scheduler = new CueScheduler();
   private cueHost: CueHost | null = null;
@@ -124,17 +131,12 @@ class VideoSubtitleController {
   private subtitleTracks(): TextTrack[] {
     if (!(this.media instanceof HTMLVideoElement)) return [];
     return Array.from(this.media.textTracks ?? []).filter(
-      (t) => t.kind === 'subtitles' || t.kind === 'captions',
+      (t) => (t.kind === 'subtitles' || t.kind === 'captions') && t !== this.fullscreenTrack?.track,
     );
   }
 
   setMemoryCues(cues: CueLike[]): void {
     this.memoryCues = mergeMemoryCues(this.memoryCues, cues);
-    for (const cue of cues) {
-      if (cue.translation !== undefined && cue.translation !== '') {
-        this.scheduler.resolve(stripVttTags(cue.text) || cue.text, cue.translation);
-      }
-    }
     this.lastRendered = null;
     this.ensureLayer();
     if (this.timer === null) this.timer = window.setInterval(this.tick, 250);
@@ -144,15 +146,19 @@ class VideoSubtitleController {
   private collectCues(): CueLike[] {
     if (this.memoryCues.length > 0) return this.memoryCues;
     const out: CueLike[] = [];
-    for (const track of this.subtitleTracks()) {
-      const cues = track.cues;
-      if (!cues) continue;
+    const cues = this.selected?.track.cues;
+    if (cues) {
       for (let i = 0; i < cues.length; i++) {
         const cue = cues[i];
         out.push({ startTime: cue.startTime, endTime: cue.endTime, text: (cue as VTTCue).text });
       }
     }
     return out;
+  }
+
+  exportCues(): CueLike[] {
+    return this.memoryCues.length ? this.cuesSnapshot()
+      : translatedIntervals(this.collectCues(), text => this.scheduler.cachedTranslation(text));
   }
 
   setStyles(style: SubtitleStyleConfig): void {
@@ -162,16 +168,46 @@ class VideoSubtitleController {
   }
 
   takeover(): void {
-    if (this.savedModes.length > 0) return;
-    for (const track of this.subtitleTracks()) {
-      this.savedModes.push({ track, mode: track.mode });
-      track.mode = 'hidden';
-      track.addEventListener('cuechange', this.onCueChange);
-    }
+    if (this.selected) return;
+    const tracks = this.subtitleTracks();
+    const track = tracks.find(t => t.mode === 'showing') ?? tracks.find(t => t.mode === 'hidden') ?? tracks[0];
+    if (!track) return;
+    this.select(track);
+    this.media.textTracks.addEventListener('change', this.onTrackChange);
     this.ensureLayer();
     this.timer = window.setInterval(this.tick, 250);
     this.tick();
   }
+
+  private select(track: TextTrack): void {
+    this.selected?.track.removeEventListener('cuechange', this.onCueChange);
+    this.selected = { track, mode: track.mode };
+    track.addEventListener('cuechange', this.onCueChange);
+    track.mode = this.showingOriginal ? 'showing' : 'hidden';
+    this.fetchEpoch++;
+    this.scheduler.reset();
+    this.lastRendered = null;
+    this.render(null, null);
+  }
+
+  private onTrackChange = (): void => {
+    if (!this.selected) return;
+    const tracks = this.subtitleTracks();
+    const next = tracks.find(t => t.mode === 'showing');
+    if (next && next === this.selected.track) {
+      // Chromium can re-show the selected track while entering/leaving native fullscreen.
+      if (!this.showingOriginal) next.mode = 'hidden';
+      return;
+    }
+    if (next) {
+      if (this.selected.track.mode === 'hidden') this.selected.track.mode = 'disabled';
+      this.select(next);
+      this.tick();
+    } else if (this.selected.track.mode === 'disabled' || !tracks.includes(this.selected.track)) {
+      this.selected.mode = 'disabled';
+      this.restore();
+    }
+  };
 
   restore(): void {
     this.fetchEpoch += 1;
@@ -179,11 +215,15 @@ class VideoSubtitleController {
       window.clearInterval(this.timer);
       this.timer = null;
     }
-    for (const { track, mode } of this.savedModes) {
+    if (this.selected) {
+      this.media.textTracks.removeEventListener('change', this.onTrackChange);
+      const { track, mode } = this.selected;
       track.removeEventListener('cuechange', this.onCueChange);
       track.mode = mode;
     }
-    this.savedModes = [];
+    this.selected = null;
+    this.removeFullscreenTrack();
+    this.showingOriginal = false;
     this.memoryCues = [];
     this.cueHost?.host.remove();
     this.cueHost = null;
@@ -192,7 +232,7 @@ class VideoSubtitleController {
   }
 
   get active(): boolean {
-    return this.savedModes.length > 0 || this.memoryCues.length > 0;
+    return this.selected !== null || this.memoryCues.length > 0;
   }
 
   private onCueChange = (): void => {
@@ -209,7 +249,7 @@ class VideoSubtitleController {
     const box = document.createElement('div');
     box.className = 'wt-sub-box';
     shadow.append(style, box);
-    subtitleLayerParent().appendChild(host);
+    document.documentElement.appendChild(host);
     this.cueHost = { host, box };
   }
 
@@ -222,12 +262,21 @@ class VideoSubtitleController {
     const pip = document.pictureInPictureElement === this.media;
     const supportsPopover = typeof host.showPopover === 'function';
     const parent = videoFullscreen ? document.documentElement : fullscreen;
-    // PiP and older browsers without popovers can still show the original track.
-    const useNativeTrack = pip || (ownsFullscreenVideo && !supportsPopover);
+    // Keep native captions in the video compositor. Memory cues have no
+    // original track, so use the top layer when available, then a temporary
+    // text track for older browsers or a separate picture-in-picture window.
+    const needsTrack = pip ? !this.selected : ownsFullscreenVideo && (!!this.selected || !supportsPopover);
+    if (needsTrack) this.ensureFullscreenTrack();
+    else this.removeFullscreenTrack();
+
+    const popover = ownsFullscreenVideo && !pip && !this.fullscreenTrack && supportsPopover;
+    this.showingOriginal = !!this.selected && (pip || (ownsFullscreenVideo && !this.fullscreenTrack && !popover));
+    if (this.selected) this.selected.track.mode = this.showingOriginal ? 'showing' : 'hidden';
 
     if (host.parentElement !== parent) parent.appendChild(host);
-    host.style.display = useNativeTrack ? 'none' : '';
-    if (ownsFullscreenVideo && supportsPopover && !pip) {
+    host.style.display = pip || this.fullscreenTrack || this.showingOriginal || !fullscreen.contains(this.media)
+      ? 'none' : '';
+    if (popover) {
       // A video is a replaced element. Use the top layer to paint above it.
       host.setAttribute('popover', 'manual');
       if (!host.matches(':popover-open')) host.showPopover();
@@ -236,9 +285,31 @@ class VideoSubtitleController {
       host.removeAttribute('popover');
     }
 
-    for (const { track } of this.savedModes) {
-      track.mode = useNativeTrack ? 'showing' : 'hidden';
+    this.positionLayer();
+  }
+
+  private ensureFullscreenTrack(): void {
+    if (this.fullscreenTrack || typeof VTTCue !== 'function') return;
+    const element = document.createElement('track');
+    element.kind = 'captions';
+    element.label = 'PolyPage';
+    if (typeof element.track?.addCue !== 'function') return;
+    this.fullscreenTrack = element;
+    this.media.append(element);
+    element.track.mode = 'showing';
+    if (!element.track.cues) {
+      this.removeFullscreenTrack();
+      return;
     }
+    this.lastRendered = null;
+    this.tick();
+  }
+
+  private removeFullscreenTrack(): void {
+    if (!this.fullscreenTrack) return;
+    this.fullscreenTrack.track.mode = 'disabled';
+    this.fullscreenTrack.remove();
+    this.fullscreenTrack = null;
   }
 
   /** Position the fixed layer over the video's bottom area. */
@@ -271,25 +342,43 @@ class VideoSubtitleController {
     this.positionLayer();
     const cues = this.collectCues();
     const time = this.media.currentTime;
+    if (this.memoryCues.length > 0) {
+      const active = cues.filter((cue) => time >= cue.startTime && time < cue.endTime);
+      if (active.length === 0) {
+        if (this.cueHost?.box.childElementCount || this.fullscreenTrack?.track.cues?.length) {
+          this.render(null, null);
+          this.lastRendered = null;
+        }
+        return;
+      }
+      const source = active.map((cue) => stripVttTags(cue.text) || cue.text).filter(Boolean).join('\n');
+      const hasTranslation = active.some((cue) => cue.translation?.trim());
+      const translation = hasTranslation
+        ? active.map((cue) => cue.translation?.trim() || '…').join('\n')
+        : null;
+      const renderKey = `memory|${source}|${translation ?? ''}`;
+      if (this.lastRendered !== renderKey) {
+        this.render(source || null, translation);
+        this.lastRendered = renderKey;
+      }
+      return;
+    }
     const decision = this.scheduler.decide(cues, time);
     if (decision.kind === 'none') {
       // Keep last frame only while a fetch is in flight; otherwise clear.
-      if (this.lastRendered !== null && activeCueText(cues, time) === null) {
+      if (this.cueHost?.box.childElementCount || this.fullscreenTrack?.track.cues?.length) {
         this.render(null, null);
         this.lastRendered = null;
       }
       return;
     }
     if (decision.kind === 'fetch') {
-      if (this.memoryCues.length > 0) {
-        this.render(decision.text, this.scheduler.cachedTranslation(decision.text));
-        return;
-      }
       this.render(decision.text, null);
       void this.fetchTranslation(decision.text);
       return;
     }
-    if (this.lastRendered !== `${decision.text}|${decision.translation ?? ''}`) {
+    if (this.lastRendered !== `${decision.text}|${decision.translation ?? ''}` ||
+        (this.fullscreenTrack && !this.fullscreenTrack.track.cues?.length)) {
       this.render(decision.text, decision.translation);
       this.lastRendered = `${decision.text}|${decision.translation ?? ''}`;
     }
@@ -319,6 +408,15 @@ class VideoSubtitleController {
     if (!this.cueHost) return;
     const box = this.cueHost.box;
     box.innerHTML = '';
+    const native = this.fullscreenTrack?.track;
+    if (native) {
+      for (const cue of Array.from(native.cues ?? [])) native.removeCue(cue);
+      if (source) {
+        const text = cueLineOrder(this.style.bilingual, this.style.swapSrcDst)
+          .map(kind => kind === 'src' ? source : translation ?? '…').join('\n');
+        native.addCue(new VTTCue(0, Number.isFinite(this.media.duration) ? Math.max(1, this.media.duration) : 1e8, text));
+      }
+    }
     if (source === null) {
       return;
     }
@@ -331,19 +429,25 @@ class VideoSubtitleController {
     }
     if (translation !== null) {
       const mark = document.createElement('button');
+      mark.type = 'button';
       mark.className = 'wt-sub-mark';
       mark.textContent = '标记坏句';
       mark.addEventListener('click', (e) => {
         e.stopPropagation();
+        if (mark.disabled) return;
+        mark.disabled = true;
         void sendRuntime({
           type: 'mark-feedback',
           source,
           translation,
           pageUrl: location.href,
           where: 'subtitle',
-        }).then(() => {
+        }).then(res => {
+          if (!res?.ok) throw new Error('保存失败');
           mark.textContent = '已标记';
-          window.setTimeout(() => (mark.textContent = '标记坏句'), 1200);
+        }).catch(() => {
+          mark.disabled = false;
+          mark.textContent = '保存失败，重试';
         });
       });
       box.appendChild(mark);
@@ -356,14 +460,15 @@ class VideoSubtitleController {
 export class SubtitleManager {
   private controllers = new Map<HTMLMediaElement, VideoSubtitleController>();
   private activeVideo: HTMLVideoElement | null = null;
+  private clickedMedia: HTMLMediaElement | null = null;
   /** Media that started the current ASR capture; partials must not re-pick. */
   private asrTarget: HTMLMediaElement | null = null;
+  private asrSource = '';
+  private replayRange?: { start: number; end: number };
   private style: SubtitleStyleConfig = { ...DEFAULT_SUBTITLE_STYLE };
-  private selectorObserver: MutationObserver | null = null;
-  private selectorTimer: number | null = null;
-  private selectorDirty = new Set<Element>();
-  /** subtitleSelectors in-place replacements: node -> original text. */
-  private replaced = new Map<Element, string>();
+  private domCaptions: DomCaptionSession | null = null;
+  private selectorsEnabled = false;
+  private domPlayer: { video: HTMLVideoElement; src: string } | null = null;
   private selectors: string[] = [];
   private wired = false;
   private pipWired = new Set<HTMLVideoElement>();
@@ -383,6 +488,8 @@ export class SubtitleManager {
   };
 
   private onVideoClick = (e: Event): void => {
+    if (e.type === 'focusin' && navigator.userActivation?.isActive === false) return;
+    if (e.target instanceof HTMLMediaElement) this.clickedMedia = e.target;
     if (e.target instanceof HTMLVideoElement) this.activeVideo = e.target;
   };
 
@@ -401,10 +508,13 @@ export class SubtitleManager {
     }
   }
 
-  private wireInteraction(): void {
+  wireInteraction(): void {
     if (this.wired) return;
     this.wired = true;
     document.addEventListener('mouseenter', this.onVideoMouseEnter, true);
+    // Native playback controls can consume click before it reaches the media.
+    document.addEventListener('pointerdown', this.onVideoClick, true);
+    document.addEventListener('focusin', this.onVideoClick, true);
     document.addEventListener('click', this.onVideoClick, true);
     document.addEventListener('fullscreenchange', this.onFullscreenChange);
   }
@@ -412,6 +522,8 @@ export class SubtitleManager {
   private unwireInteraction(): void {
     if (!this.wired) return;
     document.removeEventListener('mouseenter', this.onVideoMouseEnter, true);
+    document.removeEventListener('pointerdown', this.onVideoClick, true);
+    document.removeEventListener('focusin', this.onVideoClick, true);
     document.removeEventListener('click', this.onVideoClick, true);
     document.removeEventListener('fullscreenchange', this.onFullscreenChange);
     this.wired = false;
@@ -419,11 +531,10 @@ export class SubtitleManager {
 
   syncPresentation(): void {
     this.wireInteraction();
-    for (const controller of this.controllers.values()) {
+    this.pruneDetached();
+    for (const [video, controller] of this.controllers) {
       controller.syncPresentation();
-    }
-    for (const video of this.videos()) {
-      if (!this.pipWired.has(video)) {
+      if (video instanceof HTMLVideoElement && controller.active && !this.pipWired.has(video)) {
         this.pipWired.add(video);
         video.addEventListener('enterpictureinpicture', this.onPipChange);
         video.addEventListener('leavepictureinpicture', this.onPipChange);
@@ -432,7 +543,25 @@ export class SubtitleManager {
   }
 
   private videos(): HTMLVideoElement[] {
+    this.pruneDetached();
     return Array.from(document.querySelectorAll('video'));
+  }
+
+  private pruneDetached(): void {
+    for (const [media, controller] of this.controllers) {
+      if (media.isConnected) continue;
+      controller.restore();
+      this.controllers.delete(media);
+      if (media instanceof HTMLVideoElement && this.pipWired.delete(media)) {
+        media.removeEventListener('enterpictureinpicture', this.onPipChange);
+        media.removeEventListener('leavepictureinpicture', this.onPipChange);
+      }
+    }
+    if (!this.activeVideo?.isConnected) this.activeVideo = null;
+    if (!this.clickedMedia?.isConnected) this.clickedMedia = null;
+    if (this.asrTarget && (!this.asrTarget.isConnected || this.asrTarget.currentSrc !== this.asrSource)) {
+      this.closeAsr();
+    }
   }
 
   private controllerFor(media: HTMLMediaElement): VideoSubtitleController {
@@ -446,17 +575,19 @@ export class SubtitleManager {
 
   /** Number of videos carrying subtitle/caption tracks. */
   subtitleVideoCount(): number {
-    return this.videos().filter((v) => this.controllerFor(v).hasTracks).length;
+    return this.videos().filter((v) => this.controllerFor(v).hasTracks).length + Number(this.hasDomCaptions());
   }
 
   captionlessMediaCount(): number {
-    const videos = this.videos().filter((v) => !this.controllerFor(v).hasTracks).length;
+    const dom = this.hasDomCaptions() ? this.domPlayer?.video : null;
+    const videos = this.videos().filter((v) => v !== dom && !this.controllerFor(v).hasTracks).length;
     const audios = document.querySelectorAll('audio').length;
     return videos + audios;
   }
 
   asrActive(): boolean {
-    return [...this.controllers.values()].some((c) => c.active && !c.hasTracks);
+    this.pruneDetached();
+    return [...this.controllers.values()].some((c) => c.cueCount > 0);
   }
 
   applyMemoryCues(media: HTMLMediaElement, cues: CueLike[]): void {
@@ -468,18 +599,39 @@ export class SubtitleManager {
 
   pinAsrTarget(media: HTMLMediaElement): void {
     this.asrTarget = media;
+    this.asrSource = media.currentSrc;
+    this.replayRange = undefined;
+  }
+
+  closeAsr(): void {
+    if (this.asrTarget) this.controllers.get(this.asrTarget)?.restore();
+    this.asrTarget = null;
+    this.asrSource = '';
+    this.replayRange = undefined;
+  }
+
+  setReplayWindow(start: number, duration: number): void {
+    this.replayRange = { start, end: start + duration };
+  }
+
+  get asrWindow(): { start: number; end: number } | undefined {
+    return this.asrTargetMedia() ? this.replayRange : undefined;
+  }
+
+  async replayAsr(): Promise<void> {
+    const target = this.asrTargetMedia();
+    if (!target || !this.replayRange) throw new Error('转写对应的媒体已失效，请重新转写');
+    target.currentTime = this.replayRange.start;
+    await target.play();
   }
 
   asrTargetMedia(): HTMLMediaElement | null {
-    if (!this.asrTarget || !this.asrTarget.isConnected) {
-      this.asrTarget = null;
-      return null;
-    }
+    this.pruneDetached();
     return this.asrTarget;
   }
 
   applyAsrPartial(cues: CueLike[]): void {
-    const media = this.asrTargetMedia() ?? this.pickCaptionlessMedia();
+    const media = this.asrTargetMedia();
     if (media) this.applyMemoryCues(media, cues);
   }
 
@@ -491,17 +643,24 @@ export class SubtitleManager {
     return this.controllers.get(media)?.cuesSnapshot() ?? [];
   }
 
+  mediaForTranscription(): HTMLMediaElement | null {
+    this.pruneDetached();
+    const media = document.querySelectorAll<HTMLMediaElement>('video,audio');
+    return this.clickedMedia ?? this.activeVideo ?? (media.length === 1 ? media[0] : null);
+  }
+
   pickCaptionlessMedia(): HTMLMediaElement | null {
-    this.wireInteraction();
-    const videos = this.videos().filter((v) => !this.controllerFor(v).hasTracks);
-    if (this.activeVideo && videos.includes(this.activeVideo)) return this.activeVideo;
-    if (videos[0]) return videos[0];
-    return document.querySelector('audio');
+    const media = this.mediaForTranscription();
+    if (!media || this.controllerFor(media).hasTracks) return null;
+    return this.hasDomCaptions() && this.domPlayer?.video === media ? null : media;
   }
 
   state(): SubtitleState {
     const withTracks = this.videos().filter((v) => this.controllerFor(v).hasTracks);
-    if (withTracks.length === 0) return 'unavailable';
+    if (withTracks.length === 0) {
+      if (!this.hasDomCaptions()) return 'unavailable';
+      return this.domCaptions ? 'on' : 'off';
+    }
     return withTracks.some((v) => this.controllerFor(v).active) ? 'on' : 'off';
   }
 
@@ -509,7 +668,12 @@ export class SubtitleManager {
   toggle(): SubtitleState {
     this.wireInteraction();
     const candidates = this.videos().filter((v) => this.controllerFor(v).hasTracks);
-    if (candidates.length === 0) return 'unavailable';
+    if (candidates.length === 0) {
+      if (!this.hasDomCaptions()) return 'unavailable';
+      if (this.domCaptions) this.restoreSelectors();
+      else this.startSelectors();
+      return this.state();
+    }
     const target =
       this.activeVideo && candidates.includes(this.activeVideo)
         ? this.activeVideo
@@ -527,6 +691,8 @@ export class SubtitleManager {
 
   restoreAll(): void {
     this.asrTarget = null;
+    this.replayRange = undefined;
+    this.clickedMedia = null;
     this.activeVideo = null;
     for (const controller of this.controllers.values()) controller.restore();
     for (const video of this.pipWired) {
@@ -539,95 +705,72 @@ export class SubtitleManager {
     this.unwireInteraction();
   }
 
+  /** Disable subtitle integration entirely until settings enable it again. */
+  disable(): void {
+    this.restoreAll();
+    this.selectors = [];
+    this.selectorsEnabled = false;
+    this.domPlayer = null;
+  }
+
   /* ------------------------- subtitleSelectors (P1) ------------------------- */
 
   applySelectors(selectors: string[]): void {
+    if (this.selectorsEnabled && JSON.stringify(selectors) === JSON.stringify(this.selectors)) return;
+    this.restoreSelectors();
+    this.selectorsEnabled = true;
+    this.domPlayer = null;
     this.selectors = selectors;
-    if (selectors.length === 0) {
-      this.restoreSelectors();
-      return;
-    }
-    if (this.selectorObserver) return;
-    this.selectorObserver = new MutationObserver((mutations) => {
-      try {
-        for (const mutation of mutations) {
-          const node =
-            mutation.type === 'characterData' ? mutation.target.parentElement : mutation.target;
-          if (!(node instanceof Element)) continue;
-          const matched = matchSelectorAgainstNode(node, this.selectors);
-          if (matched) this.selectorDirty.add(matched);
-        }
-        if (this.selectorDirty.size === 0) return;
-        if (this.selectorTimer !== null) return;
-        // 150ms debounce (spec 3.0 §7.2 item 1).
-        this.selectorTimer = window.setTimeout(() => {
-          this.selectorTimer = null;
-          const dirty = [...this.selectorDirty];
-          this.selectorDirty.clear();
-          for (const el of dirty) void this.translateSelectorNode(el);
-        }, 150);
-      } catch {
-        /* illegal selector / detached node — keep observing (M-86) */
-      }
-    });
-    this.selectorObserver.observe(document.body ?? document.documentElement, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-    });
-    // Prime existing nodes.
-    for (const el of queryAllSafeSelectors(document, selectors)) {
-      this.selectorDirty.add(el);
-    }
-    if (this.selectorDirty.size > 0 && this.selectorTimer === null) {
-      this.selectorTimer = window.setTimeout(() => {
-        this.selectorTimer = null;
-        const dirty = [...this.selectorDirty];
-        this.selectorDirty.clear();
-        for (const el of dirty) void this.translateSelectorNode(el);
-      }, 150);
-    }
   }
 
-  private async translateSelectorNode(el: Element): Promise<void> {
-    const original = this.replaced.get(el) ?? (el.textContent ?? '').trim();
-    const current = (el.textContent ?? '').trim();
-    if (current === '' || current === this.replaced.get(el)) return;
-    // Never translate our own translations again.
-    if (el.getAttribute('data-wt-sub') === '1') return;
-    try {
-      const res = await sendRuntime({
-        type: 'translate-cue',
-        text: stripVttTags(current),
-        domain: location.hostname,
-      });
-      if (res?.ok && res.translated) {
-        this.replaced.set(el, original);
-        el.setAttribute('data-wt-sub', '1');
-        el.setAttribute('title', original); // hover to see original
-        el.textContent = res.translated;
+  private readDomCaptions(): { media: HTMLVideoElement | null; nodes: Element[] } {
+    const nodes = queryAllSafeSelectors(document, this.selectors).filter(el => {
+      if (el.getClientRects().length === 0) return false;
+      // YouTube reuses caption markup for its language-change notice and settings icon.
+      return !el.closest('.caption-window.ytp-caption-window-top')
+        ?.querySelector('.ytp-caption-segment svg .ytp-svg-shadow');
+    });
+    const groups = new Map<HTMLVideoElement, Element[]>();
+    for (const node of nodes) {
+      for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+        const videos = parent.querySelectorAll('video');
+        if (!videos.length) continue;
+        if (videos.length === 1 && !this.controllerFor(videos[0]).hasTracks) {
+          const list = groups.get(videos[0]) ?? [];
+          list.push(node);
+          groups.set(videos[0], list);
+        }
+        break;
       }
-    } catch {
-      /* background unavailable; node stays original */
     }
+    const previous = this.domPlayer;
+    const current = this.activeVideo && groups.has(this.activeVideo) ? this.activeVideo
+      : [...groups.keys()].find(v => !v.paused) ?? groups.keys().next().value;
+    if (current) this.domPlayer = { video: current, src: current.currentSrc };
+    else if (previous && (!previous.video.isConnected || previous.video.currentSrc !== previous.src ||
+             this.controllerFor(previous.video).hasTracks)) this.domPlayer = null;
+    return { media: this.domPlayer?.video ?? null, nodes: current ? groups.get(current)! : [] };
+  }
+
+  private hasDomCaptions(): boolean {
+    return this.selectors.length > 0 && !!this.readDomCaptions().media;
+  }
+
+  private startSelectors(): void {
+    this.domCaptions = new DomCaptionSession(() => this.readDomCaptions());
   }
 
   restoreSelectors(): void {
-    this.selectorObserver?.disconnect();
-    this.selectorObserver = null;
-    if (this.selectorTimer !== null) {
-      window.clearTimeout(this.selectorTimer);
-      this.selectorTimer = null;
-    }
-    for (const [el, original] of this.replaced) {
-      if (el.isConnected) {
-        el.textContent = original;
-        el.removeAttribute('data-wt-sub');
-        el.removeAttribute('title');
-      }
-    }
-    this.replaced.clear();
-    this.selectorDirty.clear();
+    this.domCaptions?.close();
+    this.domCaptions = null;
+  }
+
+  exportSrt(): string {
+    const videos = this.videos();
+    const selected = this.activeVideo && videos.includes(this.activeVideo) ? this.activeVideo : null;
+    const active = selected && this.controllers.get(selected)?.active
+      ? this.controllers.get(selected) : [...this.controllers].find(([media, c]) => media.isConnected && c.active)?.[1];
+    return bilingualSrt(active?.exportCues() ?? this.domCaptions?.exportCues() ?? []);
   }
 
   get selectorList(): string[] {
@@ -686,10 +829,15 @@ export function delay(ms: number, signal?: AbortSignal): Promise<void> {
 /** In-flight ASR capture / round-trip (M-10). */
 export class AsrSession {
   private controller: AbortController | null = null;
+  private sequence = 0;
   requestId: string | null = null;
 
   get active(): boolean {
     return this.controller !== null && !this.controller.signal.aborted;
+  }
+
+  get inFlight(): boolean {
+    return this.controller !== null;
   }
 
   get signal(): AbortSignal | undefined {
@@ -697,18 +845,23 @@ export class AsrSession {
   }
 
   start(): { requestId: string; signal: AbortSignal } {
+    this.abort();
     this.controller = new AbortController();
-    this.requestId = `asr-${Date.now()}`;
+    this.requestId = `asr-${Date.now()}-${++this.sequence}-${Math.random().toString(36).slice(2)}`;
     return { requestId: this.requestId, signal: this.controller.signal };
   }
 
   abort(): string | null {
     const id = this.requestId;
-    this.controller?.abort();
+    const previous = this.controller;
+    this.controller = null;
+    this.requestId = null;
+    previous?.abort();
     return id;
   }
 
-  finish(): void {
+  finish(requestId: string): void {
+    if (this.requestId !== requestId) return;
     this.controller = null;
     this.requestId = null;
   }
@@ -716,6 +869,18 @@ export class AsrSession {
 
 /** Hard cap after the user confirms a full-file capture (M-88). */
 export const ASR_FULL_CONFIRM_CAP_SECONDS = 30 * 60;
+
+export function fullCapturePrompt(
+  maxSeconds: number,
+  remaining: number,
+  capSeconds = ASR_FULL_CONFIRM_CAP_SECONDS,
+): string {
+  const capMinutes = Math.round(capSeconds / 60);
+  if (remaining > capSeconds) {
+    return `当前剩余约 ${Math.round(remaining)} 秒；从当前位置最多 ${capMinutes} 分钟，末尾约 ${Math.round(remaining - capSeconds)} 秒将不会被覆盖。确定将这 ${capMinutes} 分钟上传到当前 Provider 或本地网关，取消则只转写 ${maxSeconds} 秒。`;
+  }
+  return `默认只转写 ${maxSeconds} 秒。整段约 ${Math.round(remaining)} 秒将上传到当前 Provider 或本地网关。确定转写整段，取消则只转写 ${maxSeconds} 秒。`;
+}
 
 export function resolveCaptureDuration(input: {
   mediaDuration: number;
@@ -768,55 +933,70 @@ export async function captureMediaWindow(
   if (!streamFn) {
     throw new Error('当前媒体无法 captureStream（可能受 DRM 保护或浏览器不支持）');
   }
-  let audioTracks: MediaStreamTrack[] = [];
-  const stopTracks = (recorder?: MediaRecorder): void => {
-    if (recorder && recorder.state !== 'inactive') recorder.stop();
-    audioTracks.forEach((t) => t.stop());
-  };
-  try {
-    let stream: MediaStream;
+  // After playback ends Chromium replaces its capture tracks on the next
+  // play. A stream obtained before that restart can remain live but silent.
+  const restarting = media.paused && media.played?.length > 0 && media.currentTime < media.played.end(media.played.length - 1);
+  let stream: MediaStream | undefined;
+  let recorder: MediaRecorder | undefined;
+  let released = false;
+  const release = (): void => {
+    if (released) return;
+    released = true;
     try {
-      stream = streamFn();
-    } catch (e) {
-      throw new Error(e instanceof Error ? e.message : 'captureStream 失败');
+      if (recorder && recorder.state !== 'inactive') recorder.stop();
+    } finally {
+      for (const track of stream?.getTracks() ?? []) track.stop();
     }
-    audioTracks = stream.getAudioTracks();
+  };
+  let cancel!: (reason: Error) => void;
+  const interrupted = new Promise<never>((_, reject) => { cancel = reject; });
+  const onAbort = (): void => {
+    cancel(abortError());
+    release();
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (restarting) {
+      await Promise.race([media.play(), interrupted]);
+      if (signal?.aborted) throw abortError();
+    }
+    stream = streamFn();
+    const audioTracks = stream.getAudioTracks();
     if (audioTracks.length === 0) throw new Error('媒体没有可采集的音轨');
     const audioOnly = new MediaStream(audioTracks);
     const mime = pickRecorderMime();
-    const recorder = mime ? new MediaRecorder(audioOnly, { mimeType: mime }) : new MediaRecorder(audioOnly);
+    recorder = mime ? new MediaRecorder(audioOnly, { mimeType: mime }) : new MediaRecorder(audioOnly);
     const chunks: Blob[] = [];
     recorder.ondataavailable = (ev) => {
       if (ev.data && ev.data.size > 0) chunks.push(ev.data);
     };
-    const stopped = new Promise<void>((resolve, reject) => {
-      recorder.onstop = () => resolve();
-      recorder.onerror = () => reject(new Error('MediaRecorder 失败'));
-    });
+    const stopped = new Promise<void>(resolve => { recorder!.onstop = () => resolve(); });
+    recorder.onerror = () => cancel(new Error('MediaRecorder 失败'));
     recorder.start(250);
-    if (media.paused) {
-      try {
-        await media.play();
-      } catch {
-        /* user gesture may be required; keep recording silence */
-      }
+    if (media.paused && !restarting) {
+      await Promise.race([media.play(), interrupted]);
     }
-    try {
-      await delay(Math.max(200, duration * 1000), signal);
-    } catch (e) {
-      stopTracks(recorder);
-      await stopped.catch(() => undefined);
-      throw e;
+    const elapsed = new Promise<void>(resolve => { timer = setTimeout(resolve, duration * 1000); });
+    await Promise.race([elapsed, stopped, interrupted]);
+    if (signal?.aborted) throw abortError();
+    if (recorder.state !== 'inactive') {
+      // Force a final dataavailable turn before stop on Chromium's headless
+      // MediaRecorder, where a short captured audio-only stream can otherwise
+      // deliver only the stop event.
+      recorder.requestData();
+      recorder.stop();
     }
-    if (recorder.state !== 'inactive') recorder.stop();
-    await stopped;
-    audioTracks.forEach((t) => t.stop());
+    await Promise.race([stopped, interrupted]);
     const blob = new Blob(chunks, { type: recorder.mimeType || mime || 'audio/webm' });
+    if (!blob.size) throw new Error('未录到音频，请确认播放器正在播放并重试');
     const bytes = new Uint8Array(await blob.arrayBuffer());
+    if (signal?.aborted) throw abortError();
     return { mime: blob.type || 'audio/webm', bytes, start, duration };
-  } catch (e) {
-    stopTracks();
-    throw e;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+    release();
   }
 }
 

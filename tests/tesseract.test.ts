@@ -76,25 +76,52 @@ describe('TessWorkerPool (M-58)', () => {
   });
 
   it('aborts an in-flight recognize and does not return its text', async () => {
+    let created = 0;
+    const terminated: number[] = [];
     let release!: () => void;
     let started!: () => void;
     const startedAt = new Promise<void>((resolve) => {
       started = resolve;
     });
-    const pool = new TessWorkerPool(async () => ({
+    const pool = new TessWorkerPool(async () => {
+      const id = ++created;
+      return {
       recognize: () => {
+        if (id !== 1) return Promise.resolve({ data: { text: 'NEW' } });
         started();
-        return new Promise((resolve) => {
+        return new Promise<{ data: { text: string; lines: [] } }>((resolve) => {
           release = () => resolve({ data: { text: 'LATE', lines: [] } });
         });
       },
-      terminate: async () => {},
-    }));
+      terminate: async () => { terminated.push(id); },
+    }; });
     const ac = new AbortController();
     const pending = pool.recognize('eng', 'data:image/png;base64,AA', ac.signal);
     await startedAt;
     ac.abort();
     await expect(pending).rejects.toMatchObject({ kind: 'aborted' });
+    expect(terminated).toEqual([1]);
+    const next = () => pool.recognize('eng', 'data:image/png;base64,AA', new AbortController().signal);
+    expect((await next()).text).toBe('NEW');
     release();
+    expect((await next()).text).toBe('NEW');
+    expect(created).toBe(2);
+    await pool.drop();
+    expect(terminated).toEqual([1,2]);
+  });
+
+  it('requests v7 blocks and preserves paragraph/line order while ignoring invalid boxes', async () => {
+    const bbox = { x0: 13, y0: 40, x1: 70, y1: 58 };
+    const pool = new TessWorkerPool(async () => ({
+      recognize: async (...args: unknown[]) => {
+        expect(args[2]).toMatchObject({ blocks: true, text: true });
+        return {data:{text:'A\nB',blocks:[{paragraphs:[
+          {lines:[{text:'A ',bbox}]},{lines:[{text:' B',bbox:{...bbox,x1:10}}]},
+        ]}]}};
+      },
+      terminate: async () => {},
+    }));
+    expect((await pool.recognize('eng','test',new AbortController().signal)).lines)
+      .toEqual([{text:'A',bbox},{text:'B'}]);
   });
 });

@@ -17,7 +17,15 @@ describe('protocolVersionOk (M-67)', () => {
   });
 
   it('accepts current PROTOCOL_VERSION', () => {
+    expect(PROTOCOL_VERSION).toBe(6);
     expect(protocolVersionOk({ type: 'translate', v: PROTOCOL_VERSION })).toBe(true);
+  });
+
+  it.each(['translate', 'wt:restore'])('accepts 4.1 on %s and rejects malformed versions', type => {
+    expect(protocolVersionOk({ type, v: 5 })).toBe(true);
+    for (const v of [2, '5', '6', null, false, [], {}, 5.5, NaN, 7]) {
+      expect(protocolVersionOk({ type, v })).toBe(false);
+    }
   });
 
   it('rejects a different numeric v', () => {

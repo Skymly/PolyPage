@@ -29,11 +29,22 @@ describe('mergeMemoryCues (M-50)', () => {
 });
 
 describe('SubtitleManager ASR pin (M-50)', () => {
+  it('remembers a native audio control press even when the control consumes click', () => {
+    document.body.innerHTML = '<video></video><audio controls></audio>';
+    const target = document.querySelector('audio')!;
+    const manager = new SubtitleManager();
+    manager.wireInteraction();
+    try {
+      target.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      expect(manager.pickCaptionlessMedia()).toBe(target);
+    } finally { manager.restoreAll(); }
+  });
   it('applies partials to the pinned media, not the hovered one', () => {
     document.body.innerHTML = '<video id="a"></video><video id="b"></video>';
     const a = document.getElementById('a') as HTMLVideoElement;
     const b = document.getElementById('b') as HTMLVideoElement;
     const manager = new SubtitleManager();
+    manager.wireInteraction();
     manager.pinAsrTarget(b);
     a.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
     expect(manager.pickCaptionlessMedia()).toBe(a);
@@ -41,6 +52,38 @@ describe('SubtitleManager ASR pin (M-50)', () => {
     manager.applyAsrPartial([{ startTime: 0, endTime: 2, text: 'hi' }]);
     expect(manager.memoryCueCount(b)).toBe(1);
     expect(manager.memoryCueCount(a)).toBe(0);
+    manager.restoreAll();
+  });
+
+  it('does not guess between multiple unselected captionless media', () => {
+    document.body.innerHTML = '<video id="a"></video><video id="b"></video>';
+    const manager = new SubtitleManager();
+    expect(manager.pickCaptionlessMedia()).toBeNull();
+  });
+
+  it('keeps a captionless target eligible when another video owns subtitle tracks', () => {
+    document.body.innerHTML = '<video id="captioned"></video><video id="target"></video>';
+    const captioned = document.getElementById('captioned') as HTMLVideoElement;
+    const target = document.getElementById('target') as HTMLVideoElement;
+    const track = Object.assign(new EventTarget(), {
+      mode: 'showing' as TextTrackMode,
+      kind: 'subtitles',
+      cues: [],
+    });
+    Object.defineProperty(captioned, 'textTracks', {
+      configurable: true,
+      value: Object.assign(new EventTarget(), { 0: track, length: 1 }),
+    });
+    const manager = new SubtitleManager();
+    manager.wireInteraction();
+    expect(manager.pickCaptionlessMedia()).toBeNull();
+    captioned.click();
+    expect(manager.pickCaptionlessMedia()).toBeNull();
+    target.click();
+    captioned.dispatchEvent(new MouseEvent('mouseenter'));
+    expect(manager.subtitleVideoCount()).toBe(1);
+    expect(manager.pickCaptionlessMedia()).toBe(target);
+    manager.restoreAll();
   });
 
   it('does not let a late partial wipe a translated memory cue', () => {
@@ -54,6 +97,7 @@ describe('SubtitleManager ASR pin (M-50)', () => {
     ]);
     manager.applyAsrPartial([{ startTime: 0, endTime: 2, text: 'Hello' }]);
     expect(manager.memoryCuesOf(video)[0]?.translation).toBe('你好');
+    manager.restoreAll();
   });
 });
 

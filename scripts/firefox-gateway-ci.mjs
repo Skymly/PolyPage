@@ -22,6 +22,7 @@ const translation = 'Firefox gateway CI fixture translation.';
 const env = {
   ...process.env,
   POLYPAGE_GATEWAY_CONFIG: configPath,
+  POLYPAGE_GATEWAY_LOG_DIR: path.join(dir, 'logs'),
   MOZ_HEADLESS: '1',
   FX_CHECK_TIMEOUT_MS: '120000',
   FX_GATEWAY_HOST_NAME: hostName,

@@ -3,6 +3,8 @@
  * failure retry.
  */
 import { describe, expect, it } from 'vitest';
+import { defaultSettings } from '../src/shared/constants';
+import { applyFullSettingsSave, settingsWithOcrPack } from '../src/storage/settings';
 import {
   MemoryOcrPackStore,
   OCR_PACK_CATALOG,
@@ -43,6 +45,54 @@ function stubCatalog(id: string, sha256: string, bytes = 16) {
 }
 
 describe('OcrPackManager', () => {
+  it('rejects both obsolete metadata and damaged data before the first worker is started', async () => {
+    const good=bytesOf('good');
+    const digest=await sha256Hex(good);
+    const store=new MemoryOcrPackStore();
+    const manager=new OcrPackManager(store,async()=>good,stubCatalog('jpn',digest));
+    for(const [data,sha256] of [[good,'old'],[bytesOf('oops'),digest]] as const) {
+      await store.put({id:'jpn',sha256,data,ts:0,bytes:4});
+      for(let i=0;i<2;i++){
+        const resolved=await manager.prepare(['eng','jpn'],['jpn']);
+        expect(resolved).toEqual({langs:['eng','chi_sim'],missing:['jpn']});
+        expect((await manager.status()).find(p=>p.id==='jpn')?.status).toBe('absent');
+        expect(await store.listIds()).toEqual([]);
+      }
+    }
+  });
+
+  it('publishes two concurrent additions, rolls back failed writes and prevents stale re-enable',async()=>{
+    const data=bytesOf('valid');
+    const digest=await sha256Hex(data);
+    const store=new MemoryOcrPackStore();
+    const catalog=['jpn','fra','kor'].flatMap(id=>stubCatalog(id,digest));
+    let current=defaultSettings(), fail=false;
+    const manager=new OcrPackManager(store,async()=>data,catalog,async(id,on)=>{
+      const next=settingsWithOcrPack(current,id,on);
+      await Promise.resolve();
+      if(fail) throw Error('settings failed');
+      current=next;
+    });
+    async function check(ids:string[]){
+      const reopened=new OcrPackManager(store,async()=>data,catalog);
+      expect((await store.listIds()).sort()).toEqual(ids);
+      expect((await reopened.status()).filter(s=>!s.bundled && s.status==='ready').map(s=>s.id).sort()).toEqual(ids);
+      expect([...current.ocrPacks.extraLangs].sort()).toEqual(ids);
+      expect(current.imageTranslate.tessLangs.filter(l=>!['eng','chi_sim'].includes(l)).sort()).toEqual(ids);
+    }
+    await Promise.all([manager.download('jpn'),manager.download('fra')]);
+    await check(['fra','jpn']);
+    fail=true;
+    await expect(manager.download('kor')).rejects.toThrow('settings failed');
+    await expect(manager.remove('jpn')).rejects.toThrow('settings failed');
+    await check(['fra','jpn']);
+    fail=false;
+    await manager.download('kor');
+    const draft=structuredClone(current);
+    await manager.remove('jpn');
+    current=applyFullSettingsSave(draft,current,'merge-packs');
+    await check(['fra','kor']);
+  });
   it('downloads a stub pack when the hash matches and keeps it ready', async () => {
     const payload = bytesOf('stub-jpn-traineddata');
     const digest = await sha256Hex(payload);

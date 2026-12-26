@@ -1,3 +1,4 @@
+import { hostBlacklisted, hostnameFromUrl } from '../shared/siteRules';
 import { getSettings } from './settingsState';
 
 export function looksLikePdfUrl(url: string): boolean {
@@ -17,6 +18,9 @@ export const pdfProgressByTab = new Map<number, { url: string; done: number; tot
 
 export async function handlePdfOpen(url: string): Promise<{ ok: boolean; tabId?: number; error?: string }> {
   const settings = await getSettings();
+  if (hostBlacklisted(hostnameFromUrl(url), settings.blacklist)) {
+    return { ok: false, error: '当前网站已列入黑名单，PDF 阅读器已停用' };
+  }
   if (!settings.pdfViewer.enabled) {
     return { ok: false, error: 'PDF 双语阅读器已在设置中关闭' };
   }
@@ -39,6 +43,7 @@ async function maybeAutoOpenPdf(details: { tabId: number; frameId: number; url: 
   if (details.url.startsWith('chrome-extension://')) return;
   try {
     const settings = await getSettings();
+    if (hostBlacklisted(hostnameFromUrl(details.url), settings.blacklist)) return;
     if (!settings.pdfViewer.enabled || !settings.pdfViewer.autoOpen) return;
     const granted = await chrome.permissions.contains({ permissions: ['webNavigation'] });
     if (!granted) return;

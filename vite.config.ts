@@ -1,4 +1,8 @@
-import { defineConfig } from 'vite';
+import { availableParallelism } from 'node:os';
+import { configDefaults, defineConfig } from 'vitest/config';
+
+const vendorSync = 'tests/vendor-pin.test.ts';
+const packageBuild = 'tests/build-output.test.mjs';
 
 /**
  * Vite config consumed by Vitest (`npm test`). Production bundles are built
@@ -10,4 +14,18 @@ export default defineConfig({
   // if anyone runs `vite build` by hand. The real page builds pass this in
   // build.mjs.
   base: './',
+  test: {
+    maxWorkers: Math.min(4, availableParallelism()),
+    // These suites copy the vendor tree and launch sync/build subprocesses.
+    // Run each alone before the DOM tests import the extension entry points.
+    projects: [
+      { test: { name: 'sync', include: [vendorSync], sequence: { groupOrder: 0 } } },
+      { test: { name: 'build', include: [packageBuild], sequence: { groupOrder: 1 } } },
+      { test: {
+        name: 'main',
+        exclude: [...configDefaults.exclude, vendorSync, packageBuild],
+        sequence: { groupOrder: 2 },
+      } },
+    ],
+  },
 });

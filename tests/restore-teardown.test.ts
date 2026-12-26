@@ -31,4 +31,18 @@ describe('restorePage (M-85)', () => {
     expect(asrRequestId).toBe('req-1');
     expect(order).toEqual(['asr', 'translator', 'subtitles', 'overlay', 'observer', 'report']);
   });
+
+  it('invalidates image OCR before removing its overlay', () => {
+    const order: string[] = [];
+    restorePage({
+      abortAsr: () => null,
+      cancelImage: () => order.push('image'),
+      restoreTranslator: () => order.push('translator'),
+      restoreSubtitles: () => order.push('subtitles'),
+      removeOverlay: () => order.push('overlay'),
+      stopObserver: () => order.push('observer'),
+      scheduleReport: () => order.push('report'),
+    });
+    expect(order).toEqual(['image', 'translator', 'subtitles', 'overlay', 'observer', 'report']);
+  });
 });

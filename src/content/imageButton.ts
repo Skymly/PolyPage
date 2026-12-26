@@ -18,6 +18,7 @@ import { applyImageOverlay, removeImageOverlay } from '../ocr/overlay';
 export interface ImageButtonConfig {
   enabled: boolean;
   trigger: ImageTranslateTrigger;
+  route?: string;
   visionSupported: boolean;
   /** 4.0: OCR can run (vision provider or tesseract-wasm). */
   ocrAvailable: boolean;
@@ -30,8 +31,14 @@ export interface ImageButtonConfig {
 export class ImageTranslateController {
   private button: HTMLElement | null = null;
   private buttonImg: HTMLImageElement | null = null;
+  private contextImage: HTMLImageElement | null = null;
   private panel = new OcrResultPanel();
   private currentRequestId: string | null = null;
+  private initialized = false;
+  private onContextMenu = (e: MouseEvent): void => {
+    const target = e.composedPath()[0];
+    this.contextImage = e.isTrusted && target instanceof HTMLImageElement ? target : null;
+  };
   private config: ImageButtonConfig = {
     enabled: true,
     trigger: 'both',
@@ -43,8 +50,10 @@ export class ImageTranslateController {
 
   configure(config: ImageButtonConfig): void {
     this.config = config;
+    if (!config.enabled) this.restore();
     if (!this.hoverAllowed()) this.hideButton();
-    if (!config.overlayEnabled) removeImageOverlay();
+    else if (this.buttonImg) this.showButton(this.buttonImg);
+    if (!config.enabled || !config.overlayEnabled) removeImageOverlay();
   }
 
   private hoverAllowed(): boolean {
@@ -55,8 +64,24 @@ export class ImageTranslateController {
   }
 
   init(): void {
+    if (this.initialized) return;
+    this.initialized = true;
     document.addEventListener('mouseover', this.onMouseOver, true);
     document.addEventListener('mouseout', this.onMouseOut, true);
+    document.addEventListener('contextmenu', this.onContextMenu, true);
+  }
+
+  destroy(): void {
+    if (!this.initialized) return;
+    this.initialized = false;
+    document.removeEventListener('mouseover', this.onMouseOver, true);
+    document.removeEventListener('mouseout', this.onMouseOut, true);
+    document.removeEventListener('contextmenu', this.onContextMenu, true);
+    this.cancelCurrent();
+    this.contextImage = null;
+    this.hideButton();
+    this.panel.hide();
+    removeImageOverlay();
   }
 
   private onMouseOver = (e: MouseEvent): void => {
@@ -86,10 +111,10 @@ export class ImageTranslateController {
     this.hideButton();
     const btn = document.createElement('button');
     btn.className = 'wt-img-btn';
-    btn.textContent = '译图';
+    btn.textContent = this.config.ocrAvailable && this.config.route ? `译图 · ${this.config.route}` : '译图';
     const reason = this.config.disabledReason;
     btn.title = this.config.ocrAvailable
-      ? '翻译图片文字 (PolyPage)'
+      ? btn.textContent
       : reason ?? '当前翻译服务不支持视觉翻译';
     btn.style.cssText = [
       'position:fixed',
@@ -109,14 +134,15 @@ export class ImageTranslateController {
       btn.style.cursor = 'not-allowed';
     }
     const rect = img.getBoundingClientRect();
-    btn.style.left = `${Math.max(4, Math.round(rect.right - 52))}px`;
+    btn.style.maxWidth = `${Math.max(110, Math.min(rect.width, window.innerWidth) - 12)}px`;
+    btn.style.right = `${Math.max(4, Math.round(window.innerWidth - rect.right + 6))}px`;
     btn.style.top = `${Math.max(4, Math.round(rect.top + 6))}px`;
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       e.preventDefault();
       if (!isTrustedGesture(e)) return;
       if (!this.config.ocrAvailable) return;
-      this.translateImage(img.src, img, true);
+      this.translateImage(img.currentSrc || img.src, img, true);
     });
     document.documentElement.appendChild(btn);
     this.button = btn;
@@ -133,9 +159,28 @@ export class ImageTranslateController {
     this.buttonImg = null;
   }
 
+  private imageResource(img: HTMLImageElement): string {
+    return img.currentSrc || img.src;
+  }
+
+  private uniqueImageForResource(url: string): HTMLImageElement | undefined {
+    const matches = Array.from(document.querySelectorAll<HTMLImageElement>('img')).filter((img) =>
+      this.imageResource(img) === url,
+    );
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
   /** Entry for both hover button and background context-menu command. */
   translateImage(url: string, near?: Element, userGesture = false): void {
-    if (!this.config.enabled) return;
+    if (!this.config.enabled || (!near && this.config.trigger === 'hoverButton')) return;
+    const contextImage = this.contextImage;
+    if (!near && contextImage?.isConnected && this.imageResource(contextImage) === url) near = contextImage;
+    if (!near) near = this.uniqueImageForResource(url);
+    this.contextImage = null;
+    const target = near instanceof HTMLImageElement ? near : undefined;
+    const requestUrl = target ? this.imageResource(target) : url;
+    this.cancelCurrent();
+    if (target) removeImageOverlay(target);
     if (!this.config.ocrAvailable) {
       this.panel.setCallbacks({ onCancel: () => undefined, onClose: () => undefined });
       this.panel.showLoading(near);
@@ -144,41 +189,72 @@ export class ImageTranslateController {
     }
     const requestId = `ocr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     this.currentRequestId = requestId;
+    const accept = (): boolean => {
+      if (this.currentRequestId !== requestId) return false;
+      this.currentRequestId = null;
+      if (target && (!target.isConnected || this.imageResource(target) !== requestUrl)) {
+        removeImageOverlay(target);
+        this.panel.hide();
+        return false;
+      }
+      return true;
+    };
+    const close = () => {
+      this.cancelCurrent();
+      if (target) removeImageOverlay(target);
+    };
     this.panel.setCallbacks({
       onCancel: () => {
-        void sendRuntime({ type: 'ocr-cancel', requestId }).catch(() => undefined);
+        close();
         this.panel.hide();
       },
-      onClose: () => {
-        void sendRuntime({ type: 'ocr-cancel', requestId }).catch(() => undefined);
-      },
+      onClose: close,
+      onRetry: () => this.translateImage(target ? this.imageResource(target) : requestUrl, target ?? near, userGesture),
     });
     this.panel.showLoading(near);
     void sendRuntime({
       type: 'ocr-request',
       requestId,
-      url,
+      url: requestUrl,
       userGesture,
-      ...(near instanceof HTMLImageElement
-        ? { naturalWidth: near.naturalWidth, naturalHeight: near.naturalHeight }
+      ...(target
+        ? { naturalWidth: target.naturalWidth, naturalHeight: target.naturalHeight }
         : {}),
     })
       .then((res) => {
-        if (this.currentRequestId !== requestId) return;
+        if (!accept()) return;
         if (res?.ok) {
-          this.panel.showSegments(res.segments);
-          if (this.config.overlayEnabled && near instanceof HTMLImageElement) {
-            applyImageOverlay(near, res.segments);
+          this.panel.showSegments(
+            res.segments,
+            res.recognitionOnly,
+            res.translationStatus,
+            res.translationError,
+          );
+          if (this.config.overlayEnabled && target) {
+            applyImageOverlay(target, res.segments);
           } else {
-            removeImageOverlay(near instanceof HTMLImageElement ? near : undefined);
+            if (target) removeImageOverlay(target);
           }
         } else {
           this.panel.showError(res?.error ?? '未知错误');
         }
       })
       .catch((e: unknown) => {
-        if (this.currentRequestId !== requestId) return;
+        if (!accept()) return;
         this.panel.showError(e instanceof Error ? e.message : String(e));
       });
+  }
+
+  /** Invalidate an image request during page restore or teardown. */
+  restore(): void {
+    this.cancelCurrent();
+    this.contextImage = null;
+    this.panel.hide();
+  }
+
+  private cancelCurrent(): void {
+    const requestId = this.currentRequestId;
+    this.currentRequestId = null;
+    if (requestId) void sendRuntime({ type: 'ocr-cancel', requestId }).catch(() => undefined);
   }
 }

@@ -4,6 +4,7 @@ import {
   shouldDropInflightAfterAttempt,
   settleInflightAfterAttempt,
   tabIdForTranslate,
+  translationIdentity,
 } from '../src/background/recoverInflight';
 
 describe('shouldDropInflightAfterAttempt (M-03)', () => {
@@ -22,11 +23,18 @@ describe('shouldDropInflightAfterAttempt (M-03)', () => {
 });
 
 describe('tabIdForTranslate (M-03)', () => {
-  it('prefers the explicit tabId from the translate message', () => {
+  it('prefers the trusted sender tab and falls back to explicit viewer tabId', () => {
     expect(tabIdForTranslate(42, undefined)).toBe(42);
-    expect(tabIdForTranslate(42, 7)).toBe(42);
+    expect(tabIdForTranslate(42, 7)).toBe(7);
     expect(tabIdForTranslate(undefined, 7)).toBe(7);
     expect(tabIdForTranslate(undefined, undefined)).toBeUndefined();
+  });
+});
+
+describe('translationIdentity', () => {
+  it('keeps sender frame identity and gives sender tab precedence', () => {
+    expect(translationIdentity(42, 7, 3)).toEqual({ tabId: 7, frameId: 3 });
+    expect(translationIdentity(42, undefined, 0)).toEqual({ tabId: 42, frameId: 0 });
   });
 });
 

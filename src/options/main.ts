@@ -16,6 +16,7 @@ import {
   defaultProvider,
 } from '../shared/constants';
 import { formatPackMegabytes } from '../ocr/packs';
+import { parseThinkingLevel } from '../shared/modelThinking';
 import { supportsProviderModelList, type PdfLayoutPreset } from '../shared/types';
 import { disableOrRemoveSiteRule, normalizeSiteRule } from '../shared/siteRules';
 import type {
@@ -28,13 +29,20 @@ import type {
   Settings,
   SiteRule,
 } from '../shared/types';
-import { PROVIDER_PRESETS, findPreset, presetToProvider } from '../providers/presets';
+import {
+  PROVIDER_PRESETS,
+  findPreset,
+  presetToProvider,
+  providerModelMigrationHint,
+} from '../providers/presets';
 import { normalizeSettings, redactSettings, validateImportedSettings } from '../storage/settings';
 import { ensureSelectOption } from './providerTypeSelect';
 import { setupOpenCodeGoQuota } from './opencodeGoQuotaDom';
 import { setupProviderModelEditor } from './providerModelEditor';
 import { feedbackToCsv, feedbackToJson } from '../storage/feedback';
 import { hostnameOfUrl, minimaxHostHint } from '../shared/sanitize';
+import { GET_BODY_AUTH_ERROR, invalidGetAuth } from '../shared/providerValidation';
+import { INVALID_NATIVE_HOST, invalidNativeHost } from '../shared/nativeHostName';
 import { renderErrorLogEntry, renderFeedbackLogHead } from './logDom';
 import { renderShortcutRow } from './shortcutDom';
 
@@ -45,6 +53,7 @@ const $ = <T extends HTMLElement>(id: string): T => {
 };
 
 let draft: Settings | null = null;
+let loadedSettings: Settings | null = null;
 let selectedId: string | null = null;
 let savedActiveProviderId: string | null = null;
 let settingsSaving = false;
@@ -73,6 +82,21 @@ function clearDirty(): void {
   $<HTMLElement>('save-hint').textContent = '';
 }
 
+function cloneSettings(settings: Settings): Settings {
+  return JSON.parse(JSON.stringify(settings)) as Settings;
+}
+
+function blockSettingsEditing(message: string): void {
+  for (const id of ['save', 'save-provider', 'import']) {
+    $<HTMLButtonElement>(id).disabled = true;
+  }
+  $<HTMLElement>('save-hint').textContent = message;
+  const retry = $<HTMLButtonElement>('retry-load');
+  retry.classList.remove('hidden');
+  retry.onclick = () => window.location.reload();
+  toast(message, true);
+}
+
 function num(value: string, fallback: number): number {
   const n = Number(value);
   return Number.isFinite(n) ? n : fallback;
@@ -98,6 +122,7 @@ function renderGeneral(): void {
   $<HTMLInputElement>('selection-speak').checked = draft.selectionSpeak;
   $<HTMLInputElement>('default-source').value = draft.defaultSourceLanguage;
   $<HTMLInputElement>('default-target').value = draft.defaultTargetLanguage;
+  $<HTMLInputElement>('draft-target').value = draft.draftTargetLanguage;
   $<HTMLInputElement>('min-text-length').value = String(draft.minTextLength);
   $<HTMLInputElement>('inline-budget').value = String(draft.inlineBudget);
   $<HTMLInputElement>('viewport-budget').value = String(draft.viewportBudget);
@@ -119,6 +144,7 @@ function collectGeneral(): void {
   draft.selectionSpeak = $<HTMLInputElement>('selection-speak').checked;
   draft.defaultSourceLanguage = $<HTMLInputElement>('default-source').value.trim() || 'auto';
   draft.defaultTargetLanguage = $<HTMLInputElement>('default-target').value.trim() || '简体中文';
+  draft.draftTargetLanguage = $<HTMLInputElement>('draft-target').value.trim() || '英语';
   draft.minTextLength = Math.round(num($<HTMLInputElement>('min-text-length').value, draft.minTextLength));
   draft.inlineBudget = Math.round(num($<HTMLInputElement>('inline-budget').value, draft.inlineBudget));
   draft.viewportBudget = Math.round(num($<HTMLInputElement>('viewport-budget').value, draft.viewportBudget));
@@ -344,6 +370,8 @@ async function refreshStats(): Promise<void> {
 
 function renderProviderList(): void {
   if (!draft) return;
+  const active = draft.providers.find((provider) => provider.id === draft!.activeProviderId);
+  if (active) $('glossary-service').textContent = active.name + '（本页配置）' + glossaryUsage(active);
   const list = $<HTMLDivElement>('provider-list');
   list.textContent = '';
   for (const provider of draft.providers) {
@@ -541,6 +569,8 @@ function renderEditor(): void {
   $<HTMLInputElement>('f-baseurl').value = provider.baseUrl;
   $<HTMLInputElement>('f-apikey').value = provider.apiKey;
   $<HTMLInputElement>('f-model').value = provider.model;
+  $<HTMLInputElement>('f-transcription-model').value =
+    provider.transcriptionModel ?? 'whisper-1';
   $<HTMLInputElement>('f-source').value = provider.sourceLanguage;
   $<HTMLInputElement>('f-target').value = provider.targetLanguage;
   $<HTMLInputElement>('f-timeout').value = String(provider.timeoutMs);
@@ -570,6 +600,7 @@ function renderEditor(): void {
   $<HTMLInputElement>('f-region').value = provider.region ?? '';
   $<HTMLInputElement>('f-hostname').value = provider.hostName ?? DEFAULT_NATIVE_HOST_NAME;
   $<HTMLInputElement>('f-backend').value = provider.backend ?? '';
+  refreshModelMigrationHint(provider);
 
   // Fallback provider select (native-host only).
   const fallback = $<HTMLSelectElement>('f-fallback');
@@ -608,6 +639,22 @@ function refreshEndpointHints(): void {
   $('ollama-origin-hint').hidden = !host ||
     !['localhost', '127.0.0.1', '0.0.0.0', '[::1]'].includes(host) ||
     new URL(baseUrl.trim()).port !== '11434';
+  refreshModelMigrationHint();
+}
+
+function refreshModelMigrationHint(provider = selectedProvider()): void {
+  const hintEl = $('provider-model-migration-hint');
+  if (!provider) {
+    hintEl.hidden = true;
+    hintEl.textContent = '';
+    return;
+  }
+  const hint = providerModelMigrationHint({
+    ...provider,
+    model: $<HTMLInputElement>('f-model').value.trim(),
+  });
+  hintEl.hidden = !hint;
+  hintEl.textContent = hint ?? '';
 }
 
 function applyTypeVisibility(type: ProviderType): void {
@@ -620,8 +667,9 @@ function applyTypeVisibility(type: ProviderType): void {
     $<HTMLElement>(id).classList.toggle('hidden', !isLLM);
   }
   $<HTMLElement>('field-baseurl').classList.toggle('hidden', isNative);
+  $<HTMLElement>('field-transcription-model').classList.toggle('hidden', !isOpenAI);
   $<HTMLInputElement>('f-baseurl').readOnly = isOpenCodeGo;
-  $<HTMLElement>('field-headers').classList.toggle('hidden', isOpenCodeGo);
+  $<HTMLElement>('field-headers').classList.toggle('hidden', isOpenCodeGo || isNative);
   $<HTMLElement>('field-apikey').classList.toggle('hidden', isNative);
   $<HTMLElement>('field-model').classList.toggle('hidden', isHttpApi || isNative);
   $<HTMLElement>('custom-http-fields').classList.toggle('hidden', type !== 'custom-http');
@@ -644,6 +692,10 @@ function collectEditor(): boolean {
   provider.baseUrl = $<HTMLInputElement>('f-baseurl').value.trim();
   provider.apiKey = $<HTMLInputElement>('f-apikey').value.trim();
   provider.model = $<HTMLInputElement>('f-model').value.trim();
+  provider.transcriptionModel = $<HTMLInputElement>('f-transcription-model').value.trim();
+  const thinkingLevel = parseThinkingLevel($<HTMLSelectElement>('f-thinking-level').value);
+  if (thinkingLevel && supportsProviderModelList(provider.type)) provider.thinkingLevel = thinkingLevel;
+  else delete provider.thinkingLevel;
   provider.sourceLanguage = $<HTMLInputElement>('f-source').value.trim();
   provider.targetLanguage = $<HTMLInputElement>('f-target').value.trim();
   provider.timeoutMs = num($<HTMLInputElement>('f-timeout').value, provider.timeoutMs);
@@ -666,7 +718,7 @@ function collectEditor(): boolean {
 
   const headersError = $<HTMLDivElement>('headers-error');
   const headersRaw = $<HTMLTextAreaElement>('f-headers').value.trim();
-  if (provider.type === 'opencode-go' || headersRaw === '') {
+  if (provider.type === 'opencode-go' || provider.type === 'native-host' || headersRaw === '') {
     provider.headers = {};
     headersError.classList.add('hidden');
   } else {
@@ -702,6 +754,16 @@ function collectEditor(): boolean {
   provider.backend = $<HTMLInputElement>('f-backend').value.trim();
   provider.fallbackProviderId = $<HTMLSelectElement>('f-fallback').value;
 
+  if (invalidNativeHost(provider)) {
+    toast(INVALID_NATIVE_HOST, true);
+    $('f-hostname').focus();
+    return false;
+  }
+  if (invalidGetAuth(provider)) {
+    toast(GET_BODY_AUTH_ERROR, true);
+    $('f-key-placement').focus();
+    return false;
+  }
   applyTypeVisibility(provider.type);
   return true;
 }
@@ -711,18 +773,31 @@ function changeProviderType(): void {
   if (!provider) return;
   const previousType = provider.type;
   const previousUrl = $<HTMLInputElement>('f-baseurl').value.trim();
+  const type = $<HTMLSelectElement>('f-type');
+  if (type.value === 'native-host' && previousType !== 'native-host' &&
+      (previousUrl || $<HTMLInputElement>('f-apikey').value || $<HTMLTextAreaElement>('f-headers').value) &&
+      !window.confirm('切换到本机网关会从草稿中移除直连地址、API Key 和自定义请求头。保存后才会替换原配置。继续吗？')) {
+    type.value = previousType;
+    return;
+  }
   if (!collectEditor()) {
     provider.type = previousType;
     $<HTMLSelectElement>('f-type').value = previousType;
     return;
   }
-  if (provider.type === 'opencode-go' && previousType !== 'opencode-go') {
+  if (provider.type === 'native-host') {
+    provider.baseUrl = '';
+    provider.apiKey = '';
+    provider.headers = {};
+    delete provider.bodyTemplate;
+  } else if (provider.type === 'opencode-go' && previousType !== 'opencode-go') {
     const existingGoEndpoint = previousType === 'openai-compatible' &&
       /^https:\/\/opencode\.ai\/(?:inference|zen)\/go(?:\/(?:openai\/)?v1)?\/?$/.test(previousUrl);
     provider.baseUrl = DEFAULT_BASE_URLS['opencode-go'];
     if (!existingGoEndpoint) {
       provider.apiKey = '';
       provider.model = OPENCODE_GO_DEFAULT_MODEL;
+      delete provider.thinkingLevel;
     }
     if (!provider.model) provider.model = OPENCODE_GO_DEFAULT_MODEL;
     if (provider.name === defaultProvider().name || provider.name === 'OpenAI-compatible') provider.name = 'OpenCode Go';
@@ -730,6 +805,7 @@ function changeProviderType(): void {
     provider.baseUrl = DEFAULT_BASE_URLS[provider.type] ?? '';
     provider.apiKey = '';
     provider.model = provider.type === 'openai-compatible' ? defaultProvider().model : '';
+    delete provider.thinkingLevel;
   }
   renderProviderList();
   renderEditor();
@@ -813,6 +889,25 @@ function bumpGlossaryVersion(): void {
   renderGlossary();
 }
 
+function glossaryUsage(provider: ProviderConfig): string {
+  switch (provider.type) {
+    case 'openai-compatible':
+    case 'opencode-go':
+      return '会将文档标题、章节和本批原文命中的术语交给模型。标题和章节各最多 96 字，术语最多 12 条、共 1024 个字符。';
+    case 'deepl':
+      return '会将标题、章节和命中术语作为 context 参数提供给 DeepL，具体用词由 DeepL 决定。';
+    case 'custom-http':
+      if (provider.method === 'GET') return '使用 GET 请求，仅发送原文和语言；术语表未启用。';
+      return /\{\{\s*glossary\s*\}\}/.test(provider.bodyTemplate ?? '')
+        ? '会通过 Body 模板的 {{glossary}} 发送命中术语，译名由接口处理。'
+        : '的 Body 模板未引用术语。在接口支持的字段中加入 {{glossary}} 即可传入命中术语。';
+    case 'native-host':
+      return '将标题、章节和命中术语交给本地网关。更新网关后，Ollama 会将它们用于提示词，HTTP 后端按网关 Body 模板取用。';
+    default:
+      return '的当前适配器仅发送原文和语言。要应用术语，可在服务设置中选用 OpenAI 兼容接口、OpenCode Go 或支持上下文的接口。';
+  }
+}
+
 function renderGlossary(): void {
   if (!draft) return;
   const list = $<HTMLDivElement>('glossary-list');
@@ -820,7 +915,7 @@ function renderGlossary(): void {
   if (draft.glossary.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'hint';
-    empty.textContent = '暂无术语。术语将以「原文 = 译文」注入 System Prompt。';
+    empty.textContent = '暂无术语。添加原词和希望使用的译名即可。';
     list.appendChild(empty);
   }
   draft.glossary.forEach((entry, index) => {
@@ -940,7 +1035,7 @@ function renderRules(): void {
     const bits: string[] = [];
     if (rule.defaultMode) bits.push(`模式:${rule.defaultMode}`);
     if (typeof rule.minTextLength === 'number') bits.push(`长度≥${rule.minTextLength}`);
-    if (rule.viewportOnly) bits.push('仅视口');
+    if (rule.viewportOnly !== undefined) bits.push(rule.viewportOnly ? '仅视口' : '整页');
     if ((rule.includeSelectors ?? []).length > 0) bits.push(`include:${rule.includeSelectors!.length}`);
     if ((rule.excludeSelectors ?? []).length > 0) bits.push(`exclude:${rule.excludeSelectors!.length}`);
     const builtin = rule.id.startsWith('builtin-') ? '（内置）' : '';
@@ -975,7 +1070,7 @@ function openRuleEditor(ruleId: string | null): void {
   $<HTMLInputElement>('r-exclude').value = (rule?.excludeSelectors ?? []).join(', ');
   $<HTMLInputElement>('r-minlen').value = rule?.minTextLength !== undefined ? String(rule.minTextLength) : '';
   $<HTMLSelectElement>('r-mode').value = rule?.defaultMode ?? '';
-  $<HTMLInputElement>('r-viewport').checked = rule?.viewportOnly === true;
+  $<HTMLSelectElement>('r-viewport').value = rule?.viewportOnly === undefined ? '' : String(rule.viewportOnly);
   $<HTMLInputElement>('r-enabled').checked = rule?.enabled !== false;
   updateRulePreview();
   $<HTMLDivElement>('rule-editor').classList.remove('hidden');
@@ -986,20 +1081,29 @@ function buildRuleFromEditor(): SiteRule | null {
     .value.split(',')
     .map((s) => s.trim())
     .filter((s) => s !== '');
-  const raw: Partial<SiteRule> = {
-    id: editingRuleId ?? `rule-${Date.now().toString(36)}`,
-    match,
-    enabled: $<HTMLInputElement>('r-enabled').checked,
-  };
+  const previous = editingRuleId ? draft?.siteRules.find((rule) => rule.id === editingRuleId) : null;
+  const raw: Partial<SiteRule> = previous
+    ? { ...previous, match, enabled: $<HTMLInputElement>('r-enabled').checked }
+    : {
+        id: `rule-${Date.now().toString(36)}`,
+        match,
+        enabled: $<HTMLInputElement>('r-enabled').checked,
+      };
   const include = $<HTMLInputElement>('r-include').value.split(',').map((s) => s.trim()).filter(Boolean);
   if (include.length > 0) raw.includeSelectors = include;
+  else delete raw.includeSelectors;
   const exclude = $<HTMLInputElement>('r-exclude').value.split(',').map((s) => s.trim()).filter(Boolean);
   if (exclude.length > 0) raw.excludeSelectors = exclude;
+  else delete raw.excludeSelectors;
   const minLen = $<HTMLInputElement>('r-minlen').value;
   if (minLen.trim() !== '') raw.minTextLength = num(minLen, 6);
+  else delete raw.minTextLength;
   const mode = $<HTMLSelectElement>('r-mode').value;
   if (mode !== '') raw.defaultMode = mode as DisplayMode;
-  if ($<HTMLInputElement>('r-viewport').checked) raw.viewportOnly = true;
+  else delete raw.defaultMode;
+  const viewport = $<HTMLSelectElement>('r-viewport').value;
+  if (viewport !== '') raw.viewportOnly = viewport === 'true';
+  else delete raw.viewportOnly;
   return normalizeSiteRule(raw, raw.id as string);
 }
 
@@ -1077,7 +1181,9 @@ async function checkHostStatus(): Promise<void> {
   statusEl.textContent = '检测中…';
   backendsEl.textContent = '';
   try {
-    const res = await sendRuntime({ type: 'host-status' });
+    const active = draft?.providers.find(p => p.id === draft?.activeProviderId);
+    const hostName = active?.type === 'native-host' ? active.hostName : undefined;
+    const res = await sendRuntime({ type: 'host-status', hostName });
     const compat = document.getElementById('compat-status');
     if (res.installed) {
       const proto = typeof res.protocol === 'number' ? ` protocol ${res.protocol}` : '';
@@ -1100,7 +1206,8 @@ async function checkHostStatus(): Promise<void> {
       statusEl.classList.add('bad');
       backendsEl.textContent =
         '安装方法：运行 native-host 发布的 PolyPage.Gateway.exe --install（无需管理员），' +
-        '开发态可用 --allow chrome-extension://<扩展ID>/ 追加允许来源。Firefox 需 allowed_extensions 含 polypage@skymly.com。';
+        '开发态的 --allow 会替换已有 Chromium 允许来源；可重复写多个 --allow 保留多个来源。' +
+        'Firefox 需 allowed_extensions 含 polypage@skymly.com。';
       if (compat) compat.textContent = res.reason ?? '本地网关未连接，将走 failover。';
     }
   } catch (e) {
@@ -1150,7 +1257,11 @@ async function renderOcrPacks(): Promise<void> {
       if (pack.status === 'ready') {
         btn.textContent = '删除';
         btn.addEventListener('click', () => {
-          void sendRuntime({ type: 'ocr-pack-remove', lang: pack.id }).then(() => void renderOcrPacks());
+          btn.disabled = true;
+          void sendRuntime({ type: 'ocr-pack-remove', lang: pack.id }).then(res => {
+            if (!res.ok) toast(res.error ?? '移除失败', true);
+            void renderOcrPacks();
+          });
         });
       } else {
         btn.textContent = pack.status === 'error' ? '重试下载' : '下载';
@@ -1207,20 +1318,32 @@ function validateProviderConnection(provider: ProviderConfig): boolean {
   return false;
 }
 
-async function persist(useSelected = false): Promise<boolean> {
-  if (!draft || settingsSaving) return false;
+function collectSettings(): Settings | null {
+  if (!draft || settingsSaving) return null;
   collectGeneral();
   collectMediaSections();
   if (!collectEditor()) {
-    toast('请修正表单中的错误', true);
-    return false;
+    if (!draft.providers.some(invalidGetAuth) && !draft.providers.some(invalidNativeHost)) {
+      toast('请修正表单中的错误', true);
+    }
+    return null;
   }
+  if (draft.providers.some(invalidGetAuth)) {
+    toast(GET_BODY_AUTH_ERROR, true);
+    return null;
+  }
+  return normalizeSettings({
+    ...draft,
+    glossary: draft.glossary.filter(g => g.source.trim() !== '' && g.target.trim() !== ''),
+  });
+}
+
+async function persist(useSelected = false): Promise<boolean> {
+  const normalized = collectSettings();
+  if (!draft || !normalized) return false;
   const provider = useSelected ? selectedProvider() : null;
   const activate = !!provider && shouldUseSelectedProvider(provider);
   if (provider && (activate || provider.enabled) && !validateProviderConnection(provider)) return false;
-  // Drop glossary rows that are still empty.
-  draft.glossary = draft.glossary.filter((g) => g.source.trim() !== '' && g.target.trim() !== '');
-  const normalized = normalizeSettings(draft);
   if (provider && activate) {
     normalized.activeProviderId = provider.id;
     const current = normalized.providers.find((item) => item.id === provider.id);
@@ -1230,12 +1353,17 @@ async function persist(useSelected = false): Promise<boolean> {
   $<HTMLButtonElement>('save').disabled = true;
   renderProviderActions();
   try {
-    const res = await sendRuntime({ type: 'save-settings', settings: normalized });
+    const res = await sendRuntime({
+      type: 'save-settings',
+      settings: normalized,
+      ...(loadedSettings ? { baseSettings: loadedSettings } : {}),
+    });
     if (!res?.ok) {
       toast(`保存失败：${res?.error ?? '未知错误'}`, true);
       return false;
     }
     draft = res.settings ? normalizeSettings(res.settings) : normalized;
+    loadedSettings = cloneSettings(draft);
   } catch (e) {
     toast(`保存失败：${e instanceof Error ? e.message : String(e)}`, true);
     return false;
@@ -1365,14 +1493,13 @@ async function refreshErrorLog(): Promise<void> {
 }
 
 function exportSettings(): void {
-  if (!draft) return;
-  collectGeneral();
-  collectEditor();
+  const snapshot = collectSettings();
+  if (!snapshot) return;
   const payload = {
     app: 'polypage-web-translator',
-    version: draft.schemaVersion,
+    version: snapshot.schemaVersion,
     exportedAt: new Date().toISOString(),
-    settings: redactSettings(draft),
+    settings: redactSettings(snapshot),
   };
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -1389,7 +1516,14 @@ async function importSettings(file: File): Promise<void> {
     const parsed: unknown = JSON.parse(text);
     const normalized = validateImportedSettings(parsed);
     if (!normalized) {
-      toast('导入失败：文件格式无效或缺少必要配置', true);
+      const entries = (parsed as Settings | null)?.providers ?? (parsed as { settings?: Settings } | null)?.settings?.providers;
+      let reason = '文件格式无效或缺少必要配置';
+      if (Array.isArray(entries) && entries.some(invalidNativeHost)) reason = INVALID_NATIVE_HOST;
+      else if (Array.isArray(entries) && entries.some(p => p && invalidGetAuth(p))) reason = GET_BODY_AUTH_ERROR;
+      toast('导入失败：' + reason, true);
+      return;
+    }
+    if (!window.confirm('导入将覆盖当前全部设置（不包含句子记忆）；导出备份中的 API Key 和请求头为空时，现有认证信息也会被清除。继续吗？')) {
       return;
     }
     const res = await sendRuntime({ type: 'save-settings', settings: normalized, replaceAll: true });
@@ -1398,6 +1532,7 @@ async function importSettings(file: File): Promise<void> {
       return;
     }
     draft = res.settings ? normalizeSettings(res.settings) : normalized;
+    loadedSettings = cloneSettings(draft);
     savedActiveProviderId = draft.activeProviderId;
     selectedId = draft.activeProviderId;
     clearDirty();
@@ -1450,12 +1585,22 @@ function renderAll(): void {
 
 async function init(): Promise<void> {
   try {
-    const { settings } = await sendRuntime({ type: 'get-full-settings' });
-    draft = normalizeSettings(settings);
-  } catch {
-    toast('无法加载设置（后台未就绪），请刷新重试', true);
+    const response = await sendRuntime({ type: 'get-full-settings' }) as { settings?: unknown; error?: string };
+    if (
+      response?.settings === null ||
+      response?.settings === undefined ||
+      typeof response.settings !== 'object' ||
+      Array.isArray(response.settings)
+    ) {
+      throw new Error(response?.error ?? '后台未返回设置');
+    }
+    draft = normalizeSettings(response.settings);
+    loadedSettings = cloneSettings(draft);
+  } catch (e) {
+    blockSettingsEditing(`无法加载设置：${e instanceof Error ? e.message : String(e)}。请重试`);
     return;
   }
+  $<HTMLButtonElement>('retry-load').classList.add('hidden');
   savedActiveProviderId = draft.activeProviderId;
   selectedId = draft.activeProviderId;
   renderPresets();
@@ -1505,14 +1650,30 @@ async function init(): Promise<void> {
   $<HTMLButtonElement>('host-check').addEventListener('click', () => void checkHostStatus());
   $<HTMLButtonElement>('tm-clear').addEventListener('click', async () => {
     if (!window.confirm('确定清空句子记忆？此操作不可恢复，且不影响翻译缓存。')) return;
-    await sendRuntime({ type: 'tm-clear' });
-    void refreshTmStats();
-    toast('句子记忆已清空');
+    try {
+      const res = await sendRuntime({ type: 'tm-clear' });
+      if (!res?.ok) {
+        toast('句子记忆清空失败，请重试', true);
+        return;
+      }
+      void refreshTmStats();
+      toast('句子记忆已清空');
+    } catch (e) {
+      toast(`句子记忆清空失败：${e instanceof Error ? e.message : String(e)}`, true);
+    }
   });
   $<HTMLButtonElement>('clear-cache').addEventListener('click', async () => {
-    await sendRuntime({ type: 'clear-cache' });
-    toast('缓存已清空');
-    void refreshCacheStats();
+    try {
+      const res = await sendRuntime({ type: 'clear-cache' });
+      if (!res?.ok) {
+        toast('缓存清空失败，请重试', true);
+        return;
+      }
+      toast('缓存已清空');
+      void refreshCacheStats();
+    } catch (e) {
+      toast(`缓存清空失败：${e instanceof Error ? e.message : String(e)}`, true);
+    }
   });
   $<HTMLButtonElement>('refresh-log').addEventListener('click', () => void refreshErrorLog());
   $<HTMLSelectElement>('log-filter').addEventListener('change', (e) => {
@@ -1520,8 +1681,16 @@ async function init(): Promise<void> {
     void refreshErrorLog();
   });
   $<HTMLButtonElement>('clear-log').addEventListener('click', async () => {
-    await sendRuntime({ type: 'clear-error-log' });
-    void refreshErrorLog();
+    try {
+      const res = await sendRuntime({ type: 'clear-error-log' });
+      if (!res?.ok) {
+        toast('错误日志清空失败，请重试', true);
+        return;
+      }
+      void refreshErrorLog();
+    } catch (e) {
+      toast(`错误日志清空失败：${e instanceof Error ? e.message : String(e)}`, true);
+    }
   });
   $<HTMLButtonElement>('export').addEventListener('click', exportSettings);
   $<HTMLButtonElement>('import').addEventListener('click', () => $<HTMLInputElement>('import-file').click());
@@ -1539,9 +1708,17 @@ async function init(): Promise<void> {
   $<HTMLButtonElement>('feedback-export-csv').addEventListener('click', () => void exportFeedback('csv'));
   $<HTMLButtonElement>('feedback-export-json').addEventListener('click', () => void exportFeedback('json'));
   $<HTMLButtonElement>('feedback-clear').addEventListener('click', async () => {
-    await sendRuntime({ type: 'clear-feedback-log' });
-    void renderFeedbackLog();
-    toast('反馈日志已清空');
+    try {
+      const res = await sendRuntime({ type: 'clear-feedback-log' });
+      if (!res?.ok) {
+        toast('反馈日志清空失败，请重试', true);
+        return;
+      }
+      void renderFeedbackLog();
+      toast('反馈日志已清空');
+    } catch (e) {
+      toast(`反馈日志清空失败：${e instanceof Error ? e.message : String(e)}`, true);
+    }
   });
   void renderFeedbackLog();
 
@@ -1549,7 +1726,8 @@ async function init(): Promise<void> {
   document.querySelector('.content')?.addEventListener('input', markDirty);
   $('f-baseurl').addEventListener('input', refreshEndpointHints);
   $('f-apikey').addEventListener('input', refreshEndpointHints);
-  for (const id of ['f-baseurl', 'f-apikey', 'f-model']) {
+  $('f-model').addEventListener('input', () => refreshModelMigrationHint());
+  for (const id of ['f-baseurl', 'f-apikey', 'f-model', 'f-thinking-level']) {
     $(id).addEventListener('input', resetProviderTest);
   }
 }

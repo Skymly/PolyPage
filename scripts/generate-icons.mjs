@@ -118,7 +118,12 @@ function render(size) {
           for (let c = 0; c < 4; c++) acc[c] += big[i + c];
         }
       }
-      out.set(acc.map((v) => Math.round(v / 16)), (y * size + x) * 4);
+      // Samples are opaque or transparent black. PNG stores straight alpha.
+      const covered = acc[3] / 255;
+      if (covered) {
+        out.set([Math.round(acc[0] / covered), Math.round(acc[1] / covered),
+          Math.round(acc[2] / covered), Math.round(acc[3] / 16)], (y * size + x) * 4);
+      }
     }
   }
   return out;

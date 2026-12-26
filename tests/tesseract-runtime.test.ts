@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import {
   computeOcrAvailable,
   imageContextMenuState,
+  ocrUnavailableReason,
   resolveCreateWorker,
   resolveTesseractRuntime,
 } from '../src/shared/tesseractRuntime';
@@ -36,6 +37,15 @@ describe('computeOcrAvailable', () => {
   it('still requires vision for the llm-vision engine', () => {
     expect(computeOcrAvailable(true, 'llm-vision', false, true)).toBe(false);
     expect(computeOcrAvailable(true, 'llm-vision', true, false)).toBe(true);
+  });
+});
+
+describe('ocrUnavailableReason', () => {
+  it('explains why the current scanned-page engine cannot run', () => {
+    expect(ocrUnavailableReason(false, 'llm-vision', true, true)).toContain('关闭');
+    expect(ocrUnavailableReason(true, 'llm-vision', false, true)).toContain('视觉');
+    expect(ocrUnavailableReason(true, 'tesseract-wasm', false, false)).toContain('本地');
+    expect(ocrUnavailableReason(true, 'tesseract-wasm', false, true)).toBeNull();
   });
 });
 

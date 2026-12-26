@@ -94,6 +94,7 @@ export function startOpenCodeGoQuotaMonitor(): void {
   // Alarms can disappear on browser restart. Reconcile them on worker startup
   // and settings changes, and use the persisted check time to avoid extra traffic.
   let sync = Promise.resolve();
+  let previous: Settings | undefined;
   const reconcile = (oldSettings?: Settings) => {
     sync = sync.then(async () => {
       const current = await loadSettings();
@@ -104,9 +105,10 @@ export function startOpenCodeGoQuotaMonitor(): void {
       } else if (providers.length === 0 && alarm) {
         await chrome.alarms.clear(QUOTA_ALARM);
       }
-      const removed = oldSettings?.providers.filter((provider) =>
+      const removed = (previous ?? oldSettings)?.providers.filter((provider) =>
         provider.type === 'opencode-go' && provider.apiKey && !savedProvider(current, provider.id, provider.apiKey),
       ) ?? [];
+      previous = current;
       if (removed.length > 0) {
         const keys = await Promise.all(removed.map(({ id, apiKey }) => quotaStorageKey(id, apiKey)));
         await chrome.storage.local.remove(keys);

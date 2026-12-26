@@ -65,6 +65,15 @@ describe('matchRulesForHost', () => {
 });
 
 describe('mergeEffectiveRules', () => {
+  it('keeps an explicit false through normalization, while omission inherits', () => {
+    const broad = {id:'wild',match:['*.example.org'],enabled:true,viewportOnly:true};
+    const exact = {id:'exact',match:['docs.example.org'],enabled:true};
+    for (const viewportOnly of [undefined, true, false]) {
+      const stored = JSON.parse(JSON.stringify([broad, {...exact,viewportOnly}])).map(normalizeSiteRule);
+      expect(mergeEffectiveRules(matchRulesForHost('docs.example.org', stored)).viewportOnly)
+        .toBe(viewportOnly ?? true);
+    }
+  });
   it('lets the more specific rule win on conflicts', () => {
     const wild: SiteRule = {
       id: 'wild',

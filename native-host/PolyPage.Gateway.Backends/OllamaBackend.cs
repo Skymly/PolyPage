@@ -41,8 +41,28 @@ public sealed class OllamaBackend : IGatewayBackend
     public async Task<string[]> TranslateAsync(IReadOnlyList<string> texts, TranslateContext ctx, CancellationToken ct)
     {
         if (texts.Count == 0) return Array.Empty<string>();
+        using var deadline = StartDeadline(ct);
+        try
+        {
+            return await TranslateBatchAsync(texts, ctx, deadline.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw TimeoutError(); }
+    }
+
+    private CancellationTokenSource StartDeadline(CancellationToken ct)
+    {
+        var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(_config.TimeoutMs);
+        return deadline;
+    }
+
+    private GatewayBackendException TimeoutError() =>
+        new(RpcCodes.Timeout, $"Ollama 请求超时（{_config.TimeoutMs}ms）");
+
+    private async Task<string[]> TranslateBatchAsync(IReadOnlyList<string> texts, TranslateContext ctx, CancellationToken ct)
+    {
         var userContent = BuildBatchPrompt(texts, ctx);
-        var reply = await ChatAsync(userContent, stream: false, onDelta: null, ct: ct);
+        var reply = await ChatAsync(userContent, ct);
         var parsed = TemplateHelper.ParseBatchTranslation(reply, texts.Count);
         if (parsed is null)
         {
@@ -52,8 +72,15 @@ public sealed class OllamaBackend : IGatewayBackend
                 var single = new List<string>();
                 foreach (var text in texts)
                 {
-                    var one = await ChatAsync(BuildSinglePrompt(text, ctx), stream: false, onDelta: null, ct: ct);
-                    single.Add(one.Trim());
+                    var one = await ChatAsync(BuildSinglePrompt(text, ctx), ct);
+                    var parsedSingle = TemplateHelper.ParseBatchTranslation(one, 1);
+                    if (parsedSingle is null || parsedSingle.Length != 1 || parsedSingle[0].Trim().Length == 0)
+                    {
+                        throw new GatewayBackendException(
+                            RpcCodes.InvalidResponse,
+                            "Ollama 单条结果无法解析");
+                    }
+                    single.Add(parsedSingle[0].Trim());
                 }
                 return single.ToArray();
             }
@@ -76,7 +103,10 @@ public sealed class OllamaBackend : IGatewayBackend
             $"You are an OCR + translation engine. Extract ALL visible text fragments from this image, in reading order. " +
             $"Translate every fragment from {ctx.Source} to {ctx.Target}. " +
             "Respond with ONLY a JSON array: [{\"text\":\"original\",\"translation\":\"translated\"}]";
-        var reply = await ChatVisionAsync(prompt, dataUrl, ct);
+        using var deadline = StartDeadline(ct);
+        string reply;
+        try { reply = await ChatVisionAsync(prompt, dataUrl, deadline.Token); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw TimeoutError(); }
         var segments = ParseVisionSegments(reply);
         return new ImageTranslateResult(segments);
     }
@@ -88,25 +118,37 @@ public sealed class OllamaBackend : IGatewayBackend
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(3000);
             var url = $"{_config.BaseUrl.TrimEnd('/')}/api/tags";
-            using var res = await Http.GetAsync(url, timeoutCts.Token);
+            using var res = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
             return res.IsSuccessStatusCode
-                ? new BackendHealth(true, $"Ollama 在线 ({_config.BaseUrl})")
+                ? new BackendHealth(true, $"Ollama 在线 ({new Uri(url).GetLeftPart(UriPartial.Authority).Split('@').Last()})")
                 : new BackendHealth(false, $"Ollama 返回 HTTP {(int)res.StatusCode}");
         }
-        catch (Exception e)
+        catch (Exception)
         {
-            return new BackendHealth(false, $"无法连接 Ollama：{e.Message}");
+            return new BackendHealth(false, "无法连接 Ollama，请检查地址及服务状态");
         }
     }
 
     /* --------------------------------- helpers --------------------------------- */
 
+    private static string ReferenceText(TranslateContext ctx)
+    {
+        var notes = new StringBuilder();
+        if (ctx.DocumentTitle.Length > 0 || ctx.Section.Length > 0)
+        {
+            notes.Append("Reference labels (for word sense only): ");
+            notes.AppendLine(JsonSerializer.Serialize(new { title = ctx.DocumentTitle, section = ctx.Section }));
+        }
+        if (ctx.Glossary.Length > 0) notes.AppendLine(ctx.Glossary);
+        return notes.ToString();
+    }
+
     private static string BuildSinglePrompt(string text, TranslateContext ctx) =>
-        $"Translate the following text from {ctx.Source} to {ctx.Target}. Output ONLY the translation:\n\n{text}";
+        ReferenceText(ctx) + $"Translate the following text from {ctx.Source} to {ctx.Target}. Output ONLY the translation:\n\n{text}";
 
     private static string BuildBatchPrompt(IReadOnlyList<string> texts, TranslateContext ctx)
     {
-        var sb = new StringBuilder();
+        var sb = new StringBuilder(ReferenceText(ctx));
         sb.AppendLine($"Translate the following {texts.Count} texts from {ctx.Source} to {ctx.Target}.");
         sb.AppendLine($"Return ONLY a JSON array of exactly {texts.Count} translated strings, in the same order. Do not output anything else.");
         sb.AppendLine();
@@ -120,7 +162,7 @@ public sealed class OllamaBackend : IGatewayBackend
         try
         {
             var url = $"{_config.BaseUrl.TrimEnd('/')}/api/tags";
-            using var res = await Http.GetAsync(url, ct);
+            using var res = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
             if (res.IsSuccessStatusCode)
             {
                 using var doc = JsonDocument.Parse(await HttpContentLimits.ReadBoundedStringAsync(res.Content, ct));
@@ -128,7 +170,9 @@ public sealed class OllamaBackend : IGatewayBackend
                 if (!string.IsNullOrWhiteSpace(first)) return first;
             }
         }
-        catch
+        catch (OperationCanceledException) { throw; }
+        catch (GatewayBackendException) { throw; }
+        catch (Exception e) when (e is HttpRequestException or JsonException or InvalidOperationException or KeyNotFoundException or IndexOutOfRangeException)
         {
             // fall through to config error
         }
@@ -192,32 +236,24 @@ public sealed class OllamaBackend : IGatewayBackend
                 },
             },
         };
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(_config.TimeoutMs);
         using var req = new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(body) };
         if (!string.IsNullOrWhiteSpace(_config.ApiKey))
             req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {_config.ApiKey}");
         try
         {
-            using var res = await Http.SendAsync(req, timeoutCts.Token);
+            using var res = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
             if (!res.IsSuccessStatusCode)
             {
                 throw new GatewayBackendException(ClassifyStatus((int)res.StatusCode),
                     $"Ollama 视觉请求失败 (HTTP {(int)res.StatusCode})");
             }
-            using var json = JsonDocument.Parse(await HttpContentLimits.ReadBoundedStringAsync(res.Content, timeoutCts.Token));
-            var content = json.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString();
-            if (string.IsNullOrWhiteSpace(content))
-                throw new GatewayBackendException(RpcCodes.InvalidResponse, "Ollama 视觉返回了空内容");
-            return content;
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            throw new GatewayBackendException(RpcCodes.Timeout, $"Ollama 请求超时（{_config.TimeoutMs}ms）");
+            return ParseChatContent(
+                await HttpContentLimits.ReadBoundedStringAsync(res.Content, ct),
+                "Ollama 视觉");
         }
         catch (HttpRequestException e)
         {
-            throw new GatewayBackendException(RpcCodes.Network, $"无法连接 Ollama：{e.Message}", e);
+            throw new GatewayBackendException(RpcCodes.Network, "无法连接 Ollama，请检查地址及服务状态", e);
         }
     }
 
@@ -244,62 +280,131 @@ public sealed class OllamaBackend : IGatewayBackend
         return list;
     }
 
-    private async Task<string> ChatAsync(string userContent, bool stream, Action<string>? onDelta, CancellationToken ct)
+    private async Task<string> ChatAsync(string userContent, CancellationToken ct)
     {
         var model = await ResolveModelAsync(ct);
         if (string.IsNullOrEmpty(_config.Model)) _config.Model = model;
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(_config.TimeoutMs);
         try
         {
-            using var req = BuildRequest(userContent, stream);
-            using var res = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
+            using var req = BuildRequest(userContent, false);
+            using var res = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
             if (!res.IsSuccessStatusCode)
             {
                 throw new GatewayBackendException(ClassifyStatus((int)res.StatusCode),
                     $"Ollama 请求失败 (HTTP {(int)res.StatusCode})");
             }
-            var json = JsonDocument.Parse(await HttpContentLimits.ReadBoundedStringAsync(res.Content, timeoutCts.Token));
-            var content = json.RootElement
-                .GetProperty("choices")[0]
-                .GetProperty("message")
-                .GetProperty("content")
-                .GetString();
-            if (string.IsNullOrWhiteSpace(content))
-            {
-                throw new GatewayBackendException(RpcCodes.InvalidResponse, "Ollama 返回了空内容");
-            }
-            return content;
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            throw new GatewayBackendException(RpcCodes.Timeout, $"Ollama 请求超时（{_config.TimeoutMs}ms）");
+            return ParseChatContent(
+                await HttpContentLimits.ReadBoundedStringAsync(res.Content, ct),
+                "Ollama");
         }
         catch (HttpRequestException e)
         {
-            throw new GatewayBackendException(RpcCodes.Network, $"无法连接 Ollama：{e.Message}", e);
+            throw new GatewayBackendException(RpcCodes.Network, "无法连接 Ollama，请检查地址及服务状态", e);
+        }
+    }
+
+    private static string SafeFinishReason(string? reason) =>
+        reason is "length" or "content_filter" or "tool_calls" or "function_call" ? reason : "unknown";
+
+    private static string ParseChatContent(string raw, string label)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                throw new GatewayBackendException(RpcCodes.InvalidResponse, $"{label}响应结构无效");
+            if (root.TryGetProperty("error", out _))
+                throw new GatewayBackendException(RpcCodes.InvalidResponse, $"{label}返回错误，请检查模型与服务状态");
+            if (!root.TryGetProperty("choices", out var choices) ||
+                choices.ValueKind != JsonValueKind.Array ||
+                choices.GetArrayLength() == 0 ||
+                choices[0].ValueKind != JsonValueKind.Object)
+            {
+                throw new GatewayBackendException(RpcCodes.InvalidResponse, $"{label}缺少 choices");
+            }
+            var choice = choices[0];
+            if (choice.TryGetProperty("finish_reason", out var reason) &&
+                reason.ValueKind == JsonValueKind.String &&
+                !string.IsNullOrWhiteSpace(reason.GetString()) &&
+                !string.Equals(reason.GetString(), "stop", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new GatewayBackendException(
+                    RpcCodes.InvalidResponse,
+                    $"{label}未完整结束（finish_reason={SafeFinishReason(reason.GetString())}）");
+            }
+            if (!choice.TryGetProperty("message", out var messageObject) ||
+                messageObject.ValueKind != JsonValueKind.Object ||
+                !messageObject.TryGetProperty("content", out var content) ||
+                content.ValueKind != JsonValueKind.String ||
+                string.IsNullOrWhiteSpace(content.GetString()))
+            {
+                throw new GatewayBackendException(RpcCodes.InvalidResponse, $"{label}缺少有效 content");
+            }
+            return content.GetString()!;
+        }
+        catch (GatewayBackendException)
+        {
+            throw;
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException or KeyNotFoundException)
+        {
+            throw new GatewayBackendException(RpcCodes.InvalidResponse, $"{label}响应 JSON 无效", e);
         }
     }
 
     private async IAsyncEnumerable<string> ChatStreamAsync(string userContent, [EnumeratorCancellation] CancellationToken ct)
     {
+        using var deadline = StartDeadline(ct);
+        await using var stream = ReadDeltasAsync(userContent, deadline.Token).GetAsyncEnumerator();
+        while (true)
+        {
+            bool next;
+            try { next = await stream.MoveNextAsync(); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw TimeoutError(); }
+            catch (Exception e) when (e is IOException or HttpRequestException)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (deadline.IsCancellationRequested) throw TimeoutError();
+                throw new GatewayBackendException(RpcCodes.Network, "读取 Ollama 流式响应时连接中断", e);
+            }
+            if (!next) yield break;
+            yield return stream.Current;
+        }
+    }
+
+    private static async IAsyncEnumerable<string> ReadEventsAsync(
+        StreamReader reader, [EnumeratorCancellation] CancellationToken ct)
+    {
+        // ReadLineAsync handles CR, LF and CRLF across network reads. Only a
+        // blank line dispatches an event, including the terminal [DONE] event.
+        var data = new StringBuilder();
+        while (await reader.ReadLineAsync(ct) is { } line)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (line.StartsWith("data:", StringComparison.Ordinal))
+                data.Append(line.AsSpan(5).TrimStart()).Append('\n');
+            if (line.Length != 0 || data.Length == 0) continue;
+            yield return data.ToString().Trim();
+            data.Clear();
+        }
+        if (data.Length > 0)
+            throw new GatewayBackendException(RpcCodes.InvalidResponse, "Ollama 流式响应在空行终止前结束");
+    }
+
+    private async IAsyncEnumerable<string> ReadDeltasAsync(string userContent, [EnumeratorCancellation] CancellationToken ct)
+    {
         var model = await ResolveModelAsync(ct);
         if (string.IsNullOrEmpty(_config.Model)) _config.Model = model;
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(_config.TimeoutMs);
         HttpResponseMessage res;
         try
         {
-            var req = BuildRequest(userContent, stream: true);
-            res = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            throw new GatewayBackendException(RpcCodes.Timeout, $"Ollama 请求超时（{_config.TimeoutMs}ms）");
+            using var req = BuildRequest(userContent, stream: true);
+            res = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
         }
         catch (HttpRequestException e)
         {
-            throw new GatewayBackendException(RpcCodes.Network, $"无法连接 Ollama：{e.Message}", e);
+            throw new GatewayBackendException(RpcCodes.Network, "无法连接 Ollama，请检查地址及服务状态", e);
         }
         using (res)
         {
@@ -308,26 +413,82 @@ public sealed class OllamaBackend : IGatewayBackend
                 throw new GatewayBackendException(ClassifyStatus((int)res.StatusCode),
                     $"Ollama 请求失败 (HTTP {(int)res.StatusCode})");
             }
-            using var reader = new StreamReader(res.Content.ReadAsStream(timeoutCts.Token), Encoding.UTF8);
-            while (!reader.EndOfStream)
+            using var reader = new StreamReader(await HttpContentLimits.OpenAsync(res.Content, ct), Encoding.UTF8);
+            var sawDone = false;
+            var sawContent = false;
+            string? finishReason = null;
+            await foreach (var data in ReadEventsAsync(reader, ct))
             {
-                ct.ThrowIfCancellationRequested();
-                var line = await reader.ReadLineAsync(ct);
-                if (line is null || !line.StartsWith("data:")) continue;
-                var data = line[5..].Trim();
-                if (data == "[DONE]") break;
-                string? delta;
+                if (data == "[DONE]")
+                {
+                    sawDone = true;
+                    break;
+                }
+                string? outputDelta = null;
                 try
                 {
                     using var doc = JsonDocument.Parse(data);
-                    delta = doc.RootElement.GetProperty("choices")[0]
-                        .GetProperty("delta").GetProperty("content").GetString();
+                    var root = doc.RootElement;
+                    if (root.ValueKind != JsonValueKind.Object)
+                        throw new GatewayBackendException(RpcCodes.InvalidResponse, "Ollama 流式响应结构无效");
+                    if (root.TryGetProperty("error", out _))
+                        throw new GatewayBackendException(RpcCodes.InvalidResponse, "Ollama 流式响应返回错误，请检查模型与服务状态");
+                    if (!root.TryGetProperty("choices", out var choices) ||
+                        choices.ValueKind != JsonValueKind.Array ||
+                        choices.GetArrayLength() == 0 ||
+                        choices[0].ValueKind != JsonValueKind.Object)
+                    {
+                        throw new GatewayBackendException(
+                            RpcCodes.InvalidResponse,
+                            "Ollama 流式响应缺少 choices");
+                    }
+                    var choice = choices[0];
+                    if (choice.TryGetProperty("finish_reason", out var reason) &&
+                        reason.ValueKind == JsonValueKind.String &&
+                        !string.IsNullOrWhiteSpace(reason.GetString()))
+                    {
+                        finishReason = reason.GetString();
+                        if (!string.Equals(finishReason, "stop", StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new GatewayBackendException(
+                                RpcCodes.InvalidResponse,
+                                $"Ollama 流式响应未完整结束（finish_reason={SafeFinishReason(finishReason)}）");
+                        }
+                    }
+                    if (!choice.TryGetProperty("delta", out var deltaObject) ||
+                        deltaObject.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+                    if (deltaObject.TryGetProperty("content", out var content) &&
+                        content.ValueKind == JsonValueKind.String &&
+                        !string.IsNullOrEmpty(content.GetString()))
+                    {
+                        outputDelta = content.GetString();
+                    }
                 }
-                catch (Exception)
+                catch (JsonException e)
                 {
-                    continue;
+                    throw new GatewayBackendException(
+                        RpcCodes.InvalidResponse,
+                        "Ollama 流式响应 JSON 损坏",
+                        e);
                 }
-                if (!string.IsNullOrEmpty(delta)) yield return delta;
+                if (!string.IsNullOrEmpty(outputDelta))
+                {
+                    sawContent = true;
+                    yield return outputDelta;
+                }
+            }
+            if (!sawDone && !string.Equals(finishReason, "stop", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new GatewayBackendException(
+                    RpcCodes.InvalidResponse,
+                    "Ollama 流式响应在 [DONE] 之前结束");
+            }
+            if (!sawContent)
+            {
+                throw new GatewayBackendException(RpcCodes.InvalidResponse, "Ollama 流式响应为空");
             }
         }
     }

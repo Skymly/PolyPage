@@ -11,10 +11,12 @@ public sealed class GatewayLog : IDisposable
     private StreamWriter? _writer;
     private string _currentDay = "";
 
-    public static string LogDir => Path.Combine(GatewayConfig.InstallDir, "logs");
+    public string LogDir { get; }
 
-    public GatewayLog()
+    public GatewayLog(string? directory = null)
     {
+        LogDir = directory ?? Environment.GetEnvironmentVariable("POLYPAGE_GATEWAY_LOG_DIR")
+            ?? Path.Combine(GatewayConfig.InstallDir, "logs");
         try
         {
             Directory.CreateDirectory(LogDir);

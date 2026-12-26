@@ -56,6 +56,8 @@ export interface GatewayCapabilities {
   name?: string;
   version?: string;
   protocol?: number;
+  /** Selected backend when requested from a protocol-v2 gateway. */
+  backend?: string;
   backends?: string[];
   supportsStreaming?: boolean;
   maxBatchItems?: number;
@@ -63,5 +65,6 @@ export interface GatewayCapabilities {
   /** 4.0 protocol v2 additions (absent on protocol=1 gateways). */
   supportsVision?: boolean;
   supportsAsr?: boolean;
+  supportsText?: boolean;
   maxBinaryBytes?: number;
 }

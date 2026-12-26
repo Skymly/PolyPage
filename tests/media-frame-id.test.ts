@@ -2,7 +2,8 @@
  * Media tab commands target the top frame; cross-origin frames use the tab host (M-51).
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MEDIA_COMMAND_FRAME_ID, sendTabCommand } from '../src/messaging/messages';
+import { MEDIA_COMMAND_FRAME_ID, TOP_FRAME_ID, sendTabCommand } from '../src/messaging/messages';
+import { contextMenuFrameId } from '../src/background/contextMenuRouting';
 import { hostBlacklisted, hostnameFromUrl, resolveBlacklistHost } from '../src/content/rules';
 
 describe('resolveBlacklistHost (M-51)', () => {
@@ -55,9 +56,15 @@ describe('sendTabCommand frameId (M-51)', () => {
       },
     });
     await sendTabCommand(9, { type: 'wt:transcribe-media' }, { frameId: MEDIA_COMMAND_FRAME_ID });
+    await sendTabCommand(9, { type: 'wt:collect-export' }, { frameId: TOP_FRAME_ID });
     expect(MEDIA_COMMAND_FRAME_ID).toBe(0);
-    expect(calls).toHaveLength(1);
+    expect(TOP_FRAME_ID).toBe(0);
+    expect(calls).toHaveLength(2);
     expect(calls[0]).toMatchObject({
+      tabId: 9,
+      options: { frameId: 0 },
+    });
+    expect(calls[1]).toMatchObject({
       tabId: 9,
       options: { frameId: 0 },
     });
@@ -77,5 +84,15 @@ describe('sendTabCommand frameId (M-51)', () => {
     });
     await sendTabCommand(3, { type: 'wt:translate' });
     expect(arities).toEqual([3]);
+  });
+});
+
+describe('context-menu image frame routing', () => {
+  it('keeps the clicked frame and never falls back to broadcast', () => {
+    expect(contextMenuFrameId(3)).toBe(3);
+    expect(contextMenuFrameId(0)).toBe(0);
+    expect(contextMenuFrameId(undefined)).toBe(0);
+    expect(contextMenuFrameId(-1)).toBe(0);
+    expect(contextMenuFrameId(1.5)).toBe(0);
   });
 });

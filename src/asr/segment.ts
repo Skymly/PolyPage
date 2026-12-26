@@ -12,7 +12,7 @@ export interface AsrSegment {
 
 export const ASR_MAX_CUE_CHARS = 80;
 
-const SENTENCE_SPLIT = /(?<=[。！？.!?…])\s+|\n+/;
+const SENTENCE_SPLIT = /(?<=[。！？])(?=[^。！？…」』”’])|(?<=[.!?…])\s+|\n+/u;
 
 export function segmentTranscript(
   input: { text: string; segments?: Array<{ start?: number; end?: number; text?: string }> },
@@ -58,7 +58,7 @@ function recutLongCues(segments: AsrSegment[]): AsrSegment[] {
       continue;
     }
     const pieces = splitLongText(seg.text);
-    const span = Math.max(seg.end - seg.start, 0.01);
+    const span = seg.end - seg.start;
     const totalChars = pieces.reduce((n, p) => n + p.length, 0) || 1;
     let cursor = seg.start;
     for (const text of pieces) {
@@ -66,6 +66,7 @@ function recutLongCues(segments: AsrSegment[]): AsrSegment[] {
       out.push({ start: cursor, end: cursor + slice, text });
       cursor += slice;
     }
+    if (pieces.length) out[out.length - 1].end = seg.end;
   }
   return out;
 }
@@ -82,10 +83,15 @@ function splitLongText(text: string): string[] {
       out.push(seed);
       continue;
     }
-    for (let i = 0; i < seed.length; i += ASR_MAX_CUE_CHARS) {
-      const chunk = seed.slice(i, i + ASR_MAX_CUE_CHARS).trim();
-      if (chunk.length > 0) out.push(chunk);
+    let chunk = '';
+    for (const point of seed) {
+      if (chunk.length + point.length > ASR_MAX_CUE_CHARS) {
+        out.push(chunk);
+        chunk = '';
+      }
+      chunk += point;
     }
+    if (chunk) out.push(chunk);
   }
   return out;
 }

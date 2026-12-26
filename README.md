@@ -10,13 +10,14 @@ Manifest V3 bilingual browser extension for Chrome, Edge, and Firefox (TypeScrip
 Bring your own **LLM / translation API / local model** to translate web pages, PDFs, images, video subtitles, and subtitle-free audio/video:
 
 - Six web display modes, including original / translated / bilingual / **in-paragraph inline comparison**;
-- **Bilingual PDF reader**: in-extension reader page (local pdf.js), per-page text clustering, lazy per-page translation, document fingerprint caching (zero API calls when reopening), and OCR support on scanned pages via the active OCR engine;
+- **Bilingual PDF reader**. Local PDF.js clusters text and translates pages as they come into view. Reopening a document avoids new translation requests when caching and output cleanup are enabled and every paragraph matches its saved translation. Turning off cleanup bypasses both cache and sentence memory. Scanned pages can use the selected OCR engine.
+  The reader and its worker ship local CMaps, standard fonts and a `Promise.withResolvers` fallback. `chrome116` is the build target. The Chromium manifest sets no minimum version. The Firefox package requires version 121 or newer.
 - **Image text translation (OCR)**: triggered via context menu / hover button; one-step multimodal vision translation, or **local `tesseract-wasm` recognition followed by the text pipeline**; Shadow DOM result panel;
 - **Video subtitle translation**: takes over `<track>` subtitles with a custom bilingual subtitle overlay; `subtitleSelectors` site rules adapt custom-rendered subtitle sites (such as YouTube);
 - **Subtitle-free video / audio ASR**: after the user clicks, captures a finite window from the current playback position, transcribes it into in-memory cues, and reuses the same subtitle overlay for translation and restore (never auto-transcribes full media by default);
 - **Selection translation + speech synthesis**, `Alt+Q` to repeat the last selection, and **flag-bad-translation feedback log** (CSV/JSON export);
 - **Automatic page language detection** (zero-dependency local 12-language detector): populates `auto` source language + same-language auto-translate guard;
-- **Resume translation**: persistent background task table (IndexedDB) restores in-flight tasks by tab after Service Worker restarts (cache-idempotent);
+- **Resume translation**. After a background restart, IndexedDB tracks pending page and PDF work by tab and frame. The receiver acknowledges recovered entries before cleanup.
 - Compatible with **Shadow DOM / iframes (same-origin + cross-origin) / site rules / virtual list viewport translation**;
 - Presets and failover chains for **DeepL / Azure Translator / Google Translate / Ollama / Whisper gateway**;
 - **Local .NET gateway (Native Messaging Host)**: optional dependency; protocol v2 supports image / transcription / chunking;
@@ -67,14 +68,16 @@ Bring your own **LLM / translation API / local model** to translate web pages, P
 
 ## Development
 
-Node.js 24 is recommended (see `engines` in `package.json` for supported ranges). Running full gateway verification requires Windows, the .NET 10 SDK, and the .NET 8 runtime (gateway tests target `net8.0`).
+Use Node.js 24 for CI parity (see `engines` in `package.json`). Gateway checks run on Windows x64 with the .NET 10 SDK and runtime (`net10.0`). The contract suite uses Git, Windows PowerShell and the win-x64 runtime packages to publish the gateway and verify the source commit.
 
 ```bash
 npm ci
 npm run build        # Produces dist/ and dist-firefox/
 npm run typecheck    # tsc --noEmit (strict)
 npm run test         # vitest (see `npm run test` output)
+npm run test:gateway # gateway xUnit
 npm run smoke        # Headless Edge E2E smoke test (requires build; includes gateway install/uninstall)
+npm run smoke -- --isolated  # temporary Edge profile without native host registration
 npm run verify       # typecheck + test + build + gateway xUnit
 npm run test:contract # Gateway stdio contract against the current commit
 npm run verify:all   # verify + stdio contract + Edge smoke (excludes Firefox)
@@ -84,48 +87,62 @@ dotnet build native-host/PolyPage.slnx
 dotnet test  native-host/PolyPage.slnx                     # see command output
 ```
 
-Load the extension:
+Run full `smoke` and `verify:all` only on disposable Windows hosts where test gateway registration is authorized. Both smoke modes need Edge and FFmpeg with libvpx and libopus. Set `EDGE_PATH` and `FFMPEG_PATH` to override the defaults.
+
+- `npm run firefox:gateway -- --missing --offline-pdf --offline-ocr --storage-probe` checks offline assets, storage access and fallback. Expect exit 3 and `fallbackVerified=true`.
+- `npm run firefox:gateway -- --fixture-host` simulates the registry lookup inside a temporary Firefox process on Windows. Firefox starts the published gateway and sends a loopback request. Expect exit 0 and `fixtureVerified=true`.
+- `node scripts/check-settings-41.mjs <4.1-source-directory>` requires a separate, verified 4.1 checkout to read migrated settings. Unit tests use v5 samples and damaged controls.
+
+### Load the extension
 
 - Chrome / Edge: `chrome://extensions` (`edge://extensions` on Edge) → Developer mode → **Load unpacked** → select `dist/`.
 - Firefox: `about:debugging` → This Firefox → **Load Temporary Add-on…** → select `dist-firefox/manifest.json`. See `docs/FIREFOX-MV3.md` for capability differences.
 
-> Official Chrome's headless mode ignores `--load-extension`, so smoke tests run against Edge.  
+> Smoke tests use Edge by default. If startup fails, check `EDGE_PATH` and try a control run without the extension.
 > When connecting directly to a local Ollama instance, set `OLLAMA_ORIGINS=*` (or `chrome-extension://*` / `moz-extension://*`), then quit Ollama from the system tray and restart it; otherwise requests from the extension Origin return HTTP 403.
 
 ## Configuring translation services
 
 Options → **Translation Services** → **Add Service**; choosing a preset populates the service endpoint automatically. Services that expose a model list allow entering your API Key and clicking **Fetch Models**, then selecting a model and saving. You can also enter a model ID manually or add a custom OpenAI-compatible endpoint. Multiple providers can coexist, and you can select an active provider and configure a **failover chain**.
 
+For OpenCode Go and OpenAI-compatible services, choose a reasoning level supported by the model or leave it at the default. Connection checks and translation use the saved model settings.
+
 - **openai-compatible**: `POST {baseUrl}/chat/completions`, supports SSE streaming, MiniMax Token Plan (`api.minimax.chat` / MiniMax-M3 vision), **vision translation (`image_url`)**, and **`/audio/transcriptions` transcription**; local endpoints do not require an API Key.
+  Configure chat and transcription models separately. The OpenAI preset pairs `gpt-4o-mini` with `whisper-1`.
+- **DeepSeek** defaults to `deepseek-flash`. The editor flags saved `deepseek-chat` values for migration and keeps them until you change them. **Kimi** defaults to `kimi-k3.1-pro`.
+- **DeepL** sends the key to `api-free.deepl.com` for Free and `api.deepl.com` for Pro. Check the host before choosing a preset.
 - **OpenCode Go**: uses a personal API Key from a subscribed workspace. Quota displays remaining 5-hour, weekly, and monthly percentages with reset times, and can be queried manually or refreshed automatically every 15 minutes while the browser is running. OpenCode Go primarily targets coding clients; translation compatibility should be verified via the connection test. [OpenCode Go documentation](https://opencode.ai/docs/console/go/#where-can-i-use-it)
 - **deepl / azure-translator / google-translate**: uses each provider's official endpoint and authentication.
 - **custom-http**: configurable body template + response path.
-- **native-host**: routes to Ollama / HTTP / Whisper through the local .NET gateway. Legacy protocol 1 gateways gray out vision and ASR instead of throwing.
+- **native-host**: routes to Ollama / HTTP / Whisper through the local .NET gateway. Legacy protocol 1 gateways gray out vision and ASR instead of throwing. For `backend=whisper`, add a text translation Provider as a fallback to translate the transcript.
 
 If a Provider does not support an optional capability, its corresponding UI entry point is disabled with a clear reason rather than falling back silently through an alternative path.
 
-Prompt template variables: `{{sourceLanguage}} {{targetLanguage}} {{text}} {{texts}} {{domain}} {{glossary}}`.
+Available template variables depend on the Provider and template. They include `{{sourceLanguage}} {{targetLanguage}} {{text}} {{texts}} {{domain}} {{documentTitle}} {{section}} {{glossary}}`.
 
 ## Entry points
 
-- **PDF**: Popup **Open Bilingual Reader** (shown when a PDF is detected) / context menu **Open Bilingual Reader with PolyPage** / link context menu; Options can enable **Auto-open when visiting PDF links** (requires granting `webNavigation`). Scanned pages show a **Recognize this page** action beside the notice (runs through the active OCR engine).
-- **Images**: Image context menu **Translate Image Text**, or hover over large images to click the **Translate Image** button in the top-right corner. `llm-vision` requires a vision Provider; `tesseract-wasm` lets text-only models recognize text first and then translate it.
-- **Subtitles**: On video pages with `<track>`, toggle **Subtitle Translation** in the Popup; toggle again to restore original subtitles.
+- **Document context**. Choose the active Provider and add translations in Glossary. The Provider may receive the chapter heading and matching terms. Restore and translate again after editing a term.
+- **Drafts**. Set the target language, then press `Alt+Shift+Enter` in a reply editor to preview a selection or the whole draft. Choose Replace, or undo in the preview panel.
+- **PDF**. Open the reader from a PDF page or a link context menu. The reader also accepts a local file. Automatic opening of PDF links requires `webNavigation`. Jump to a page, locate a paragraph, run OCR on a scan or export the selected range as bilingual HTML with incomplete pages marked.
+- **Images**. Hover over an image or use its context menu to see where recognition runs. `llm-vision` sends the image to a vision Provider. `tesseract-wasm` recognizes text locally and can send the text to a translation Provider. The result panel supports copying, retrying and hiding the overlay.
+- **Subtitles**. Enable subtitle translation in the popup and switch tracks in the player. Export the current translated cues as bilingual SRT. Native tracks retain their timing. Custom captions use the intervals you watched. Toggle translation off to restore the original track.
 - **Subtitle-free media**: Popup / context menu **Transcribe & Translate**; captures a finite window from the current playback position by default, with secondary confirmation for full-media transcription. In-memory cues are discarded on close. Does not request microphone permission.
 - **Text selection**: Selecting text shows a floating button; the panel supports read-aloud (`Alt+Click` reads source text), flagging bad sentences, and copying; `Alt+Q` repeats the last selection.
 - **Feedback**: Hover a bilingual block / subtitle cue / PDF block and click **Flag bad sentence**; export from Options → **Feedback Log**.
 
 ## Architecture highlights
 
-- **Unified background pipeline**: Web pages, PDFs, image OCR, subtitle cues, and ASR output all share the same queue / batching / cache / failover / error-classification pipeline; content scripts and viewer pages have zero direct API contact.
+- **Translation pipeline**. Pages, PDFs, subtitles, locally recognized text and transcripts share batching, cache, failover and error handling. Text may go to configured fallback Providers. Images and audio go only to the selected vision or transcription Provider. Content scripts and the reader communicate through the extension.
 - **User-triggered first**: Automatic full-video transcription is prohibited; images and scanned pages only react to user clicks. Lazy per-page PDF translation after opening the reader is bounded by viewport and concurrency limits.
-- **Non-destructive**: Never modifies source PDFs, source video/subtitle files, or writes back to SRT/VTT. Restoring web pages is reversible at the text/markup structure level (removing translated chrome and `data-wt-id`), not byte-identical DOM equality; `inline` mode stores originals via `cloneNode`, so restore does not reattach event listeners or framework bindings.
-- **Message protocol v6** (`src/messaging/messages.ts`): legacy messages remain supported.
-- **Resume**: Task table tracks in-flight web/PDF tasks; ASR never enters the 3.0 resume table and is cleaned up when the tab closes.
-- **Sensitive data**: API Keys live only in background storage or the local gateway; no additional mandatory permissions and no microphone permission.
+- **Non-destructive**: Never modifies source PDFs, source video/subtitle files, or writes back to SRT/VTT. Restoring web pages is reversible at the text/markup structure level (removing translated chrome and `data-wt-id`), not byte-identical DOM equality; `inline` mode stores originals via `cloneNode`, so restore does not reattach event listeners or framework bindings. Use bilingual or hover mode when you need to preserve bindings.
+- **Message protocol v6** (`src/messaging/messages.ts`) also accepts v5 and messages without a version.
+- **Resume** tracks pending web and PDF translations by tab and frame. Closing a tab clears its entries. Transcription stays outside this table.
+- **Sensitive data**. Keys remain in local extension storage or the gateway. Content scripts, the popup and the reader use settings summaries. Settings exports clear `apiKey` and `headers`. Keep credentials out of URLs and templates. Model and quota requests may send the key to the selected service. See the [privacy draft](docs/store/PRIVACY.md).
 
 ## Verification
 
+- See [reading workflow checks](docs/validation/reading-workflows.md) for glossary, draft, PDF, subtitle and image scenarios.
 - Regular CI runs `npm ci`, `npm run verify`, and `npm run test:contract` on Windows.
 - Before release, manually trigger [Browser validation](.github/workflows/browser-validation.yml) in GitHub Actions. Confirm both jobs run against the exact release candidate commit: Edge executes the full E2E smoke test, while Firefox temporarily loads the extension and completes a local stub translation through the gateway built from the same commit. Both jobs run on clean hosted runners without real providers, keys, or Whisper weights.
 - Running `npm run smoke` locally temporarily registers and unregisters the test gateway; full Windows browser validation should prefer the hosted runners above.
@@ -134,7 +151,7 @@ Prompt template variables: `{{sourceLanguage}} {{targetLanguage}} {{text}} {{tex
 ## Known limitations
 
 - Two-column / table clustering in PDFs remains heuristic and does not guarantee perfect layout preservation;
-- No Provider currently implements `transcribeStream`, so ASR injects subtitles in one batch after transcription completes; in-memory cues are discarded on close and are not exported as SRT/VTT;
+- Providers currently return ASR cues together when transcription ends. Export translated cues as bilingual SRT before closing the session. No Provider currently implements `transcribeStream`.
 - DRM or media unable to use `captureStream` raises an error and refuses to download the full file; entry points are not pre-disabled by DRM detection, and neither `tabCapture` nor microphone permissions are requested;
 - `subtitleSelectors` are rule-driven and break when sites change their DOM (built-in YouTube rules update with extension releases);
 - `tesseract` bundles `eng` + `chi_sim` by default; extra language packs can be downloaded in Options;
@@ -144,13 +161,12 @@ Prompt template variables: `{{sourceLanguage}} {{targetLanguage}} {{text}} {{tex
 
 ## 4.3 candidate roadmap
 
-Proceed in the order below only after 4.2 release verification passes. All items below are pending work items, not 4.2 delivery commitments.
+The following checks and improvements are candidates for 4.3 after release verification.
 
 | Order | Scope | Acceptance criteria |
 |---|---|---|
 | 1 | Real Whisper integration | Use a fixed short audio clip, user-installed weights, and the Windows gateway; record backend, model version, and commands, and verify timestamps, bilingual cues, and cleanup after close using real transcription. If weights are unavailable, mark explicitly as unverified rather than substituting stubs. |
 | 2 | `<audio>`-only subtitle bar | Reuse the existing cue scheduler; cover play, seek, close, and switching media sources, and verify no regression on existing video subtitles. |
-| 3 | SRT export | Export only current cues explicitly triggered by the user; verify timestamp ordering, Unicode, and formatting without modifying source media or subtitles. |
-| 4 | Complex PDF layouts | Add real table and two-column fixtures first; verify segments do not bleed across cells while retaining line-level fallback. |
+| 3 | Complex PDF layouts | Check the reading order of irregular columns, merged cells and tables spanning multiple pages. |
 
 Streaming ASR will be scoped only after an actual backend provides `transcribeStream`, preserving user-triggered capture, no microphone permissions, and not bundling Whisper weights with the extension.

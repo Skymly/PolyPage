@@ -3,9 +3,9 @@
  * that still need language / Provider configuration outside the pipeline
  * (OCR, ASR, settings projection).
  */
-import type { ProviderConfig, Settings, ErrorKind } from '../shared/types';
+import type { DocumentContext, ProviderConfig, Settings, ErrorKind } from '../shared/types';
 import type { TranslationContext } from '../providers/provider';
-import { renderGlossary } from '../shared/siteRules';
+import { boundedDocumentContext, relevantGlossary } from '../shared/documentContext';
 
 export function effectiveLanguages(settings: Settings, provider: ProviderConfig): {
   source: string;
@@ -22,6 +22,8 @@ export function buildContext(
   provider: ProviderConfig,
   domain?: string,
   pageLanguage?: string | null,
+  documentContext?: DocumentContext,
+  texts?: string[],
 ): TranslationContext {
   const { source, target } = effectiveLanguages(settings, provider);
   const resolvedSource =
@@ -35,7 +37,8 @@ export function buildContext(
     sourceLanguage: resolvedSource,
     targetLanguage: target,
     domain,
-    glossary: renderGlossary(settings.glossary),
+    documentContext: boundedDocumentContext(documentContext),
+    glossary: relevantGlossary(settings.glossary, texts),
   };
 }
 
@@ -54,16 +57,12 @@ export function failoverEligible(kind: ErrorKind, providerType: string): boolean
 
 /** Ordered list of provider ids to try after providerId fails. */
 export function buildFailoverChain(settings: Settings, providerId: string): string[] {
-  const chain: string[] = [];
-  const configured = settings.failoverChain ?? [];
-  const index = configured.indexOf(providerId);
-  if (index >= 0) chain.push(...configured.slice(index + 1));
-  else chain.push(...configured.filter((id) => id !== providerId));
+  const chain = [...(settings.failoverChain ?? [])];
   const provider = settings.providers.find((p) => p.id === providerId);
   if (provider?.type === 'native-host' && provider.fallbackProviderId) {
     if (!chain.includes(provider.fallbackProviderId)) chain.push(provider.fallbackProviderId);
   }
-  const seen = new Set<string>();
+  const seen = new Set([providerId]);
   return chain.filter((id) => {
     if (seen.has(id)) return false;
     seen.add(id);

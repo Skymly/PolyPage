@@ -6,6 +6,19 @@ import { describe, expect, it } from 'vitest';
 import { ASR_MAX_CUE_CHARS, segmentTranscript } from '../src/asr/segment';
 
 describe('segmentTranscript', () => {
+  it('preserves contiguous CJK sentences and emoji at the cut, including the exact window', () => {
+    const text = '第一句。第二句！还有吗？' + 'a'.repeat(79) + '😄尾句';
+    const pieces = segmentTranscript({ text }, 12, 90);
+    expect(pieces.slice(0, 3).map(p => p.text)).toEqual(['第一句。', '第二句！', '还有吗？']);
+    expect(pieces.map(p => p.text).join('')).toBe(text);
+    expect(pieces[0].start).toBe(12);
+    expect(pieces.at(-1)?.end).toBe(102);
+    for (const [i, piece] of pieces.entries()) {
+      expect(piece.text).not.toMatch(/[\uD800-\uDFFF]/u);
+      expect(piece.end).toBeGreaterThan(piece.start);
+      if (i > 0) expect(piece.start).toBe(pieces[i - 1].end);
+    }
+  });
   it('prefers backend segments and drops empty ones', () => {
     const cues = segmentTranscript(
       {

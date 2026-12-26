@@ -9,7 +9,8 @@
  */
 import type { ProviderConfig } from '../shared/types';
 import { asrRequestTimeoutMs } from '../shared/constants';
-import { isMinimaxApiHost, minimaxHostHint, hostnameOfUrl } from '../shared/sanitize';
+import { minimaxThinkingLevels } from '../shared/modelThinking';
+import { minimaxHostHint, hostnameOfUrl } from '../shared/sanitize';
 import { parseBatchTranslation, renderTemplate } from '../shared/utils';
 import { buildVisionRequest, buildVisionUserPrompt } from '../shared/visionRequest';
 import {
@@ -30,8 +31,28 @@ const FANOUT_LIMIT = 6;
 const LOCAL_ORIGIN_403_HINT =
   'Ollama 拒绝了扩展来源。请设置环境变量 OLLAMA_ORIGINS=*（或 chrome-extension://*）后从托盘退出并重启 Ollama';
 
+function timestampModel(config: ProviderConfig): string {
+  const official = hostnameOfUrl(config.baseUrl) === 'api.openai.com';
+  const chatOnly = /^gpt-4o(?:-mini)?(?:-\d{4}-\d{2}-\d{2})?$/i;
+  const model = config.transcriptionModel?.trim();
+  if (!model) {
+    // Older compatible services shared one model name across both endpoints.
+    const legacy = config.model.trim();
+    return official || !legacy || chatOnly.test(legacy) ? 'whisper-1' : legacy;
+  }
+  if (chatOnly.test(model)) {
+    throw new ProviderError('config', '所选聊天模型不支持音频转写；请将转写模型设为 whisper-1 或其他兼容模型');
+  }
+  // The official endpoint requires verbose_json for timestamp_granularities.
+  // OpenAI-compatible servers can supply their own timestamp-capable models.
+  if (official && model !== 'whisper-1') {
+    throw new ProviderError('config', 'OpenAI 分段时间戳需要 verbose_json；请将转写模型设为 whisper-1');
+  }
+  return model;
+}
+
 function throwHttpFailure(res: Response, detail: string, local: boolean, label: string): never {
-  const kind = local && res.status === 403 ? 'config' : classifyHttpStatus(res.status);
+  const kind = local && res.status === 403 ? 'config' : classifyHttpStatus(res.status, detail);
   const suffix =
     local && res.status === 403 ? `：${LOCAL_ORIGIN_403_HINT}` : detail ? `: ${detail}` : '';
   throw new ProviderError(kind, `${label} (HTTP ${res.status})${suffix}`, parseRetryAfterMs(res));
@@ -79,7 +100,7 @@ export class OpenAICompatibleProvider implements TranslationProvider {
       config.userPromptTemplate.trim() !== ''
         ? config.userPromptTemplate
         : 'Translate the following text from {{sourceLanguage}} to {{targetLanguage}}:\n\n{{text}}';
-    const userContent = renderTemplate(template, this.templateVars(ctx, { text }));
+    const userContent = renderTemplate(template, this.templateVars(ctx, { text, texts: text }));
     const url = `${httpApiBase(config.baseUrl)}/chat/completions`;
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -89,15 +110,12 @@ export class OpenAICompatibleProvider implements TranslationProvider {
     const body = JSON.stringify({
       model: config.model,
       stream: true,
-      temperature: config.temperature,
-      max_tokens: config.maxTokens,
-      // Ollama Qwen3-class models otherwise spend the token budget on reasoning.
-      ...this.extraModelOptions(),
+      ...this.generationOptions(),
       messages: [
         ...(config.systemPrompt.trim() !== ''
           ? [{ role: 'system', content: this.renderSystemPrompt(ctx) }]
           : []),
-        { role: 'user', content: userContent },
+        { role: 'user', content: this.withReferences(userContent, ctx) },
       ],
     });
 
@@ -141,7 +159,7 @@ export class OpenAICompatibleProvider implements TranslationProvider {
     if (streamed.finishReason && streamed.finishReason !== 'stop') {
       throw new ProviderError(
         'invalid_response',
-        `流式响应未完整结束（finish_reason=${streamed.finishReason}）`,
+        `流式响应未完整结束（finish_reason=${safeFinishReason(streamed.finishReason)}）`,
       );
     }
     if (!streamed.sawDone && streamed.finishReason !== 'stop') {
@@ -158,6 +176,7 @@ export class OpenAICompatibleProvider implements TranslationProvider {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let previousCR = false;
     let full = '';
     let finishReason: string | undefined;
     let sawDone = false;
@@ -178,7 +197,34 @@ export class OpenAICompatibleProvider implements TranslationProvider {
       try {
         json = JSON.parse(data);
       } catch {
-        return false; // ignore keep-alive / malformed chunks
+        throw new ProviderError('invalid_response', '流式响应包含损坏的 SSE JSON');
+      }
+      if (json && typeof json === 'object' && 'error' in json) {
+        const error = (json as { error?: unknown }).error;
+        const detail =
+          typeof error === 'string'
+            ? error
+            : error && typeof error === 'object' && 'message' in error &&
+                typeof (error as { message?: unknown }).message === 'string'
+              ? (error as { message: string }).message
+              : '';
+        const status =
+          error && typeof error === 'object' && 'status' in error &&
+          typeof (error as { status?: unknown }).status === 'number'
+            ? (error as { status: number }).status
+            : json && 'status' in json && typeof (json as { status?: unknown }).status === 'number'
+              ? (json as { status: number }).status
+              : undefined;
+        const kind =
+          status !== undefined
+            ? classifyHttpStatus(status, detail)
+            : /(?:rate[\s_-]*limit|quota|resource[\s_-]*exhausted)/i.test(detail)
+              ? 'rate_limit'
+              : 'invalid_response';
+        throw new ProviderError(
+          kind,
+          `流式 API 返回错误（${kind}）`,
+        );
       }
       const choice = (
         json as {
@@ -207,8 +253,13 @@ export class OpenAICompatibleProvider implements TranslationProvider {
         if (signal.aborted) throw new ProviderError('aborted', '请求已取消');
         const { done, value } = await reader.read();
         if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        buffer = buffer.replace(/\r\n/g, '\n');
+        let chunk = decoder.decode(value, { stream: true });
+        if (!chunk) continue;
+        // CR is already a line ending. Swallow only its matching LF, even
+        // when the network split the pair between reads.
+        if (previousCR && chunk.startsWith('\n')) chunk = chunk.slice(1);
+        previousCR = chunk.endsWith('\r');
+        buffer += chunk.replace(/\r\n?/g, '\n');
         // SSE events are separated by blank lines; process complete ones only.
         let sep: number;
         while ((sep = buffer.indexOf('\n\n')) !== -1) {
@@ -219,7 +270,9 @@ export class OpenAICompatibleProvider implements TranslationProvider {
           }
         }
       }
-      if (buffer.trim() !== '') consumeEvent(buffer);
+      if ((buffer + decoder.decode()).trim() !== '') {
+        throw new ProviderError('invalid_response', '流式响应在空行终止前结束');
+      }
     } finally {
       try {
         reader.releaseLock();
@@ -256,7 +309,7 @@ export class OpenAICompatibleProvider implements TranslationProvider {
     };
     const body = JSON.stringify({
       ...buildVisionRequest(config.model, config.temperature, config.maxTokens, prompt, dataUrl),
-      ...this.extraModelOptions(),
+      ...this.generationOptions(),
     });
     return withTimeoutAndRetry(
       async (innerSignal) => {
@@ -302,6 +355,7 @@ export class OpenAICompatibleProvider implements TranslationProvider {
     if (config.apiKey.trim() === '' && !this.isLocalEndpoint()) {
       throw new ProviderError('config', '未配置 API Key，请先在设置页填写');
     }
+    const transcriptionModel = timestampModel(config);
     const url = `${httpApiBase(config.baseUrl)}/audio/transcriptions`;
     const headers: Record<string, string> = {
       ...(config.apiKey.trim() !== '' ? { Authorization: `Bearer ${config.apiKey}` } : {}),
@@ -315,8 +369,9 @@ export class OpenAICompatibleProvider implements TranslationProvider {
       async (innerSignal) => {
         const body = new FormData();
         body.append('file', file);
-        body.append('model', config.model || 'whisper-1');
+        body.append('model', transcriptionModel);
         body.append('response_format', 'verbose_json');
+        body.append('timestamp_granularities[]', 'segment');
         if (ctx.languageHint && ctx.languageHint !== 'auto') {
           body.append('language', ctx.languageHint);
         }
@@ -335,7 +390,7 @@ export class OpenAICompatibleProvider implements TranslationProvider {
           );
         }
         const raw = await res.text();
-        return parseTranscriptionResponse(raw);
+        return parseTranscriptionResponse(raw, res.headers.get('content-type'));
       },
       { timeoutMs: asrRequestTimeoutMs(config.timeoutMs), signal, retries: 0 },
     );
@@ -343,16 +398,58 @@ export class OpenAICompatibleProvider implements TranslationProvider {
 
   private isLocalEndpoint(): boolean {
     const host = hostnameOfUrl(this.config.baseUrl);
-    return host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || host === '::1';
+    return host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || host === '[::1]';
   }
 
-  /** MiniMax-M3 thinking and Ollama Qwen3 reasoning otherwise eat the token budget. */
-  private extraModelOptions(): Record<string, unknown> {
-    if (this.isLocalEndpoint()) return { think: false };
-    if (isMinimaxApiHost(this.config.baseUrl)) {
-      return { thinking: { type: 'disabled' } };
+  private isKimiK3Model(): boolean {
+    const host = hostnameOfUrl(this.config.baseUrl);
+    return (
+      (host === 'api.moonshot.cn' || host === 'platform.kimi.com') &&
+      /^kimi-k3(?:\.|$)/i.test(this.config.model.trim())
+    );
+  }
+
+  private generationOptions(): Record<string, unknown> {
+    if (this.isKimiK3Model()) {
+      return {
+        temperature: undefined,
+        max_tokens: undefined,
+        max_completion_tokens: this.config.maxTokens,
+        ...this.extraModelOptions(),
+      };
     }
-    return {};
+    return {
+      temperature: this.config.temperature,
+      max_tokens: this.config.maxTokens,
+      ...this.extraModelOptions(),
+    };
+  }
+
+  private extraModelOptions(): Record<string, unknown> {
+    const { baseUrl, model, thinkingLevel, maxTokens, temperature } = this.config;
+    if (this.isKimiK3Model()) {
+      return thinkingLevel === 'low' || thinkingLevel === 'high' || thinkingLevel === 'max'
+        ? { reasoning_effort: thinkingLevel }
+        : {};
+    }
+    if (minimaxThinkingLevels(baseUrl, model)?.includes('enabled')) {
+      return thinkingLevel && thinkingLevel !== 'none'
+        ? { thinking: { type: 'adaptive' }, reasoning_split: true }
+        : { thinking: { type: 'disabled' } };
+    }
+    if (thinkingLevel === 'enabled') return { thinking: { type: 'adaptive' } };
+    if (thinkingLevel) {
+      if (hostnameOfUrl(baseUrl) === 'api.openai.com') {
+        return {
+          reasoning_effort: thinkingLevel,
+          max_completion_tokens: maxTokens,
+          max_tokens: undefined,
+          temperature: thinkingLevel === 'none' ? temperature : undefined,
+        };
+      }
+      return { reasoning_effort: thinkingLevel };
+    }
+    return this.isLocalEndpoint() ? { think: false } : {};
   }
 
   /** Prefer message.content; never treat reasoning_content as the translation. */
@@ -369,7 +466,7 @@ export class OpenAICompatibleProvider implements TranslationProvider {
     if (typeof finishReason === 'string' && finishReason !== '' && finishReason !== 'stop') {
       throw new ProviderError(
         'invalid_response',
-        `${label}未完整结束（finish_reason=${finishReason}）`,
+        `${label}未完整结束（finish_reason=${safeFinishReason(finishReason)}）`,
       );
     }
     const content = choice?.message?.content;
@@ -411,6 +508,17 @@ export class OpenAICompatibleProvider implements TranslationProvider {
     return renderTemplate(this.config.systemPrompt, this.templateVars(ctx, { text: '', texts: '' }));
   }
 
+  private withReferences(content: string, ctx: TranslationContext): string {
+    const notes: string[] = [];
+    if (ctx.documentContext) {
+      notes.push('Reference labels (for word sense only): ' + JSON.stringify(ctx.documentContext));
+    }
+    if (ctx.glossary && !/\{\{\s*glossary\s*\}\}/.test(this.config.systemPrompt) && !content.includes(ctx.glossary)) {
+      notes.push(ctx.glossary);
+    }
+    return notes.length ? notes.join('\n') + '\n\n' + content : content;
+  }
+
   private async translateSingle(
     text: string,
     ctx: TranslationContext,
@@ -420,7 +528,7 @@ export class OpenAICompatibleProvider implements TranslationProvider {
       this.config.userPromptTemplate.trim() !== ''
         ? this.config.userPromptTemplate
         : 'Translate the following text from {{sourceLanguage}} to {{targetLanguage}}:\n\n{{text}}';
-    const userContent = renderTemplate(template, this.templateVars(ctx, { text }));
+    const userContent = renderTemplate(template, this.templateVars(ctx, { text, texts: text }));
     const content = await this.chat(userContent, ctx, signal);
     const trimmed = content.trim();
     if (trimmed === '') {
@@ -435,12 +543,13 @@ export class OpenAICompatibleProvider implements TranslationProvider {
     signal: AbortSignal,
   ): Promise<string[]> {
     const numbered = texts.map((t, i) => `${i + 1}) ${t}`).join('\n');
-    const userContent = this.config.userPromptTemplate.includes('{{texts}}')
-      ? renderTemplate(this.config.userPromptTemplate, this.templateVars(ctx, { texts: numbered }))
-      : `Translate the following ${texts.length} texts from {{sourceLanguage}} to {{targetLanguage}}.
+    const vars = this.templateVars(ctx, { text: texts[0] ?? '', texts: numbered });
+    const userContent = /\{\{\s*texts\s*\}\}/.test(this.config.userPromptTemplate)
+      ? renderTemplate(this.config.userPromptTemplate, vars)
+      : renderTemplate(`Translate the following ${texts.length} texts from {{sourceLanguage}} to {{targetLanguage}}.
 Return ONLY a JSON array of exactly ${texts.length} translated strings, in the same order. Do not output anything else.
 
-${numbered}`.replace('{{sourceLanguage}}', ctx.sourceLanguage).replace('{{targetLanguage}}', ctx.targetLanguage);
+${numbered}`, vars);
 
     const content = await this.chat(userContent, ctx, signal);
     const parsed = parseBatchTranslation(content, texts.length);
@@ -468,15 +577,12 @@ ${numbered}`.replace('{{sourceLanguage}}', ctx.sourceLanguage).replace('{{target
     const body = JSON.stringify({
       model: config.model,
       stream: false,
-      temperature: config.temperature,
-      max_tokens: config.maxTokens,
-      // Ollama Qwen3-class models otherwise spend the token budget on reasoning.
-      ...this.extraModelOptions(),
+      ...this.generationOptions(),
       messages: [
         ...(config.systemPrompt.trim() !== ''
           ? [{ role: 'system', content: this.renderSystemPrompt(ctx) }]
           : []),
-        { role: 'user', content: userContent },
+        { role: 'user', content: this.withReferences(userContent, ctx) },
       ],
     });
 
@@ -509,7 +615,11 @@ ${numbered}`.replace('{{sourceLanguage}}', ctx.sourceLanguage).replace('{{target
   }
 }
 
-export function parseTranscriptionResponse(raw: string): {
+function safeFinishReason(reason: string): string {
+  return ['length', 'content_filter', 'tool_calls', 'function_call'].includes(reason) ? reason : 'unknown';
+}
+
+export function parseTranscriptionResponse(raw: string, contentType: string | null = null): {
   text: string;
   segments?: Array<{ start: number; end: number; text: string }>;
 } {
@@ -518,30 +628,44 @@ export function parseTranscriptionResponse(raw: string): {
   try {
     const json: unknown = JSON.parse(trimmed);
     if (json && typeof json === 'object') {
-      const rec = json as { text?: unknown; segments?: unknown };
-      const text = typeof rec.text === 'string' ? rec.text : '';
+      const rec = json as { error?: unknown; text?: unknown; segments?: unknown };
+      if (rec.error !== undefined) {
+        throw new ProviderError('invalid_response', '转写接口返回错误，请检查模型和音频格式');
+      }
+      const text = typeof rec.text === 'string' ? rec.text.trim() : '';
       const segments = Array.isArray(rec.segments)
         ? rec.segments
             .map((s) => {
               if (!s || typeof s !== 'object') return null;
               const row = s as { start?: unknown; end?: unknown; text?: unknown };
               if (typeof row.text !== 'string' || row.text.trim() === '') return null;
-              return {
-                start: typeof row.start === 'number' ? row.start : 0,
-                end: typeof row.end === 'number' ? row.end : 0,
-                text: row.text,
-              };
+              if (typeof row.start !== 'number' || !Number.isFinite(row.start) || row.start < 0 ||
+                  typeof row.end !== 'number' || !Number.isFinite(row.end) || row.end <= row.start) return null;
+              return { start: row.start, end: row.end, text: row.text.trim() };
             })
             .filter((s): s is { start: number; end: number; text: string } => s !== null)
         : undefined;
       if (text !== '' || (segments && segments.length > 0)) {
-        return { text: text || segments!.map((s) => s.text).join(' '), ...(segments ? { segments } : {}) };
+        return {
+          text: text || segments!.map((s) => s.text).join(' '),
+          ...(segments ? { segments } : {}),
+        };
       }
+      throw new ProviderError('invalid_response', '转写接口返回了空内容');
     }
-  } catch {
-    // plain-text fallback
+    throw new ProviderError('invalid_response', '转写接口返回的 JSON 缺少有效内容');
+  } catch (e) {
+    if (e instanceof ProviderError) throw e;
+    if (e instanceof SyntaxError) {
+      // Some compatible servers omit the JSON header. Never show a truncated
+      // object as a caption; keep ordinary text such as "[Music] ..." valid.
+      if (/(?:\/|\+)json\s*(?:;|$)/i.test(contentType ?? '') || /^(?:\{|\[\s*["{[])/.test(trimmed)) {
+        throw new ProviderError('invalid_response', '转写接口返回的 JSON 损坏');
+      }
+      return { text: trimmed };
+    }
+    throw new ProviderError('invalid_response', '转写接口返回的结构无效');
   }
-  return { text: trimmed };
 }
 
 registerProviderFactory('openai-compatible', (config) => new OpenAICompatibleProvider(config));

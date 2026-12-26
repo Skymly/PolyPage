@@ -7,17 +7,19 @@ Manifest V3 browser translator extension (Chrome/Edge main line + Firefox MV3 MV
 ```bash
 npm run verify          # typecheck + vitest + build + dotnet test native-host/PolyPage.slnx
 npm run test:contract   # native gateway contract tests
-npm run smoke           # Edge smoke check (requires ffmpeg)
+npm run smoke -- --isolated  # Edge smoke check with FFmpeg, no host registration
 npm run build:firefox
-npm run firefox:gateway
+npm run firefox:gateway -- --missing --offline-pdf --offline-ocr --storage-probe
+npm run firefox:gateway -- --fixture-host
 ```
 
-- CI (`.github/workflows/ci.yml`, `.github/workflows/browser-validation.yml`) runs on Windows with Node 24 and .NET 8 / 10 SDKs.
+- CI (`.github/workflows/ci.yml`, `.github/workflows/browser-validation.yml`) runs on Windows with Node 24 and the .NET 10 SDK (gateway and tests target `net10.0`).
+- Firefox `--missing` expects exit 3 with `fallbackVerified=true`. On Windows `--fixture-host` expects exit 0 with `fixtureVerified=true`. Full `npm run smoke` and `npm run verify:all` register and remove a test gateway. Use those only on disposable Windows runners authorized for registry changes.
 
 ## Architecture & Invariants
 
 - **ADRs & domain terms**: Follow [`CONTEXT.md`](CONTEXT.md) and [`docs/adr/`](docs/adr/) (0001 translation pipeline, 0002 OCR roundtrip, 0003 page translation, 0004 ASR roundtrip, 0005 provider capabilities).
-- **Protocol & schema alignment**: Keep settings `schemaVersion`, extension message protocol version, and the .NET gateway `ProtocolVersion` aligned across TypeScript and C#.
+- **Protocol & schema alignment**: Settings use `schemaVersion: 6`. Extension messages use `v: 6` and also accept v5 or an absent version. Native messaging uses gateway `ProtocolVersion = 2`. Keep both ends of each protocol in sync.
 - **Translation hygiene**: Strip model thinking tags (e.g. `<think>`) consistently and treat empty stripped results as failures rather than writing them into cache/TM.
 
 ## Docs & Agent Config

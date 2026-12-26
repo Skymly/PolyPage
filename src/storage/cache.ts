@@ -12,26 +12,41 @@
  * 4.2: model / prompt / temperature fingerprint is also in the key (M-24).
  */
 import { CACHE_INDEX_KEY, CACHE_KEY_PREFIX, CACHE_MAX_ENTRIES } from '../shared/constants';
+import type { ThinkingLevel } from '../shared/modelThinking';
 import { hashText } from '../shared/utils';
+import { LocalLru } from './localLru';
+export { applyLruTouch, uniqueKeepOrder } from './localLru';
 
 interface CacheEntry {
   t: string;
   ts: number;
 }
 
-interface CacheIndex {
-  order: string[];
-}
+const store = new LocalLru<CacheEntry>(CACHE_INDEX_KEY, CACHE_KEY_PREFIX, CACHE_MAX_ENTRIES);
 
-/** Fingerprint of model + prompts + temperature (M-24). */
+/** Fingerprint of model settings and prompts (M-24). */
 export function cacheFingerprint(provider: {
+  type?: string;
   model: string;
   systemPrompt: string;
   userPromptTemplate: string;
   temperature: number;
+  thinkingLevel?: ThinkingLevel;
+  backend?: string;
+  formality?: string;
 }): string {
+  const thinking = provider.thinkingLevel ? `|${provider.thinkingLevel}` : '';
   return hashText(
-    `${provider.model}|${provider.systemPrompt}|${provider.userPromptTemplate}|${provider.temperature}`,
+    [
+      provider.type ?? '',
+      provider.model,
+      provider.systemPrompt,
+      provider.userPromptTemplate,
+      provider.temperature,
+      provider.backend ?? '',
+      provider.formality ?? '',
+      thinking,
+    ].join('|'),
   );
 }
 
@@ -49,51 +64,6 @@ export function buildCacheKey(
   );
 }
 
-/** Serialize index updates (the SW is single-threaded but flushes interleave at awaits). */
-let indexLock: Promise<unknown> = Promise.resolve();
-function withIndexLock<T>(fn: () => Promise<T>): Promise<T> {
-  const run = indexLock.then(fn, fn);
-  indexLock = run.catch(() => undefined);
-  return run;
-}
-
-async function readIndex(): Promise<CacheIndex> {
-  const data = await chrome.storage.local.get(CACHE_INDEX_KEY);
-  const index = data[CACHE_INDEX_KEY] as CacheIndex | undefined;
-  if (!index || !Array.isArray(index.order)) return { order: [] };
-  return { order: uniqueKeepOrder(index.order.filter((h) => typeof h === 'string')) };
-}
-
-/** First-seen order; used so a batch cannot push the same hash twice. */
-export function uniqueKeepOrder(items: string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const item of items) {
-    if (seen.has(item)) continue;
-    seen.add(item);
-    out.push(item);
-  }
-  return out;
-}
-
-/** Move `hashes` to the LRU tail (once each) and return keys to evict. */
-export function applyLruTouch(
-  order: string[],
-  hashes: string[],
-  maxEntries: number,
-): { order: string[]; evict: string[] } {
-  const uniqueNew = uniqueKeepOrder(hashes);
-  const touched = new Set(uniqueNew);
-  const next = uniqueKeepOrder(order).filter((h) => !touched.has(h));
-  next.push(...uniqueNew);
-  const evict: string[] = [];
-  while (next.length > maxEntries) {
-    const oldest = next.shift();
-    if (oldest) evict.push(oldest);
-  }
-  return { order: next, evict };
-}
-
 export async function cacheGet(
   texts: { key: string; text: string }[],
   providerId: string,
@@ -105,14 +75,12 @@ export async function cacheGet(
   const hits = new Map<string, string>();
   if (texts.length === 0) return hits;
   const storageKeys = texts.map(({ key, text }) => ({
-    storageKey:
-      CACHE_KEY_PREFIX +
-      buildCacheKey(providerId, sourceLanguage, targetLanguage, text, glossaryVersion, fingerprint),
+    storageKey: buildCacheKey(providerId, sourceLanguage, targetLanguage, text, glossaryVersion, fingerprint),
     key,
   }));
-  const data = await chrome.storage.local.get(storageKeys.map((k) => k.storageKey));
+  const data = await store.get(storageKeys.map((k) => k.storageKey));
   for (const { storageKey, key } of storageKeys) {
-    const entry = data[storageKey] as CacheEntry | undefined;
+    const entry = data.get(storageKey);
     if (entry && typeof entry.t === 'string') hits.set(key, entry.t);
   }
   return hits;
@@ -128,8 +96,7 @@ export async function cachePut(
 ): Promise<void> {
   if (items.length === 0) return;
   const now = Date.now();
-  const writes: Record<string, CacheEntry> = {};
-  const hashes: string[] = [];
+  const writes = new Map<string, CacheEntry>();
   for (const { text, translated } of items) {
     const hash = buildCacheKey(
       providerId,
@@ -139,21 +106,9 @@ export async function cachePut(
       glossaryVersion,
       fingerprint,
     );
-    writes[CACHE_KEY_PREFIX + hash] = { t: translated, ts: now };
-    hashes.push(hash);
+    writes.set(hash, { t: translated, ts: now });
   }
-  await withIndexLock(async () => {
-    const index = await readIndex();
-    const touched = applyLruTouch(index.order, hashes, CACHE_MAX_ENTRIES);
-    const keep = new Set(touched.order);
-    for (const key of Object.keys(writes)) {
-      if (!keep.has(key.slice(CACHE_KEY_PREFIX.length))) delete writes[key];
-    }
-    if (touched.evict.length > 0) {
-      await chrome.storage.local.remove(touched.evict.map((h) => CACHE_KEY_PREFIX + h));
-    }
-    await chrome.storage.local.set({ ...writes, [CACHE_INDEX_KEY]: { order: touched.order } });
-  });
+  await store.put(writes);
 }
 
 export async function cacheDelete(
@@ -168,28 +123,15 @@ export async function cacheDelete(
   const hashes = texts.map((text) =>
     buildCacheKey(providerId, sourceLanguage, targetLanguage, text, glossaryVersion, fingerprint),
   );
-  await chrome.storage.local.remove(hashes.map((h) => CACHE_KEY_PREFIX + h));
-  await withIndexLock(async () => {
-    const index = await readIndex();
-    const hashSet = new Set(hashes);
-    index.order = index.order.filter((h) => !hashSet.has(h));
-    await chrome.storage.local.set({ [CACHE_INDEX_KEY]: index });
-  });
+  await store.delete(hashes);
 }
 
 export async function cacheStats(): Promise<{ entries: number }> {
-  const index = await readIndex();
-  return { entries: index.order.length };
+  return { entries: await store.size() };
 }
 
 export async function cacheClear(): Promise<void> {
-  await withIndexLock(async () => {
-    const all = (await chrome.storage.local.get(null)) as Record<string, unknown>;
-    const keys = Object.keys(all).filter(
-      (k) => k === CACHE_INDEX_KEY || k.startsWith(CACHE_KEY_PREFIX),
-    );
-    if (keys.length > 0) await chrome.storage.local.remove(keys);
-  });
+  await store.clear();
 }
 
 /** Seam for the translation pipeline. Two adapters: chrome.storage and memory. */

@@ -1,15 +1,14 @@
-import { kindedFailure, STREAM_PORT_NAME } from '../messaging/messages';
-import type { StreamPortInit, StreamPortMessage } from '../messaging/messages';
+import { kindedFailure } from '../messaging/messages';
+import { bindStreamPort } from './streamPort';
 import { createProvider, toProviderError } from '../providers/provider';
-import { renderGlossary } from '../shared/siteRules';
+import { providerTestContext } from '../shared/providerTest';
 import type { ErrorKind, ProviderConfig, TranslateResults, TranslationItem } from '../shared/types';
 import { ChromeTranslationCache } from '../storage/cache';
-import { normalizeSettings } from '../storage/settings';
 import { IdbTmStore, TranslationMemory } from '../storage/tm';
 import { effectiveLanguages } from '../translation/context';
 import { TranslationPipeline } from '../translation/pipeline';
 import { logError, recordStat } from './diagnostics';
-import { getSettings } from './settingsState';
+import { getSettings, senderIsBlacklisted } from './settingsState';
 import { completeTasks, recordInflight } from './tabState';
 
 const translationMemory = new TranslationMemory(new IdbTmStore());
@@ -35,11 +34,21 @@ export async function handleTranslate(
   tabId?: number,
   frameId?: number,
   pageLanguage?: string | null,
+  sender?: chrome.runtime.MessageSender,
 ): Promise<TranslateResults> {
+  if (sender && await senderIsBlacklisted(sender)) {
+    return {
+      results: {},
+      errors: Object.fromEntries(items.map((item) => [
+        item.key, { kind: 'config' as const, message: '当前网站已列入黑名单，翻译已停用' },
+      ])),
+    };
+  }
   return pipeline.translate(
     items.map((item) => ({
       text: item.text,
       cacheScope: item.cacheScope,
+      documentContext: item.documentContext,
       key: item.key,
       domain,
       tabId,
@@ -53,51 +62,26 @@ export async function handleTranslateCue(
   text: string,
   domain?: string,
   tabId?: number,
+  sender?: chrome.runtime.MessageSender,
 ): Promise<{ translated?: string; error?: string; kind?: ErrorKind }> {
-  const res = await pipeline.translate([{ text, domain, tabId }], { immediate: true });
+  if (sender && await senderIsBlacklisted(sender)) {
+    return { error: '当前网站已列入黑名单，翻译已停用', kind: 'config' };
+  }
+  const settings = await getSettings();
+  if (!settings.subtitles.enabled) {
+    return { error: '字幕翻译已关闭', kind: 'config' };
+  }
+  const res = await pipeline.translate([{ text, domain, tabId, frameId: sender?.frameId }], { immediate: true });
   const translated = Object.values(res.results)[0];
   if (translated !== undefined) return { translated };
   const err = Object.values(res.errors)[0];
   return { error: err?.message ?? '翻译失败', kind: err?.kind ?? 'unknown' };
 }
 
-async function handleStreamRequest(port: chrome.runtime.Port, init: StreamPortInit): Promise<void> {
-  const post = (msg: StreamPortMessage): void => {
-    try {
-      port.postMessage(msg);
-    } catch {
-      /* receiver closed */
-    }
-  };
-  const controller = new AbortController();
-  port.onDisconnect.addListener(() => controller.abort());
-  const res = await pipeline.translate(
-    init.items.map((item) => ({
-      text: item.text,
-      key: item.key,
-      cacheScope: item.cacheScope,
-      domain: init.domain,
-    })),
-    {
-      immediate: true,
-      onDelta: (key, delta) => post({ type: 'delta', key, delta }),
-      signal: controller.signal,
-    },
-  );
-  for (const item of init.items) {
-    const text = res.results[item.key];
-    if (text !== undefined) post({ type: 'done', key: item.key, text });
-    else {
-      const err = res.errors[item.key];
-      post({
-        type: 'error',
-        key: item.key,
-        kind: err?.kind ?? 'unknown',
-        message: err?.message ?? '翻译失败',
-      });
-    }
-  }
-  post({ type: 'finished' });
+export async function translateDraft(texts: string[], domain?: string, tabId?: number, frameId?: number) {
+  return pipeline.translate(texts.map((text, index) => ({
+    text, key: String(index), draft: true, domain, tabId, frameId,
+  })), { immediate: texts.length === 1 });
 }
 
 export async function translateSelection(text: string, domain?: string, tabId?: number, frameId?: number) {
@@ -110,7 +94,7 @@ export async function translateSelection(text: string, domain?: string, tabId?: 
       outcome.errors.selection?.message ?? '翻译失败',
     );
   }
-  const provider = settings.providers.find((p) => p.id === settings.activeProviderId);
+  const provider = settings.providers.find((p) => p.id === (outcome.actualProviderId ?? settings.activeProviderId));
   const language = provider ? effectiveLanguages(settings, provider).target : settings.defaultTargetLanguage;
   return { ok: true, translated, language };
 }
@@ -119,13 +103,42 @@ export function cancelTranslations(tabId: number): void {
   pipeline.cancelTab(tabId);
 }
 
-export async function translateMediaTexts(
+export function cancelFrameTranslations(tabId: number, frameId?: number): void {
+  pipeline.cancelFrame(tabId, frameId);
+}
+
+function pipelineTextTranslationResult(
+  prefix: string,
   texts: string[],
-  keyPrefix: 'ocr' | 'asr',
-): Promise<string[]> {
-  const items = texts.map((text, i) => ({ text, key: `${keyPrefix}-${i}` }));
-  const res = await pipeline.translate(items, { immediate: true });
-  return items.map(({ key }) => res.results[key] ?? '');
+  result: TranslateResults,
+): {
+  translations: string[];
+  errors: Array<{ index: number; kind: ErrorKind; message: string }>;
+  actualProviderId?: string;
+} {
+  const errors: Array<{ index: number; kind: ErrorKind; message: string }> = [];
+  const translations = texts.map((_, index) => {
+    const key = `${prefix}-${index}`;
+    const error = result.errors[key];
+    const value = result.results[key] ?? '';
+    if (error) {
+      errors.push({ index, kind: error.kind, message: error.message });
+    } else if (value.trim() === '') {
+      errors.push({ index, kind: 'invalid_response', message: '翻译返回空结果' });
+    }
+    return value;
+  });
+  return {
+    translations,
+    errors,
+    actualProviderId: result.actualProviderId,
+  };
+}
+
+export async function translateMediaTexts(texts: string[], prefix: 'ocr' | 'asr', signal?: AbortSignal) {
+  const items = texts.map((text, i) => ({ text, key: prefix + '-' + i }));
+  const result = await pipeline.translate(items, { immediate: true, signal });
+  return pipelineTextTranslationResult(prefix, texts, result);
 }
 
 export async function clearTranslationMemory(): Promise<void> {
@@ -144,17 +157,14 @@ export async function translationMemoryStats() {
   };
 }
 
-export async function handleTestProvider(raw: ProviderConfig): Promise<{ ok: boolean; result?: string; latencyMs?: number; error?: string }> {
-  const provider = normalizeSettings({ providers: [raw], activeProviderId: raw.id }).providers[0];
+export async function handleTestProvider(provider: ProviderConfig): Promise<{ ok: boolean; result?: string; latencyMs?: number; error?: string }> {
   const started = Date.now();
   try {
     const instance = createProvider(provider);
-    const source = provider.sourceLanguage.trim() !== '' ? provider.sourceLanguage : 'English';
-    const target = provider.targetLanguage.trim() !== '' ? provider.targetLanguage : '简体中文';
     const controller = new AbortController();
     const translated = await instance.translateTexts(
       ['Hello, world!'],
-      { sourceLanguage: source, targetLanguage: target, glossary: renderGlossary((await getSettings()).glossary) },
+      providerTestContext(provider),
       controller.signal,
     );
     return { ok: true, result: translated[0], latencyMs: Date.now() - started };
@@ -167,13 +177,6 @@ export async function handleTestProvider(raw: ProviderConfig): Promise<{ ok: boo
 
 export function registerTranslationPort(): void {
   chrome.runtime.onConnect.addListener((port) => {
-    if (port.name !== STREAM_PORT_NAME) return;
-    port.onMessage.addListener((raw: unknown) => {
-      const init = raw as StreamPortInit;
-      if (!init || !Array.isArray(init.items)) return;
-      void handleStreamRequest(port, init).catch(() => {
-        /* port may already be gone */
-      });
-    });
+    bindStreamPort(port, pipeline, senderIsBlacklisted);
   });
 }

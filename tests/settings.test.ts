@@ -1,6 +1,65 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { defaultSettings } from '../src/shared/constants';
-import { applyFullSettingsSave, normalizeProvider, normalizeSettings, redactSettings, validateImportedSettings } from '../src/storage/settings';
+import { effectiveRuleForHost } from '../src/content/rules';
+import {
+  applyFullSettingsSave,
+  initializeSettings,
+  mergeSettingsDraft,
+  normalizeProvider,
+  normalizeSettings,
+  redactSettings,
+  updateSettings,
+  validateImportedSettings,
+} from '../src/storage/settings';
+
+describe('first installation', () => {
+  it('cannot replace an Options save that is already committing when onInstalled fires', async () => {
+    const store: Record<string, unknown> = {};
+    let unblock!: () => void;
+    const writesAllowed = new Promise<void>(done => { unblock = done; });
+    let started!: () => void;
+    const startedWriting = new Promise<void>(done => { started = done; });
+    const local = {
+      get: async () => ({ ...store }),
+      set: vi.fn(async (changes: object) => {
+        started();
+        await writesAllowed;
+        Object.assign(store, changes);
+      }),
+    };
+    vi.stubGlobal('chrome', { storage: { local } });
+    try {
+      const saving = updateSettings(s => ({ ...s, defaultTargetLanguage: 'French' }));
+      await startedWriting;
+      const installing = initializeSettings();
+      unblock();
+      await Promise.all([saving, installing]);
+      expect(store.settings).toMatchObject({ defaultTargetLanguage: 'French' });
+      expect(local.set).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('writes once on an empty install and never overwrites a failed read', async () => {
+    const store: Record<string, unknown> = {};
+    const local = {
+      get: vi.fn(async () => ({ ...store })),
+      set: vi.fn(async (changes: object) => { Object.assign(store, changes); }),
+    };
+    vi.stubGlobal('chrome', { storage: { local } });
+    try {
+      local.get.mockRejectedValueOnce(new Error('read failed'));
+      await expect(initializeSettings()).rejects.toThrow('read failed');
+      expect(local.set).not.toHaveBeenCalled();
+      await Promise.all([initializeSettings(), initializeSettings()]);
+      expect(store.settings).toMatchObject({ activeProviderId: defaultSettings().activeProviderId });
+      expect(local.set).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
 
 describe('normalizeSettings', () => {
   it('returns defaults for garbage input', () => {
@@ -60,6 +119,7 @@ describe('normalizeProvider', () => {
     expect(p?.supportsStreaming).toBe(true);
     expect(p?.supportsVision).toBe(false);
     expect(p?.supportsAsr).toBe(false);
+    expect(p).not.toHaveProperty('thinkingLevel');
     const on = normalizeProvider({
       id: 'b',
       type: 'openai-compatible',
@@ -67,10 +127,17 @@ describe('normalizeProvider', () => {
       supportsVision: true,
       supportsAsr: true,
       supportsStreaming: false,
+      thinkingLevel: 'none',
     });
     expect(on?.supportsVision).toBe(true);
     expect(on?.supportsAsr).toBe(true);
     expect(on?.supportsStreaming).toBe(false);
+    expect(on?.thinkingLevel).toBe('none');
+  });
+
+  it('ignores an invalid thinking level and omits it for other provider types', () => {
+    expect(normalizeProvider({ id: 'a', type: 'opencode-go', thinkingLevel: 3 })).not.toHaveProperty('thinkingLevel');
+    expect(normalizeProvider({ id: 'b', type: 'deepl', thinkingLevel: 'low' })).not.toHaveProperty('thinkingLevel');
   });
 });
 
@@ -86,6 +153,16 @@ describe('validateImportedSettings', () => {
   it('rejects non-objects', () => {
     expect(validateImportedSettings('hello')).toBeNull();
     expect(validateImportedSettings(null)).toBeNull();
+  });
+  it('rejects empty, unrelated and invalid backup shapes before defaults are added', () => {
+    const rules = { app: 'polypage-site-rules', rules: [{ match: ['example.test'] }] };
+    expect(validateImportedSettings({})).toBeNull();
+    expect(validateImportedSettings([])).toBeNull();
+    expect(validateImportedSettings(rules)).toBeNull();
+    expect(validateImportedSettings({ app: 'wrong', settings: { providers: [] } })).toBeNull();
+    expect(validateImportedSettings({ providers: [] })).toBeNull();
+    expect(validateImportedSettings({ providers: [{}] })).toBeNull();
+    expect(validateImportedSettings({ providers: [{ id: 'x', type: 'custom-http', baseUrl: '' }] })).toBeNull();
   });
 });
 
@@ -134,9 +211,43 @@ describe('applyFullSettingsSave (M-40)', () => {
     const next = applyFullSettingsSave(incoming, current, 'replace');
     expect(next.ocrPacks.extraLangs).toEqual([]);
   });
+
+  it('bumps the glossary identity when an imported document changes terms', () => {
+    const current = defaultSettings();
+    current.glossaryVersion = 2;
+    current.glossary = [{ source: 'blue', target: 'A' }];
+    const incoming = structuredClone(current);
+    incoming.glossary = [{ source: 'blue', target: 'B' }];
+    const next = applyFullSettingsSave(incoming, current, 'replace');
+    expect(next.glossaryVersion).toBe(3);
+    expect(next.glossary).toEqual([{ source: 'blue', target: 'B' }]);
+  });
+
+  it('keeps an independent Popup write when an Options draft changes another field', () => {
+    const base = defaultSettings();
+    const incoming = structuredClone(base);
+    incoming.defaultTargetLanguage = 'Français';
+    const current = structuredClone(base);
+    current.selectionTranslate = 'off';
+    const next = mergeSettingsDraft(incoming, base, current);
+    expect(next.defaultTargetLanguage).toBe('Français');
+    expect(next.selectionTranslate).toBe('off');
+  });
 });
 
 describe('built-in site rules (M-64)', () => {
+  it('recognizes the privacy-enhanced YouTube player in fresh and existing settings', () => {
+    const original = { id: 'builtin-youtube', match: ['*.youtube.com'], subtitleSelectors: ['.ytp-caption-segment'] };
+    for (const settings of [defaultSettings(), normalizeSettings({ siteRules: [original] })]) {
+      expect(effectiveRuleForHost('www.youtube-nocookie.com', settings.siteRules).subtitleSelectors)
+        .toEqual(['.ytp-caption-segment']);
+      expect(effectiveRuleForHost('www.youtube-nocookie.com.example.org', settings.siteRules).subtitleSelectors)
+        .toEqual([]);
+    }
+    const disabled = normalizeSettings({ siteRules: [{ ...original, enabled: false }] });
+    expect(effectiveRuleForHost('www.youtube-nocookie.com', disabled.siteRules).subtitleSelectors).toEqual([]);
+  });
+
   it('keeps a disabled built-in after normalize instead of resurrecting a second copy', () => {
     const s = normalizeSettings({
       siteRules: [{ id: 'builtin-wikipedia', match: ['*.wikipedia.org'], enabled: false }],

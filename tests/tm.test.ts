@@ -3,6 +3,7 @@
  * / disabled does not write.
  */
 import { describe, expect, it } from 'vitest';
+import { hashText } from '../src/shared/utils';
 import {
   MemoryTmStore,
   TranslationMemory,
@@ -27,6 +28,15 @@ describe('normalizeTmSource', () => {
     const b = tmEntryHash(normalizeTmSource('Hello, world'), PAIR);
     expect(a).toBe(b);
   });
+
+  it('keeps currency and programming symbols that carry meaning', () => {
+    expect(normalizeTmSource('Price is $10')).toBe('Price is $10');
+    expect(normalizeTmSource('Price is €10')).toBe('Price is €10');
+    expect(tmEntryHash(normalizeTmSource('Price is $10'), PAIR)).not.toBe(
+      tmEntryHash(normalizeTmSource('Price is €10'), PAIR),
+    );
+    expect(normalizeTmSource('Compile using C')).not.toBe(normalizeTmSource('Compile using C++'));
+  });
 });
 
 describe('isTmEligible', () => {
@@ -40,6 +50,28 @@ describe('isTmEligible', () => {
 });
 
 describe('TranslationMemory', () => {
+  it('counts all three normalized hits and evicts the newer cold entry first', async () => {
+    const store = new MemoryTmStore();
+    const tm = new TranslationMemory(store, 2);
+    await tm.remember([{source:'Hot sentence',target:'热'}, {source:'Cold sentence',target:'冷'}],PAIR);
+    const hits=await tm.lookup(['Hot sentence',' Hot   sentence.','Hot sentence!'].map((text,i)=>({text,key:String(i)})),PAIR);
+    expect([...hits.values()]).toEqual(['热','热','热']);
+    expect(await new TranslationMemory(store,2).stats()).toEqual({entries:2,hits:3});
+    await tm.remember([{source:'New sentence',target:'新'}],PAIR);
+    expect((await store.getAll()).map(e=>[e.target,e.hits])).toEqual([['热',3],['新',0]]);
+  });
+  it('preserves programming-language symbols and ignores ambiguous legacy normalized rows', async () => {
+    const store = new MemoryTmStore();
+    const tm = new TranslationMemory(store, 10);
+    await store.put({
+      hash: hashText(PAIR + '\u0000g0\u0000Compile using C'), source: 'Compile using C',
+      target: '使用 C++ 编译', langPair: PAIR, hits: 0, ts: 0,
+    });
+    const variants = ['C', 'C#', 'C++'].map(language => ({ key: language, text: 'Compile using ' + language }));
+    expect((await tm.lookup(variants, PAIR)).size).toBe(0);
+    await tm.remember(variants.map(item => ({ source: item.text, target: item.key })), PAIR);
+    expect([...await tm.lookup(variants, PAIR)]).toEqual(variants.map(item => [item.key, item.key]));
+  });
   it('hits after a remember on the normalized sentence', async () => {
     const tm = new TranslationMemory(new MemoryTmStore(), 10);
     await tm.remember([{ source: 'Hello, world!', target: '你好，世界' }], PAIR);

@@ -4,15 +4,15 @@
  * 1. Bundle Popup + Options HTML pages (multi-entry HTML build, may code-split).
  * 2. Bundle the background service worker as a single self-contained ES module.
  * 3. Bundle the content script as a single self-contained IIFE.
- * 4. Copy static assets (manifest.json, icons, content styles) into dist/.
+ * 4. Copy static assets (manifest.json, icons, content styles and the pinned
+ *    pdf.js CMap/font data) into dist/.
  *
  * The three builds are separate because MV3 content scripts cannot be ES
  * modules and cannot load shared chunks, while the service worker is a module.
  */
-import { build } from 'vite';
-import { cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { verifyVendor, verifyManifest } from './vendor-integrity.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeFirefoxDist, GECKO_ID } from './manifest-firefox.mjs';
@@ -78,6 +78,9 @@ async function buildViewer() {
     },
   });
   const deepHtml = path.join(dist, 'viewer', 'src', 'viewer', 'pdf-viewer.html');
+  for (const name of ['pdf-worker.mjs', 'compat.mjs']) {
+    await cp(path.join(root, 'src/viewer/pdf', name), path.join(dist, 'viewer', name));
+  }
   if (existsSync(deepHtml)) {
     const html = (await readFile(deepHtml, 'utf8')).replace(/\.\.\/\.\.\//g, './');
     await writeFile(path.join(dist, 'viewer', 'pdf-viewer.html'), html);
@@ -88,36 +91,18 @@ async function buildViewer() {
 /**
  * Verify the locally packaged pdf.js + tesseract.js vendor distribution
  * against pinned SHA-256 hashes (spec 3.0 §13 / 4.0 §7.1), then copy it
- * to dist/vendor (including nested tessdata/). Same-repo hashes are drift detection, not tamper-proofing.
+ * to dist/vendor (including nested tessdata/, cmaps/ and standard_fonts/).
+ * Same-repo hashes are drift detection, not tamper-proofing.
  */
-async function copyVendor() {
-  const vendorDir = path.join(root, 'vendor');
-  const hashesPath = path.join(root, 'scripts', 'vendor-hashes.json');
-  const spec = JSON.parse(await readFile(hashesPath, 'utf8'));
-  const files = Object.keys(spec.files ?? {});
-  if (files.length === 0) throw new Error('vendor-hashes.json lists no files');
-  for (const name of files) {
-    const file = path.join(vendorDir, name);
-    if (!existsSync(file)) throw new Error(`vendor file missing: ${name}`);
-    const digest = createHash('sha256').update(await readFile(file)).digest('hex');
-    if (digest !== spec.files[name]) {
-      throw new Error(
-        `vendor hash mismatch for ${name}: expected ${spec.files[name]}, got ${digest}. ` +
-          'Re-run scripts/sync-vendor.mjs to re-pin after a deliberate pdf.js / tesseract.js upgrade.',
-      );
-    }
-  }
+async function copyVendor(vendorDir, spec) {
+  const files = Object.keys(spec.files);
   await mkdir(path.join(dist, 'vendor'), { recursive: true });
   await mkdir(path.join(dist, 'vendor', 'tessdata'), { recursive: true });
-  for (const name of files) {
+  await Promise.all(files.map(async name => {
     const dest = path.join(dist, 'vendor', name);
     await mkdir(path.dirname(dest), { recursive: true });
     await cp(path.join(vendorDir, name), dest);
-  }
-  const license = path.join(vendorDir, 'LICENSE');
-  if (existsSync(license)) await cp(license, path.join(dist, 'vendor', 'LICENSE'));
-  const tessLicense = path.join(vendorDir, 'tesseract.LICENSE');
-  if (existsSync(tessLicense)) await cp(tessLicense, path.join(dist, 'vendor', 'tesseract.LICENSE'));
+  }));
   const tessLabel = spec.tesseractJsVersion ? ` + tesseract.js v${spec.tesseractJsVersion}` : '';
   console.log(`    vendor pdf.js v${spec.pdfjsVersion}${tessLabel} verified (${files.length} files) and copied`);
 }
@@ -171,7 +156,7 @@ async function copyStatic() {
   await cp(path.join(root, 'src/styles/content.css'), path.join(dist, 'styles/content.css'));
 }
 
-async function verifyDist() {
+async function verifyDist(dir, spec) {
   const required = [
     'manifest.json',
     'background.js',
@@ -180,12 +165,15 @@ async function verifyDist() {
     'options/options.html',
     'offscreen/offscreen.html',
     'viewer/pdf-viewer.html',
+    'viewer/pdf-worker.mjs',
+    'viewer/compat.mjs',
     'vendor/pdf.min.mjs',
     'vendor/pdf.worker.min.mjs',
+    'vendor/cmaps/UniGB-UCS2-H.bcmap',
+    'vendor/standard_fonts/LiberationSans-Regular.ttf',
     'vendor/tesseract.esm.min.js',
     'vendor/tesseract-worker.min.js',
     'vendor/tesseract-core-simd-lstm.wasm.js',
-    'vendor/tesseract-core-simd-lstm.wasm',
     'vendor/tessdata/eng.traineddata',
     'vendor/tessdata/chi_sim.traineddata',
     'styles/content.css',
@@ -196,31 +184,20 @@ async function verifyDist() {
   ];
   const missing = [];
   for (const rel of required) {
-    const p = path.join(dist, rel);
+    const p = path.join(dir, rel);
     if (!existsSync(p)) missing.push(rel);
   }
   if (missing.length > 0) {
     throw new Error(`dist verification failed, missing: ${missing.join(', ')}`);
   }
-  // Manifest must be valid JSON and reference files that exist.
-  const { readFile } = await import('node:fs/promises');
-  const manifest = JSON.parse(await readFile(path.join(dist, 'manifest.json'), 'utf8'));
-  const referenced = [
-    manifest.background?.service_worker,
-    manifest.content_scripts?.[0]?.js?.[0],
-    manifest.content_scripts?.[0]?.css?.[0],
-    manifest.action?.default_popup,
-    manifest.options_page,
-    ...Object.values(manifest.icons ?? {}),
-  ].filter(Boolean);
-  for (const rel of referenced) {
-    const p = path.join(dist, rel);
-    if (!existsSync(p)) throw new Error(`manifest references missing file: ${rel}`);
-    const s = await stat(p);
-    if (s.size === 0) throw new Error(`manifest references empty file: ${rel}`);
-  }
+  await verifyManifest(dir);
+  await verifyVendor(path.join(dir, 'vendor'), spec);
 }
 
+const vendorDir = path.join(root, 'vendor');
+const spec = JSON.parse(await readFile(path.join(root, 'scripts/vendor-hashes.json'), 'utf8'));
+await verifyVendor(vendorDir, spec);
+const { build } = await import('vite');
 await rm(dist, { recursive: true, force: true });
 console.log('[1/7] Building popup/options pages...');
 await buildPages();
@@ -232,11 +209,12 @@ console.log('[4/7] Building content script...');
 await buildContent();
 console.log('[5/7] Generating icons + copying static assets + verifying vendor pdf.js / tesseract...');
 await copyStatic();
-await copyVendor();
+await copyVendor(vendorDir, spec);
 console.log('[6/7] Verifying dist...');
-await verifyDist();
+await verifyDist(dist, spec);
 console.log('[7/7] Writing dist-firefox/ (gecko.id + event-page background)...');
 const fx = await writeFirefoxDist(dist, path.join(root, 'dist-firefox'));
+await verifyDist(fx.outDir, spec);
 const fxManifest = JSON.parse(await readFile(path.join(fx.outDir, 'manifest.json'), 'utf8'));
 if (fxManifest.browser_specific_settings?.gecko?.id !== GECKO_ID) {
   throw new Error('dist-firefox manifest missing gecko.id');

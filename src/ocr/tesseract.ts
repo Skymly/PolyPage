@@ -31,8 +31,27 @@ export function splitOcrText(text: string): string[] {
     .filter((s) => s.length > 0);
 }
 
+interface TessPage {
+  text?: string;
+  lines?: Partial<TessLineBox>[];
+  blocks?: Array<{ paragraphs: Array<{ lines: Partial<TessLineBox>[] }> }> | null;
+}
+
+function pageLines(page?: TessPage): TessLineBox[] | undefined {
+  const nested = page?.blocks?.flatMap(block => block.paragraphs.flatMap(p => p.lines));
+  const lines = nested?.length ? nested : page?.lines;
+  return lines?.flatMap(line => {
+    const text = line.text?.trim();
+    if (!text) return [];
+    const b = line.bbox;
+    const valid = b && [b.x0,b.y0,b.x1,b.y1].every(Number.isFinite) &&
+      b.x0 >= 0 && b.y0 >= 0 && b.x1 > b.x0 && b.y1 > b.y0;
+    return [{ text, ...(valid ? { bbox: b } : {}) }];
+  });
+}
+
 export interface TessJsWorker {
-  recognize(dataUrl: string): Promise<{ data?: { text?: string; lines?: Array<{ text?: string; bbox?: { x0: number; y0: number; x1: number; y1: number } }> } }>;
+  recognize(dataUrl: string, options: object, output: { text: true; blocks: true }): Promise<{ data?: TessPage }>;
   terminate(): Promise<void> | Promise<unknown>;
 }
 
@@ -70,26 +89,14 @@ export class TessWorkerPool {
         onAbort();
         return;
       }
-      worker.recognize(dataUrl).then(
+      worker.recognize(dataUrl, {}, { text: true, blocks: true }).then(
         ({ data }) => {
           signal.removeEventListener('abort', onAbort);
           if (signal.aborted) {
             failAbort();
             return;
           }
-          const page = data as {
-            text?: string;
-            lines?: Array<{ text?: string; bbox?: { x0: number; y0: number; x1: number; y1: number } }>;
-          };
-          const lines = Array.isArray(page?.lines)
-            ? page.lines
-                .map((line) => ({
-                  text: (line.text ?? '').trim(),
-                  ...(line.bbox ? { bbox: line.bbox } : {}),
-                }))
-                .filter((line) => line.text.length > 0)
-            : undefined;
-          resolve({ text: data?.text ?? '', lines });
+          resolve({ text: data?.text ?? '', lines: pageLines(data) });
         },
         (err) => {
           signal.removeEventListener('abort', onAbort);
@@ -133,7 +140,8 @@ const defaultPool = new TessWorkerPool(async (lang) => {
     langPath: vendor('tessdata'),
     workerBlobURL: false,
     gzip: false,
-    // Extra languages are hash-verified and seeded by the background.
+    // Both modes in v7 read the verified packs seeded by OcrPackManager.
+    // Only the manager should write or delete those IndexedDB entries.
     cacheMethod: 'readOnly',
     errorHandler: (err) => {
       tessGlobal.__ppTessErr = err instanceof Error ? err.message : String(err);
@@ -236,13 +244,14 @@ async function recognizeViaOffscreen(
   }
   await ensureOffscreenDocument();
   if (signal.aborted) throw new ProviderError('aborted', '已取消');
-  const request = sendRecognizeToOffscreen(input, signal);
+  const requestId = `tess-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const request = sendRecognizeToOffscreen(input, requestId, signal);
   const response = await new Promise<{ ok?: boolean; text?: string; lines?: TessLineBox[]; error?: string } | undefined>(
     (resolve, reject) => {
       const timer = setTimeout(() => reject(new ProviderError('invalid_response', 'Tesseract 识别超时')), 90_000);
       const onAbort = () => {
         clearTimeout(timer);
-        void chrome.runtime.sendMessage({ type: 'tesseract-abort' }).catch(() => undefined);
+        void chrome.runtime.sendMessage({ type: 'tesseract-abort', requestId }).catch(() => undefined);
         reject(new ProviderError('aborted', '已取消'));
       };
       signal.addEventListener('abort', onAbort, { once: true });
@@ -268,6 +277,7 @@ async function recognizeViaOffscreen(
 
 async function sendRecognizeToOffscreen(
   input: { dataUrl: string; langs: string[] },
+  requestId: string,
   signal: AbortSignal,
 ): Promise<{ ok?: boolean; text?: string; lines?: TessLineBox[]; error?: string } | undefined> {
   let lastError: unknown;
@@ -276,6 +286,7 @@ async function sendRecognizeToOffscreen(
     try {
       return (await chrome.runtime.sendMessage({
         type: 'tesseract-recognize',
+        requestId,
         dataUrl: input.dataUrl,
         langs: input.langs,
       })) as { ok?: boolean; text?: string; lines?: TessLineBox[]; error?: string } | undefined;

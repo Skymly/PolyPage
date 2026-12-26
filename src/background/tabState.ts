@@ -1,7 +1,9 @@
+import type { RuntimeMessage } from '../messaging/messages';
+import { isExtensionPageSender } from './privilegedSender';
 import { sendTabCommand, sendViewerResume } from '../messaging/messages';
 import type { FrameStateEntry, PageState } from '../shared/types';
-import { IdbTaskStore, resumePayloadForTab, TaskTable } from '../storage/taskTable';
-import { isExtensionViewerUrl, settleInflightAfterAttempt, tabIdForTranslate } from './recoverInflight';
+import { IdbTaskStore, resumePayloadForTab, resumeRecordsByFrame, TaskTable } from '../storage/taskTable';
+import { isExtensionViewerUrl, tabIdForTranslate } from './recoverInflight';
 
 /** Resume task table (spec 3.0 §8.4). Falls back to in-memory when IndexedDB
  *  is unavailable (never blocks translation). */
@@ -10,11 +12,12 @@ const taskTable = new TaskTable(new IdbTaskStore());
 export async function completeTasks(
   tabId: number | undefined,
   keys: string[],
-  frameId?: number,
+  frameId: number | undefined,
+  recordIds: string[],
 ): Promise<void> {
-  if (tabId === undefined || keys.length === 0) return;
+  if (tabId === undefined || !recordIds.length) return;
   try {
-    await taskTable.markDone(tabId, keys, frameId);
+    await taskTable.markDone(tabId, keys, frameId ?? 0, recordIds);
   } catch {
     /* persistence is best-effort */
   }
@@ -24,7 +27,7 @@ export async function recordInflight(
   tabId: number | undefined,
   frameId: number | undefined,
   items: { key: string; text: string }[],
-): Promise<void> {
+) {
   if (tabId === undefined || items.length === 0) return;
   try {
     let pageUrl: string | undefined;
@@ -33,7 +36,7 @@ export async function recordInflight(
     } catch {
       /* tab gone */
     }
-    await taskTable.markInflight(tabId, frameId ?? 0, items, pageUrl);
+    return await taskTable.markInflight(tabId, frameId ?? 0, items, pageUrl);
   } catch {
     /* persistence is best-effort */
   }
@@ -86,7 +89,7 @@ export async function handleGetFrameStates(tabId?: number): Promise<{ frames: Fr
  */
 export async function recoverInflightTasks(): Promise<void> {
   try {
-    const inflight = await taskTable.listInflight();
+    const inflight = await taskTable.listRecoverable();
     if (inflight.length === 0) return;
     const byTab = new Map<number, typeof inflight>();
     for (const rec of inflight) {
@@ -97,51 +100,70 @@ export async function recoverInflightTasks(): Promise<void> {
     }
     for (const [tabId, records] of byTab) {
       let tabExists = false;
-      let delivered = false;
       try {
         const tab = await chrome.tabs.get(tabId); // throws when the tab is gone
         tabExists = true;
-        const tasks = resumePayloadForTab(records, tab.url);
-        if (tasks.length === 0) {
-          delivered = true;
-        } else if (isExtensionViewerUrl(tab.url)) {
-          await sendViewerResume(tabId, tasks);
-          delivered = true;
+        const currentRecords = records.filter(
+          (record) => !record.pageUrl || !tab.url || record.pageUrl === tab.url,
+        );
+        const staleRecords = records.filter((record) => !currentRecords.includes(record));
+        await taskTable.removeRecords(staleRecords);
+        if (isExtensionViewerUrl(tab.url)) {
+          const tasks = resumePayloadForTab(currentRecords, tab.url);
+          if (tasks.length > 0) {
+            const reply = await sendViewerResume(tabId, tasks);
+            await taskTable.acknowledge(currentRecords, reply);
+          }
         } else {
-          await sendTabCommand(tabId, { type: 'wt:resume-inflight', tasks });
-          delivered = true;
+          const recordsByFrame = resumeRecordsByFrame(currentRecords, tab.url);
+          for (const [frameId, frameRecords] of recordsByFrame) {
+            const tasks = frameRecords.map((record) => ({
+              key: record.taskKey,
+              textHash: record.textHash,
+            }));
+            try {
+              const response = await sendTabCommand(
+                tabId,
+                { type: 'wt:resume-inflight', tasks },
+                { frameId },
+              );
+              await taskTable.acknowledge(frameRecords, response);
+            } catch {
+              /* Keep this frame's snapshot for a later recovery attempt. */
+            }
+          }
         }
       } catch {
         // Tab closed or receiver absent — keep records when the tab still exists.
       }
-      await settleInflightAfterAttempt(tabExists, delivered, () => taskTable.removeTab(tabId));
+      if (!tabExists) await taskTable.removeTab(tabId);
     }
   } catch {
     /* IndexedDB unavailable; resume is best-effort */
   }
 }
 
-export async function takeInflight(
-  requestedTabId: number | undefined,
-  senderTabId: number | undefined,
-  respond: (response: { tasks: ReturnType<typeof resumePayloadForTab> }) => void,
-): Promise<void> {
-  const tabId = tabIdForTranslate(requestedTabId, senderTabId);
-  if (tabId === undefined) {
-    respond({ tasks: [] });
-    return;
-  }
-  const inflight = await taskTable.listInflight();
-  const mine = inflight.filter((r) => r.tabId === tabId);
+export async function viewerInflight(
+  message: Extract<RuntimeMessage, { type: 'get-inflight' | 'ack-inflight' }>,
+  sender: chrome.runtime.MessageSender,
+  extensionOrigin: string,
+) {
+  const tabId = tabIdForTranslate(message.tabId, sender.tab?.id);
+  const viewer = isExtensionPageSender(sender, extensionOrigin) &&
+    new URL(sender.url!).pathname === '/viewer/pdf-viewer.html';
+  const unavailable = message.type === 'get-inflight' ? { tasks: [] } : { ok: false };
+  if (tabId === undefined || !viewer) return unavailable;
   let url: string | undefined;
   try {
     url = (await chrome.tabs.get(tabId)).url;
   } catch {
-    await taskTable.removeTab(tabId);
-    respond({ tasks: [] });
-    return;
+    return unavailable;
   }
-  const tasks = resumePayloadForTab(mine, url);
-  respond({ tasks });
-  if (tasks.length > 0) await taskTable.removeTab(tabId);
+  const mine = (await taskTable.listRecoverable()).filter(r =>
+    r.tabId === tabId && r.frameId === 0 && (!r.pageUrl || r.pageUrl === url));
+  if (message.type === 'ack-inflight') {
+    await taskTable.acknowledge(mine, { ok: true, acceptedTasks: message.acceptedTasks }, true);
+    return { ok: true };
+  }
+  return { tasks: resumePayloadForTab(mine, url, true) };
 }

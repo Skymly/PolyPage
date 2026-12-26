@@ -23,11 +23,13 @@ import { DomObserver } from './observer';
 import { effectiveRuleForHost, hostBlacklisted, resolveBlacklistHost, topLevelHostname } from './rules';
 import { isInsertedOwnElement } from './scanner';
 import { SelectionTranslator } from './selection';
+import { DraftTranslator } from './draftTranslator';
 import { PageTranslator } from './translator';
 import {
   AsrSession,
   SubtitleManager,
   captureMediaWindow,
+  fullCapturePrompt,
   isAbortError,
   rejectWholeFileFallback,
   resolveCaptureDuration,
@@ -43,6 +45,7 @@ const translator = new PageTranslator();
 translator.init();
 
 const selectionTranslator = new SelectionTranslator();
+const draftTranslator = new DraftTranslator();
 const subtitleManager = new SubtitleManager();
 const asrSession = new AsrSession();
 const imageController = new ImageTranslateController();
@@ -68,6 +71,7 @@ function isOwnNode(node: Node): boolean {
   if (
     node.classList.contains('wt-tooltip-host') ||
     node.classList.contains('wt-selection-host') ||
+    node.classList.contains('wt-draft-host') ||
     node.classList.contains('wt-ocr-host') ||
     node.classList.contains(OCR_OVERLAY_HOST_CLASS) ||
     node.classList.contains('wt-img-btn') ||
@@ -85,10 +89,7 @@ function isOwnNode(node: Node): boolean {
 
 const observer = new DomObserver(
   () => {
-    if (translator.active) {
-      translator.detectRecycledNodes();
-      translator.rescan();
-    }
+    if (translator.active) translator.rescan();
   },
   isOwnNode,
 );
@@ -104,6 +105,7 @@ function extendedState(): PageState {
   state.subtitleVideos = subtitleManager.subtitleVideoCount();
   state.captionlessMedia = subtitleManager.captionlessMediaCount();
   state.asrActive = subtitleManager.asrActive() || asrSession.active;
+  state.asrWindow = subtitleManager.asrWindow;
   state.ocrPanelText = imageController.panelText();
   return state;
 }
@@ -126,7 +128,12 @@ function scheduleReport(): void {
 /* ------------------------------- language detect ------------------------------ */
 
 function detectPageLanguage(): void {
-  if (contentSettings?.languageDetection === 'off') return;
+  if (contentSettings?.languageDetection === 'off') {
+    pageLanguage = null;
+    pageLanguageConfident = false;
+    translator.configure({ pageLanguage: null });
+    return;
+  }
   const nodes = document.querySelectorAll('p, h1, h2, h3, h4, li, blockquote, td');
   const samples: string[] = [];
   for (const node of Array.from(nodes)) {
@@ -139,6 +146,7 @@ function detectPageLanguage(): void {
   const result = detectLanguage(samples);
   pageLanguage = result.language;
   pageLanguageConfident = result.confident;
+  translator.configure({ pageLanguage: result.confident ? result.language : null });
 }
 
 /** True when a confident detection matches the configured target. */
@@ -150,22 +158,27 @@ function pageMatchesTargetLanguage(): boolean {
   return pageLanguageBlocksAutoTranslate(pageLanguage, pageLanguageConfident, base);
 }
 
-/** force is only sent by the popup / tests — there is no page-script sender (M-88). */
-async function handleTranscribeMedia(force: boolean): Promise<{ ok: boolean; skipped?: string; error?: string }> {
+function cancelAsr(): void {
+  const requestId = asrSession.abort();
+  if (requestId) void sendRuntime({ type: 'asr-cancel', requestId }).catch(() => undefined);
+  subtitleManager.closeAsr();
+  scheduleReport();
+}
+
+async function handleTranscribeMedia(force: boolean): Promise<{ ok: boolean; skipped?: string; cancelled?: boolean; error?: string }> {
+  if (asrSession.inFlight || subtitleManager.asrActive()) {
+    cancelAsr();
+    return { ok: true, cancelled: true };
+  }
   if (!contentSettings?.asrEnabled) return { ok: false, error: '语音转写已关闭' };
   if (!contentSettings.asrSupported) return { ok: false, error: '当前翻译服务不支持转写' };
-  if (asrSession.active) return { ok: false, error: '转写进行中' };
-  if (subtitleManager.asrActive()) {
-    subtitleManager.restoreAll();
-    scheduleReport();
-    return { ok: true };
-  }
-  if (subtitleManager.subtitleVideoCount() > 0 && !force) {
-    return { ok: true, skipped: 'has-tracks' };
-  }
   const media = subtitleManager.pickCaptionlessMedia();
-  if (!media) return { ok: false, error: '没有可转写的无字幕媒体' };
-  subtitleManager.pinAsrTarget(media);
+  if (!media) {
+    if (subtitleManager.mediaForTranscription() && !force) {
+      return { ok: true, skipped: 'has-tracks' };
+    }
+    return { ok: false, error: '无法确定要转写的无字幕媒体，请先点击目标播放器' };
+  }
   const maxSeconds = contentSettings.asrMaxSeconds ?? 90;
   const resolved = resolveCaptureDuration({
     mediaDuration: media.duration,
@@ -173,17 +186,12 @@ async function handleTranscribeMedia(force: boolean): Promise<{ ok: boolean; ski
     maxSeconds,
     confirmFull: contentSettings.asrConfirmFull ?? true,
     confirmFullNow: (remaining) =>
-      window.confirm(
-        `默认只转写 ${maxSeconds} 秒。整段约 ${Math.round(remaining)} 秒将上传到当前 Provider 或本地网关。确定转写整段，取消则只转写 ${maxSeconds} 秒。`,
-      ),
+      window.confirm(fullCapturePrompt(maxSeconds, remaining)),
   });
   if (resolved.ended || resolved.duration <= 0) return { ok: false, error: '媒体已播放完毕' };
   const duration = resolved.duration;
+  subtitleManager.pinAsrTarget(media);
   const { requestId, signal } = asrSession.start();
-  const onHide = (): void => {
-    asrSession.abort();
-  };
-  window.addEventListener('pagehide', onHide);
   scheduleReport();
   try {
     let captured: { mime: string; bytes: Uint8Array; start: number; duration: number };
@@ -193,10 +201,8 @@ async function handleTranscribeMedia(force: boolean): Promise<{ ok: boolean; ski
       if (isAbortError(e) || signal.aborted) return { ok: true };
       return rejectWholeFileFallback(e);
     }
-    if (signal.aborted) {
-      void sendRuntime({ type: 'asr-cancel', requestId });
-      return { ok: true };
-    }
+    if (signal.aborted) return { ok: true, cancelled: true };
+    if (subtitleManager.asrTargetMedia() !== media) return { ok: false, error: '媒体已切换，请重新转写' };
     const res = await sendRuntime({
       type: 'asr-start',
       requestId,
@@ -204,13 +210,12 @@ async function handleTranscribeMedia(force: boolean): Promise<{ ok: boolean; ski
       base64: bytesToBase64(captured.bytes),
       windowStart: captured.start,
       windowDuration: captured.duration,
-      languageHint: pageLanguage ?? undefined,
+      languageHint: pageLanguageConfident ? pageLanguage ?? undefined : undefined,
     });
-    if (signal.aborted) {
-      void sendRuntime({ type: 'asr-cancel', requestId });
-      return { ok: true };
-    }
+    if (signal.aborted) return { ok: true, cancelled: true };
+    if (subtitleManager.asrTargetMedia() !== media) return { ok: false, error: '媒体已切换，请重新转写' };
     if (!res?.ok) return { ok: false, error: res && 'error' in res ? res.error : '转写失败' };
+    if (!res.cues.length) return { ok: false, error: '没有识别到语音，请检查播放位置后重试' };
     subtitleManager.applyMemoryCues(
       media,
       res.cues.map((c) => ({
@@ -220,11 +225,15 @@ async function handleTranscribeMedia(force: boolean): Promise<{ ok: boolean; ski
         translation: c.translation,
       })),
     );
+    subtitleManager.setReplayWindow(captured.start, captured.duration);
     scheduleReport();
     return { ok: true };
+  } catch (error) {
+    if (signal.aborted) return { ok: true, cancelled: true };
+    throw error;
   } finally {
-    window.removeEventListener('pagehide', onHide);
-    asrSession.finish();
+    if (asrSession.requestId === requestId && !subtitleManager.asrWindow) subtitleManager.closeAsr();
+    asrSession.finish(requestId);
     scheduleReport();
   }
 }
@@ -238,13 +247,19 @@ function defaultMode(): ContentSettings['defaultDisplayMode'] {
 function restorePageLayers(): void {
   const asrRequestId = restorePage({
     abortAsr: () => asrSession.abort(),
+    cancelImage: () => imageController.restore(),
     restoreTranslator: () => translator.restore(),
     restoreSubtitles: () => subtitleManager.restoreAll(),
     removeOverlay: removeImageOverlay,
     stopObserver: () => observer.stop(),
     scheduleReport,
   });
-  if (asrRequestId) void sendRuntime({ type: 'asr-cancel', requestId: asrRequestId });
+  if (asrRequestId) void sendRuntime({ type: 'asr-cancel', requestId: asrRequestId }).catch(() => undefined);
+  if (!translator.blacklisted && contentSettings?.asrEnabled) subtitleManager.wireInteraction();
+}
+
+function rejectWhenBlacklisted(): { ok: false; error: string } | null {
+  return translator.blacklisted ? { ok: false, error: '当前网站已列入黑名单，入口已停用' } : null;
 }
 
 async function handleCommand(cmd: TabCommand): Promise<unknown> {
@@ -252,6 +267,8 @@ async function handleCommand(cmd: TabCommand): Promise<unknown> {
     case 'wt:get-state':
       return extendedState();
     case 'wt:translate': {
+      const blocked = rejectWhenBlacklisted();
+      if (blocked) return blocked;
       observer.start();
       const mode = cmd.mode ?? defaultMode();
       void translator.translate(mode);
@@ -262,34 +279,47 @@ async function handleCommand(cmd: TabCommand): Promise<unknown> {
       return { ok: true };
     }
     case 'wt:toggle': {
+      const blocked = rejectWhenBlacklisted();
+      if (blocked) return blocked;
       if (translator.active) {
         restorePageLayers();
       } else {
+        observer.start();
         void translator.translate(defaultMode());
       }
       return { ok: true };
     }
     case 'wt:set-mode':
+      if (translator.blacklisted) return rejectWhenBlacklisted();
+      if (!translator.active && cmd.mode !== 'original') observer.start();
       void translator.setMode(cmd.mode);
       return { ok: true };
     case 'wt:retry-failed':
+      if (translator.blacklisted) return rejectWhenBlacklisted();
       void translator.retryFailed();
       return { ok: true };
     case 'wt:rescan':
+      if (translator.blacklisted) return rejectWhenBlacklisted();
       observer.start();
       translator.rescan();
       return { ok: true };
     case 'wt:translate-selection':
+      if (translator.blacklisted) return rejectWhenBlacklisted();
       return { ok: selectionTranslator.translateCurrentSelection() };
     case 'wt:collect-export':
       return translator.collectExport();
+    case 'wt:export-srt':
+      return { srt: subtitleManager.exportSrt(), title: document.title };
     /* ------------------------------ 3.0 additions ----------------------------- */
     case 'wt:open-pdf-viewer':
       return { ok: true, url: location.href };
     case 'wt:translate-image':
+      if (translator.blacklisted) return rejectWhenBlacklisted();
       imageController.translateImage(cmd.url, undefined, true);
       return { ok: true };
     case 'wt:toggle-subtitles': {
+      if (translator.blacklisted) return rejectWhenBlacklisted();
+      if (!contentSettings?.subtitlesEnabled) return { ok: false, error: '字幕翻译已关闭' };
       subtitleManager.configure({
         bilingual: contentSettings?.subtitleBilingual ?? 'both',
         fontSizePct: contentSettings?.subtitleFontSizePct ?? 100,
@@ -302,13 +332,21 @@ async function handleCommand(cmd: TabCommand): Promise<unknown> {
       return { ok: true };
     }
     case 'wt:repeat-selection':
+      if (translator.blacklisted) return rejectWhenBlacklisted();
       return { ok: selectionTranslator.repeatLast() };
     case 'wt:resume-inflight':
-      void translator.resumeInflight(cmd.tasks).then(scheduleReport);
-      return { ok: true };
+      if (translator.blacklisted) return rejectWhenBlacklisted();
+      return { ok: true, acceptedTasks: translator.startResumeInflight(cmd.tasks) };
     case 'wt:transcribe-media':
+      if (translator.blacklisted) return rejectWhenBlacklisted();
       return handleTranscribeMedia(cmd.force === true);
+    case 'wt:replay-asr':
+      if (translator.blacklisted) return rejectWhenBlacklisted();
+      await subtitleManager.replayAsr();
+      return { ok: true };
     case 'wt:asr-partial':
+      if (translator.blacklisted) return rejectWhenBlacklisted();
+      if (!asrSession.active || cmd.requestId !== asrSession.requestId) return { ok: false };
       subtitleManager.applyAsrPartial(
         cmd.cues.map((c) => ({ startTime: c.start, endTime: c.end, text: c.text })),
       );
@@ -334,6 +372,7 @@ chrome.runtime.onMessage.addListener((message: TabCommand, _sender, sendResponse
 /* ----------------------------------- init ------------------------------------ */
 
 async function init(): Promise<void> {
+  subtitleManager.wireInteraction();
   try {
     contentSettings = await sendRuntime({ type: 'get-content-settings' });
   } catch {
@@ -341,30 +380,30 @@ async function init(): Promise<void> {
   }
 
   const blacklisted = applyLoadedSettings(contentSettings);
-  selectionTranslator.start();
 
   if (!blacklisted) {
+    selectionTranslator.start();
     imageController.init();
     feedbackMarker.init();
   }
 
   if (document.body) {
     detectPageLanguage();
-    translator.configure({ pageLanguage });
   } else {
     window.addEventListener(
       'DOMContentLoaded',
       () => {
         detectPageLanguage();
-        translator.configure({ pageLanguage });
       },
       { once: true },
     );
   }
 
-  observer.start();
+  if (!blacklisted) observer.start();
   window.addEventListener('pagehide', () => {
     observer.stop();
+    cancelAsr();
+    imageController.restore();
     subtitleManager.restoreAll();
     removeImageOverlay();
   });
@@ -399,14 +438,29 @@ function applyLoadedSettings(cs: ContentSettings): boolean {
   const topHost = resolveBlacklistHost(topLevelHostname(), cs.tabHostname ?? '');
   const blacklisted = hostBlacklisted(topHost, cs.blacklist);
   translator.blacklisted = blacklisted;
-  selectionTranslator.setMode(cs.selectionTranslate);
+  draftTranslator.configure(!blacklisted, cs.draftTargetLanguage ?? '英语');
+  selectionTranslator.setMode(blacklisted ? 'off' : cs.selectionTranslate);
   selectionTranslator.setSpeak(cs.selectionSpeak);
   selectionTranslator.setStreamingTarget(cs.streamingSupported ? cs.selectionTargetLanguage : null);
-  if (!blacklisted) {
+  if (blacklisted || !cs.asrEnabled || !cs.asrSupported) cancelAsr();
+  if (blacklisted) {
+    translator.restore();
+    selectionTranslator.destroy();
+    imageController.destroy();
+    feedbackMarker.destroy();
+    subtitleManager.disable();
+    observer.stop();
+    removeImageOverlay();
+  } else {
+    observer.start();
+    selectionTranslator.start();
+    imageController.init();
+    feedbackMarker.init();
     const ocrAvailable = cs.ocrAvailable ?? cs.visionSupported;
     imageController.configure({
       enabled: cs.imageTranslateEnabled,
       trigger: cs.imageTranslateTrigger,
+      route: cs.imageRoute,
       visionSupported: cs.visionSupported,
       overlayEnabled: cs.imageOverlayEnabled === true,
       ocrAvailable,
@@ -416,31 +470,29 @@ function applyLoadedSettings(cs: ContentSettings): boolean {
             ? '本地 OCR 不可用'
             : '当前翻译服务不支持视觉翻译，请切换到 OpenAI-compatible 多模态服务或改用 tesseract-wasm'),
     });
-    subtitleManager.configure({
-      bilingual: cs.subtitleBilingual ?? 'both',
-      fontSizePct: cs.subtitleFontSizePct ?? 100,
-      swapSrcDst: cs.subtitleSwapSrcDst ?? false,
-      background: cs.subtitleBackground ?? 'rgba(0,0,0,.62)',
-      position: cs.subtitlePosition ?? 'bottom',
-    });
-    if ((effectiveRule?.subtitleSelectors.length ?? 0) > 0 && cs.subtitlesEnabled) {
+    if (cs.subtitlesEnabled) {
+      subtitleManager.configure({
+        bilingual: cs.subtitleBilingual ?? 'both',
+        fontSizePct: cs.subtitleFontSizePct ?? 100,
+        swapSrcDst: cs.subtitleSwapSrcDst ?? false,
+        background: cs.subtitleBackground ?? 'rgba(0,0,0,.62)',
+        position: cs.subtitlePosition ?? 'bottom',
+      });
+      // Site-caption rules describe where captions can be found. They do not
+      // authorize a network request until the user explicitly starts subtitles.
       subtitleManager.applySelectors(effectiveRule.subtitleSelectors);
+    } else {
+      subtitleManager.disable();
     }
+    if (cs.asrEnabled || cs.subtitlesEnabled) subtitleManager.wireInteraction();
   }
   return blacklisted;
 }
 
 function applyLiveSettings(cs: ContentSettings): void {
-  const blacklisted = applyLoadedSettings(cs);
-  if (blacklisted && translator.active) {
-    translator.restore();
-    subtitleManager.restoreAll();
-    removeImageOverlay();
-    observer.stop();
-  }
+  applyLoadedSettings(cs);
   if (document.body) {
     detectPageLanguage();
-    translator.configure({ pageLanguage });
   }
   scheduleReport();
 }

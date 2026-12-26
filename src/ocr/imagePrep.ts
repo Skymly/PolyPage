@@ -39,10 +39,24 @@ export function bytesToDataUrl(bytes: Uint8Array, mime: string): string {
 }
 
 export function decodeDataUrl(url: string): { buffer: ArrayBuffer; mime: string } {
-  const match = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(url);
-  const mime = match?.[1] || 'image/png';
-  const payload = match?.[3] ?? '';
-  const binary = atob(payload);
+  const match = /^data:([^,]*),(.*)$/is.exec(url);
+  if (!match) throw new Error('图片 Data URL 格式无效');
+  const metadata = match[1].split(';');
+  const mime = metadata[0].trim().toLowerCase() || 'image/png';
+  const base64 = metadata.at(-1)?.trim().toLowerCase() === 'base64';
+  const oversized = `图片超过大小上限（${IMAGE_MAX_BYTES} 字节）`;
+  if (/%(?![0-9a-f]{2})/i.test(match[2])) throw new Error('图片 Data URL 百分号编码无效');
+  // Decode percent escapes as individual bytes: a PNG is not UTF-8 text.
+  const payload = match[2].replace(/[^\x00-\x7f]+/g, s => encodeURIComponent(s))
+    .replace(/%([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
+  let binary = payload;
+  if (base64) {
+    const encoded = payload.replace(/[\t\n\f\r ]/g, '');
+    if (encoded.length > 4 * Math.ceil(IMAGE_MAX_BYTES / 3)) throw new Error(oversized);
+    try { binary = atob(encoded); } catch { throw new Error('图片 Data URL Base64 编码无效'); }
+  }
+  if (!binary.length) throw new Error('图片内容为空');
+  if (binary.length > IMAGE_MAX_BYTES) throw new Error(oversized);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   return { buffer: bytes.buffer, mime };
@@ -61,7 +75,7 @@ export async function defaultFetchImage(
   url: string,
   signal: AbortSignal,
 ): Promise<{ buffer: ArrayBuffer; mime: string }> {
-  if (url.startsWith('data:')) return decodeDataUrl(url);
+  if (/^data:/i.test(url)) return decodeDataUrl(url);
   const res = await fetch(url, { signal: mergeAbortTimeout(signal, IMAGE_FETCH_TIMEOUT_MS), credentials: 'omit' });
   if (!res.ok) throw new Error(`图片下载失败（HTTP ${res.status}）`);
   const declared = Number(res.headers.get('content-length'));
@@ -76,20 +90,31 @@ export async function defaultFetchImage(
   return { buffer, mime: res.headers.get('content-type')?.split(';')[0]?.trim() || 'image/png' };
 }
 
-export async function defaultPrepareDataUrl(
+export interface PreparedImage {
+  dataUrl: string;
+  /** Scale OCR coordinates from the prepared image back to the source image. */
+  scaleX: number;
+  scaleY: number;
+}
+
+function canPassThroughToTesseract(mime: string): boolean {
+  const normalized = mime.toLowerCase().split(';')[0].trim();
+  return normalized === 'image/png' || normalized === 'image/jpeg' || normalized === 'image/jpg';
+}
+
+export async function defaultPrepareImage(
   buffer: ArrayBuffer,
   mime: string,
   maxEdgePx: number,
-): Promise<string> {
+): Promise<PreparedImage> {
   const bytes = new Uint8Array(buffer);
-  let bitmap: ImageBitmap | null = null;
+  let bitmap: ImageBitmap;
   try {
-    if (!needsDownsample(1, 1, buffer.byteLength, maxEdgePx, IMAGE_MAX_BYTES)) {
-      return bytesToDataUrl(bytes, mime);
-    }
     bitmap = await createImageBitmap(new Blob([buffer], { type: mime }));
   } catch {
-    return bytesToDataUrl(bytes, mime);
+    // Keep the original bytes so the OCR engine can report a useful decode
+    // error. The fallback is also needed in non-browser test environments.
+    return { dataUrl: bytesToDataUrl(bytes, mime), scaleX: 1, scaleY: 1 };
   }
   const needsResize = needsDownsample(
     bitmap.width,
@@ -98,20 +123,44 @@ export async function defaultPrepareDataUrl(
     maxEdgePx,
     IMAGE_MAX_BYTES,
   );
-  if (!needsResize) {
+  if (!needsResize && canPassThroughToTesseract(mime)) {
     bitmap.close();
-    return bytesToDataUrl(bytes, mime);
+    return { dataUrl: bytesToDataUrl(bytes, mime), scaleX: 1, scaleY: 1 };
   }
-  const target = computeDownsample(bitmap.width, bitmap.height, maxEdgePx);
+  const target = needsResize
+    ? computeDownsample(bitmap.width, bitmap.height, maxEdgePx)
+    : { width: bitmap.width, height: bitmap.height, scale: 1 };
+  const sourceWidth = bitmap.width;
+  const sourceHeight = bitmap.height;
   const canvas = new OffscreenCanvas(target.width, target.height);
   const ctx = canvas.getContext('2d');
   if (!ctx) {
     bitmap.close();
-    return bytesToDataUrl(bytes, mime);
+    return { dataUrl: bytesToDataUrl(bytes, mime), scaleX: 1, scaleY: 1 };
   }
   ctx.drawImage(bitmap, 0, 0, target.width, target.height);
   bitmap.close();
-  const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.9 });
+  const blob = await canvas.convertToBlob(
+    needsResize || !canPassThroughToTesseract(mime)
+      ? { type: 'image/jpeg', quality: 0.9 }
+      : { type: 'image/png' },
+  );
   const out = new Uint8Array(await blob.arrayBuffer());
-  return bytesToDataUrl(out, 'image/jpeg');
+  if (out.byteLength === 0) throw new Error('图片转换结果为空');
+  if (out.byteLength > IMAGE_MAX_BYTES) {
+    throw new Error(`图片转换后超过大小上限（${IMAGE_MAX_BYTES} 字节）`);
+  }
+  return {
+    dataUrl: bytesToDataUrl(out, 'image/jpeg'),
+    scaleX: sourceWidth / target.width,
+    scaleY: sourceHeight / target.height,
+  };
+}
+
+export async function defaultPrepareDataUrl(
+  buffer: ArrayBuffer,
+  mime: string,
+  maxEdgePx: number,
+): Promise<string> {
+  return (await defaultPrepareImage(buffer, mime, maxEdgePx)).dataUrl;
 }

@@ -50,4 +50,54 @@ public class GatewayConfigTests : IDisposable
         Assert.Equal("Bearer header-secret", loaded.Http[0].Headers["Authorization"]);
         Assert.Equal("top-secret-key", loaded.Http[0].ApiKey);
     }
+
+    [Fact]
+    public async Task ExplicitProtectionRewritesSecretsAndPreservesUnknownFields()
+    {
+        const string plainKey = "hand-entered-secret";
+        const string plainHeader = "Bearer hand-entered-secret";
+        await File.WriteAllTextAsync(_path, $$"""
+        {
+          "defaultBackend": "h",
+          "futureSetting": { "keep": true },
+          "http": [
+            {
+              "id": "h",
+              "name": "fixture",
+              "url": "http://127.0.0.1:9",
+              "apiKey": "{{plainKey}}",
+              "headers": { "Authorization": "{{plainHeader}}" },
+              "futureBackendField": "keep-me"
+            }
+          ]
+        }
+        """);
+        var before = await File.ReadAllTextAsync(_path);
+
+        _ = await GatewayConfig.LoadAsync();
+        Assert.Equal(before, await File.ReadAllTextAsync(_path));
+
+        Assert.True(await GatewayConfig.ProtectSecretsAsync());
+        var protectedText = await File.ReadAllTextAsync(_path);
+        Assert.Contains("$enc:", protectedText);
+        Assert.DoesNotContain(plainKey, protectedText);
+        Assert.DoesNotContain(plainHeader, protectedText);
+        Assert.Contains("futureSetting", protectedText);
+        Assert.Contains("futureBackendField", protectedText);
+
+        var loaded = await GatewayConfig.LoadAsync();
+        Assert.Equal(plainKey, loaded.Http[0].ApiKey);
+        Assert.Equal(plainHeader, loaded.Http[0].Headers["Authorization"]);
+    }
+
+    [Fact]
+    public async Task InvalidConfigIsNotReplacedByProtectCommand()
+    {
+        const string invalid = "{ this is not json";
+        await File.WriteAllTextAsync(_path, invalid);
+
+        await Assert.ThrowsAnyAsync<Exception>(() => GatewayConfig.ProtectSecretsAsync());
+
+        Assert.Equal(invalid, await File.ReadAllTextAsync(_path));
+    }
 }

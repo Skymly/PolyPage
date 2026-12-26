@@ -58,6 +58,21 @@ describe('collectInlineSegments', () => {
     expect(segments).toHaveLength(1);
     expect(segments[0].text).toBe('Visible text here.');
   });
+
+  it('uses the scanner exclusions for controls, hidden chrome, and site rules', () => {
+    const el = makeContainer(`
+      <p id="g">Visible text here.
+        <code>CODE-1234 should never be sent</code>
+        <button>Button label should never be sent</button>
+        <span aria-hidden="true">Hidden formula should never be sent</span>
+        <span class="skip">Excluded child should never be sent</span>
+      </p>
+    `);
+    const p = el.querySelector('#g') as HTMLElement;
+    const segments = collectInlineSegments(p, 'wt-7', ['.skip']);
+    expect(segments).toHaveLength(1);
+    expect(segments[0].text).toBe('Visible text here.');
+  });
 });
 
 describe('renderInlineSegment', () => {

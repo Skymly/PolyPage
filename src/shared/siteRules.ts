@@ -93,7 +93,7 @@ export function mergeEffectiveRules(matched: SiteRule[]): EffectiveRule {
     }
     const mode = normalizeMode(rule.defaultMode);
     if (mode) effective.defaultMode = mode;
-    if (rule.viewportOnly === true) effective.viewportOnly = true;
+    if (typeof rule.viewportOnly === 'boolean') effective.viewportOnly = rule.viewportOnly;
     if (Array.isArray(rule.subtitleSelectors) && rule.subtitleSelectors.length > 0) {
       effective.subtitleSelectors = rule.subtitleSelectors.filter(
         (s) => typeof s === 'string' && s.trim() !== '',
@@ -144,7 +144,7 @@ export function normalizeSiteRule(raw: unknown, fallbackId: string): SiteRule | 
   }
   const mode = normalizeMode(r.defaultMode);
   if (mode) rule.defaultMode = mode;
-  if (r.viewportOnly === true) rule.viewportOnly = true;
+  if (typeof r.viewportOnly === 'boolean') rule.viewportOnly = r.viewportOnly;
   const subs = strArray(r.subtitleSelectors);
   if (subs && subs.length > 0) rule.subtitleSelectors = subs;
   return rule;
@@ -153,6 +153,16 @@ export function normalizeSiteRule(raw: unknown, fallbackId: string): SiteRule | 
 /** Prefer the readable top host; otherwise the tab URL host from the SW (M-51). */
 export function resolveBlacklistHost(topHost: string, tabHost: string): string {
   return topHost || tabHost || '';
+}
+
+/** Match a page host against the user blacklist, including subdomains. */
+export function hostBlacklisted(hostname: string, blacklist: string[]): boolean {
+  const host = hostname.trim().toLowerCase();
+  if (host === '') return false;
+  return blacklist.some((entry) => {
+    const domain = entry.trim().toLowerCase();
+    return domain !== '' && (host === domain || host.endsWith(`.${domain}`));
+  });
 }
 
 export function hostnameFromUrl(url?: string): string {

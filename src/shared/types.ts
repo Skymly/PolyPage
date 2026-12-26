@@ -11,6 +11,7 @@
  * pdf layoutPreset). See docs/history/PolyPage-4.1.md.
  * 4.2: schema v6 types (outputSanitize). See PolyPage-4.2.md.
  */
+import type { ReasoningEffort, ThinkingLevel } from './modelThinking';
 
 /** Display modes. 2.0 adds `inline` (sixth mode, spec 2.0 §7.2). */
 export type DisplayMode =
@@ -202,6 +203,10 @@ export interface ProviderConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
+  /** OpenAI-compatible and OpenCode Go only. Unset uses the existing request defaults. */
+  thinkingLevel?: ThinkingLevel;
+  /** OpenAI-compatible only: model sent to /audio/transcriptions. */
+  transcriptionModel?: string;
   /** Empty string means "use global default language". */
   sourceLanguage: string;
   targetLanguage: string;
@@ -247,6 +252,8 @@ export interface ProviderConfig {
 export interface ProviderModel {
   id: string;
   name: string;
+  /** Missing when the catalog does not describe reasoning controls. */
+  reasoningEfforts?: ReasoningEffort[];
 }
 
 export function supportsProviderModelList(type: ProviderType): boolean {
@@ -265,6 +272,8 @@ export interface Settings {
   blacklist: string[];
   defaultSourceLanguage: string;
   defaultTargetLanguage: string;
+  /** Language for composing replies, independent of the reading Provider's pair. */
+  draftTargetLanguage: string;
   cacheEnabled: boolean;
   /** Minimum trimmed text length for a node to be translated. */
   minTextLength: number;
@@ -297,6 +306,12 @@ export interface Settings {
   outputSanitize: OutputSanitizeSettings;
 }
 
+/** Human-readable labels used to disambiguate a paragraph. */
+export interface DocumentContext {
+  title?: string;
+  section?: string;
+}
+
 /** A single translation work item as sent from content script to background. */
 export interface TranslationItem {
   /** Stable key within the page (the element's data-wt-id). */
@@ -304,6 +319,7 @@ export interface TranslationItem {
   text: string;
   /** Participates in the translation cache key; never sent to a Provider or TM. */
   cacheScope?: string;
+  documentContext?: DocumentContext;
 }
 
 export type ErrorKind =
@@ -361,6 +377,8 @@ export interface PageState {
   captionlessMedia?: number;
   /** 4.0: memory-cue ASR overlay is active. */
   asrActive?: boolean;
+  /** Available only for the same media resource after transcription completes. */
+  asrWindow?: { start: number; end: number };
   /** 3.0: auto-translate skipped because page language == target language. */
   autoSkipped?: boolean;
   /** Closed-shadow OCR panel text, readable only via the content script (M-06). */
@@ -436,6 +454,8 @@ export interface ViewerSettings {
   imageTranslate: {
     maxEdgePx: number;
     engine: OcrEngineId;
+    ocrAvailable: boolean;
+    ocrUnavailableReason?: string | null;
   };
 }
 
@@ -451,11 +471,13 @@ export interface ContentSettings {
   viewportBudget: number;
   /* ------------------------- 3.0 additions ------------------------- */
   defaultTargetLanguage: string;
+  draftTargetLanguage?: string;
   languageDetection: LanguageDetectionMode;
   selectionSpeak: boolean;
   selectionTargetLanguage: string;
   imageTranslateEnabled: boolean;
   imageTranslateTrigger: ImageTranslateTrigger;
+  imageRoute?: string;
   /** Active provider supports vision; image entries grey out otherwise. */
   visionSupported: boolean;
   subtitlesEnabled: boolean;
@@ -493,9 +515,13 @@ export interface ProviderStats {
 /* ------------------------------ 3.0 OCR types -------------------------------- */
 
 /** One OCR'd text fragment with its translation (spec 3.0 §6.1). */
+export type TranslationStageStatus = 'recognition-only' | 'failed' | 'partial' | 'complete';
+
 export interface OcrSegment {
   text: string;
   translation: string;
+  /** Per-segment explanation when the second translation step failed. */
+  translationError?: string;
   /** Optional natural-image-pixel box for the 4.1 overlay. */
   bbox?: { x0: number; y0: number; x1: number; y1: number };
 }
@@ -505,8 +531,25 @@ export interface OcrResult {
   segments: OcrSegment[];
 }
 
+export interface ResumeTask {
+  key: string;
+  textHash: string;
+  /** A viewer pulling work must identify the exact row it accepted. */
+  recordId?: string;
+}
+
+export interface ResumeReply {
+  ok: boolean;
+  acceptedTasks?: ResumeTask[];
+  error?: string;
+}
+
 /** Persisted resume task record (spec 3.0 §8.4). */
 export interface TaskRecord {
+  /** IndexedDB auto-increment key, also present on pre-recordId rows. */
+  id?: number;
+  /** Stable identity used to remove only the snapshot accepted by a frame. */
+  recordId?: string;
   tabId: number;
   frameId: number;
   taskKey: string;

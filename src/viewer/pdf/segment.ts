@@ -22,11 +22,17 @@ export interface TextItemLike {
 export interface PdfLine {
   /** Visual Y in top-down coordinates (smaller = higher on the page). */
   y: number;
+  /** Extent perpendicular to the baseline, for the edge filter on rotated pages. */
+  lineExtent?: number;
+  /** Unrotated PDF coordinates for the viewer's source link. */
+  bounds?: PdfParagraph['bounds'];
   /** Vertical gap to the previous line in READING order (0 for the first;
    *  Infinity at a column jump back to the top). */
   gapBefore: number;
   /** Left indent in text-space units. */
   indent: number;
+  right?: number;
+  tableRow?: boolean;
   fontSize: number;
   text: string;
 }
@@ -34,6 +40,8 @@ export interface PdfLine {
 export interface PdfParagraph {
   text: string;
   fontSize: number;
+  /** Bounding box in PDF user-space units, relative to the original page. */
+  bounds: [number, number, number, number];
 }
 
 export interface PageClusterResult {
@@ -53,6 +61,13 @@ export interface ClusterOptions {
   minColumnRun?: number;
   /** 4.2: break a paragraph when two same-row cells sit at different x. */
   cellBreak?: boolean;
+  /** Page rotation from the PDF dictionary, normalized to a right angle. */
+  rotation?: number;
+  /** Unrotated page dimensions used to map text matrices to display space. */
+  pageWidth?: number;
+  pageHeight?: number;
+  pageLeft?: number;
+  pageBottom?: number;
 }
 
 export type PdfLayoutPreset = 'auto' | 'single' | 'columns' | 'table';
@@ -74,7 +89,7 @@ export function clusterOptionsForPreset(preset: PdfLayoutPreset | undefined): Cl
 const CJK = /[\u3000-\u303f\u3040-\u9fff\uf900-\ufaff\uff00-\uffef]/;
 
 function fontSizeOf(item: TextItemLike): number {
-  const h = Math.abs(item.transform?.[3] ?? 0);
+  const h = Math.hypot(item.transform?.[2] ?? 0, item.transform?.[3] ?? 0);
   if (h > 0) return h;
   if (item.height && item.height > 0) return item.height;
   return 10;
@@ -111,11 +126,88 @@ export function isNearPageEdge(
   return y <= -pageHeight + band || y >= -band;
 }
 
+/** Accept the legacy positive top-down test coordinate as well as the
+ * negative PDF-space coordinate emitted by extractSegments. */
+function lineIsNearPageEdge(y: number, pageHeight: number): boolean {
+  if (y < 0) return isNearPageEdge(y, pageHeight);
+  const band = pageHeight * PAGE_NUMBER_EDGE_RATIO;
+  return y <= band || y >= pageHeight - band;
+}
+
 interface Segment {
   y: number;
+  lineExtent?: number;
+  bounds: PdfParagraph['bounds'];
   x0: number;
+  x1: number;
   fontSize: number;
   text: string;
+  column?: 'left' | 'right';
+  tableRow?: boolean;
+}
+
+function unionBounds(a: PdfParagraph['bounds'], b: PdfParagraph['bounds']): PdfParagraph['bounds'] {
+  return [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
+}
+
+/** A persistent gutter in a paper remains empty even when the two columns
+ * have different line heights. Look at original PDF glyph runs before
+ * grouping them into visual rows, which would erase a narrow gutter. */
+function paperGutter(items: TextItemLike[], options: ClusterOptions): number | undefined {
+  if ((options.rotation ?? 0) % 360 !== 0) return;
+  if ((options.columnGapFactor ?? 4) > 20) return;
+  const runs = items.filter((i) => i.str?.trim() && (i.width ?? 0) > 0);
+  if (runs.length < 8) return;
+  let left = Infinity, right = -Infinity;
+  for (const r of runs) { left = Math.min(left, r.transform[4]); right = Math.max(right, r.transform[4] + r.width!); }
+  const width = right - left;
+  if (width < 120) return;
+  const center = (left + right) / 2;
+  let best: { x: number; score: number } | undefined;
+  for (let step = -10; step <= 10; step++) {
+    const x = center + width * step / 100;
+    const crossing = new Set<number>();
+    const leftRows = new Set<number>(), rightRows = new Set<number>();
+    for (const r of runs) {
+      const x0 = r.transform[4], x1 = x0 + r.width!, y = Math.round(r.transform[5]);
+      if (x0 < x + 2 && x1 > x - 2) crossing.add(y);
+      // Full prose lines distinguish a gutter from gaps between narrow table cells.
+      else if (r.width! >= width * 0.16 && /[\p{L}]{2}/u.test(r.str)) {
+        (x1 < x ? leftRows : rightRows).add(y);
+      }
+    }
+    const evidence = Math.min(leftRows.size, rightRows.size);
+    if (evidence < 4 || crossing.size > Math.max(4, evidence * 0.28)) continue;
+    const score = crossing.size + Math.abs(step) / 32;
+    if (!best || score < best.score) best = { x, score };
+  }
+  return best?.x;
+}
+
+function paperSegments(items: TextItemLike[], gutter: number, opts: ClusterOptions): Segment[] {
+  const runs = items.filter((i) => i.str?.trim()).sort((a, b) => b.transform[5] - a.transform[5]);
+  const out: Segment[] = [];
+  let left: TextItemLike[] = [], right: TextItemLike[] = [];
+  const flush = (): void => {
+    for (const s of extractSegments(left, opts)) out.push({ ...s, column: 'left' });
+    for (const s of extractSegments(right, opts)) out.push({ ...s, column: 'right' });
+    left = []; right = [];
+  };
+  for (let i = 0; i < runs.length;) {
+    let j = i + 1;
+    const tol = Math.max(1, fontSizeOf(runs[i]) * 0.3);
+    while (j < runs.length && runs[i].transform[5] - runs[j].transform[5] <= tol) j++;
+    const row = runs.slice(i, j);
+    if (row.some((r) => r.transform[4] < gutter && r.transform[4] + (r.width ?? 0) > gutter)) {
+      flush();
+      out.push(...extractSegments(row, opts));
+    } else {
+      for (const r of row) (r.transform[4] < gutter ? left : right).push(r);
+    }
+    i = j;
+  }
+  flush();
+  return out;
 }
 
 /**
@@ -129,25 +221,98 @@ export function extractSegments(items: TextItemLike[], opts: ClusterOptions = {}
   const usable = items.filter((i) => typeof i.str === 'string' && i.str.trim() !== '');
   if (usable.length === 0) return [];
 
+  const rotation = ((Math.round(opts.rotation ?? 0) % 360) + 360) % 360;
+  const hasPageSize =
+    Number.isFinite(opts.pageWidth) &&
+    Number.isFinite(opts.pageHeight) &&
+    (opts.pageWidth ?? 0) > 0 &&
+    (opts.pageHeight ?? 0) > 0;
+  const pageWidth = opts.pageWidth ?? 0;
+  const pageHeight = opts.pageHeight ?? 0;
+  const displayWidth = rotation % 180 === 0 ? pageWidth : pageHeight;
+  const displayHeight = rotation % 180 === 0 ? pageHeight : pageWidth;
+
+  // Match pdf.js PageViewport at unit scale. The signed line coordinate
+  // below subtracts the display extent once, including for unrotated pages.
+  function point(rawX: number, rawY: number): { x: number; y: number } {
+    if (!hasPageSize) return { x: rawX, y: -rawY };
+    const x = rawX - (opts.pageLeft ?? 0);
+    const y = rawY - (opts.pageBottom ?? 0);
+    switch (rotation) {
+      case 90: return { x: y, y: x };
+      case 180: return { x: pageWidth - x, y };
+      case 270: return { x: pageHeight - y, y: pageWidth - x };
+      default: return { x, y: pageHeight - y };
+    }
+  }
+
   interface Placed {
-    x: number;
-    y: number;
+    linePosition: number;
+    lineY: number;
+    lineExtent?: number;
+    vertical: boolean;
+    bounds: PdfParagraph['bounds'];
+    along: number;
+    endAlong: number;
+    x0: number;
+    x1: number;
     fontSize: number;
     str: string;
-    width: number;
   }
-  const placed: Placed[] = usable.map((item) => ({
-    x: item.transform?.[4] ?? 0,
-    // PDF Y grows upwards; invert so smaller = higher on the page.
-    y: -(item.transform?.[5] ?? 0),
-    fontSize: fontSizeOf(item),
-    str: item.str,
-    width: item.width ?? 0,
-  }));
-  placed.sort((a, b) => a.y - b.y || a.x - b.x);
+  const placed: Placed[] = usable.map((item) => {
+    const rawX = item.transform?.[4] ?? 0;
+    const rawY = item.transform?.[5] ?? 0;
+    const fontSize = fontSizeOf(item);
+    const width = item.width ?? 0;
+    const start = point(rawX, rawY);
+    const rawA = item.transform?.[0] ?? fontSize;
+    const rawB = item.transform?.[1] ?? 0;
+    const rawScale = Math.hypot(rawA, rawB) || fontSize || 1;
+    const endX = rawX + (rawA / rawScale) * width;
+    const endY = rawY + (rawB / rawScale) * width;
+    const end = point(endX, endY);
+    // Keep the glyph rectangle in the original page coordinates. The viewer
+    // converts it with the actual render viewport (including zoom and rotation).
+    const upX = -rawB / rawScale * fontSize;
+    const upY = rawA / rawScale * fontSize;
+    const bounds: PdfParagraph['bounds'] = [
+      Math.min(rawX, endX) + Math.min(upX, -0.22 * upX),
+      Math.min(rawY, endY) + Math.min(upY, -0.22 * upY),
+      Math.max(rawX, endX) + Math.max(upX, -0.22 * upX),
+      Math.max(rawY, endY) + Math.max(upY, -0.22 * upY),
+    ];
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+    const advance = Math.hypot(dx, dy) || width || 1;
+    const ux = dx / advance;
+    const uy = dy / advance;
+    // A line is perpendicular to its visual text advance. This keeps rotated
+    // horizontal runs together after the page itself is turned 90/270 degrees.
+    const vertical = Math.abs(ux) < Math.abs(uy);
+    const linePosition = vertical ? start.x : start.y;
+    const lineExtent = hasPageSize ? (vertical ? displayWidth : displayHeight) : undefined;
+    const lineY = linePosition - (lineExtent ?? 0);
+    const along = ux * start.x + uy * start.y;
+    const endAlong = along + advance;
+    return {
+      bounds,
+      vertical,
+      lineExtent,
+      linePosition,
+      lineY,
+      along,
+      endAlong,
+      x0: vertical ? Math.min(start.y, end.y) : Math.min(start.x, end.x),
+      x1: vertical ? Math.max(start.y, end.y) : Math.max(start.x, end.x),
+      fontSize,
+      str: item.str,
+    };
+  });
+  placed.sort((a, b) => a.linePosition - b.linePosition || a.along - b.along);
 
   interface LineGroup {
-    y: number;
+    linePosition: number;
+    lineY: number;
     fontSize: number;
     items: Placed[];
   }
@@ -155,39 +320,56 @@ export function extractSegments(items: TextItemLike[], opts: ClusterOptions = {}
   for (const p of placed) {
     const last = groups[groups.length - 1];
     const tol = Math.max(last?.fontSize ?? p.fontSize, p.fontSize) * 0.35;
-    if (last && Math.abs(p.y - last.y) <= tol) {
+    if (last && last.items[0].vertical === p.vertical && Math.abs(p.linePosition - last.linePosition) <= tol) {
       last.items.push(p);
       last.fontSize = Math.max(last.fontSize, p.fontSize);
     } else {
-      groups.push({ y: p.y, fontSize: p.fontSize, items: [p] });
+      groups.push({ linePosition: p.linePosition, lineY: p.lineY, fontSize: p.fontSize, items: [p] });
     }
   }
 
+  // Adjacent numeric columns in a table are often closer than the gutter
+  // used for prose. Use their repeated centers to include the header row.
+  const numericCenters = groups.map(({ items }) =>
+    items.filter((p) => /^[-–—]$|^\d+(?:[.,]\d+)*%?$/.test(p.str.trim())).map((p) => (p.x0 + p.x1) / 2));
   const segments: Segment[] = [];
-  for (const group of groups) {
-    group.items.sort((a, b) => a.x - b.x);
+  for (const [index, group] of groups.entries()) {
+    group.items.sort((a, b) => a.along - b.along);
+    const tableRow = group.items.length >= 3 && [index - 1, index + 1].some((neighbor) => {
+      const centers = numericCenters[neighbor] ?? [];
+      if (centers.length < 2 || Math.abs(groups[neighbor].linePosition - group.linePosition) > 2.4 * group.fontSize) return false;
+      return group.items.filter((p) =>
+        centers.some((x) => Math.abs((p.x0 + p.x1) / 2 - x) < group.fontSize)).length >= 2;
+    });
     let text = '';
-    let x0 = group.items[0]?.x ?? 0;
+    let x0 = group.items[0]?.x0 ?? 0;
+    let x1 = group.items[0]?.x1 ?? x0;
     let prevEnd = Number.NaN;
     let prevSize = group.fontSize;
+    let bounds = group.items[0].bounds;
     const push = (): void => {
       if (text.trim() !== '') {
-        segments.push({ y: group.y, x0, fontSize: group.fontSize, text: text.trim() });
+        segments.push({ y: group.lineY, lineExtent: group.items[0].lineExtent,
+          x0, x1, bounds, fontSize: group.fontSize, text: text.trim(), tableRow });
       }
     };
     for (const item of group.items) {
       if (text !== '' && Number.isFinite(prevEnd)) {
-        const gap = item.x - prevEnd;
-        if (gap > columnGapFactor * Math.max(prevSize, item.fontSize)) {
+        const gap = item.along - prevEnd;
+        if (gap > (tableRow ? Math.min(1.5, columnGapFactor) : columnGapFactor) * Math.max(prevSize, item.fontSize)) {
           push();
           text = '';
-          x0 = item.x;
-        } else if (gap > 0.25 * prevSize) {
+          x0 = item.x0;
+          x1 = item.x1;
+        } else if (gap > 0.25 * prevSize && !/\s$/.test(text) && !/^\s/.test(item.str)) {
           text += ' ';
         }
       }
+      bounds = text ? unionBounds(bounds, item.bounds) : item.bounds;
       text += item.str;
-      prevEnd = item.x + item.width;
+      x0 = Math.min(x0, item.x0);
+      x1 = Math.max(x1, item.x1);
+      prevEnd = item.endAlong;
       prevSize = item.fontSize;
     }
     push();
@@ -247,22 +429,42 @@ export function reorderColumns(segments: Segment[], opts: ClusterOptions = {}): 
  * Infinity so clustering always starts a new paragraph there.
  */
 export function extractLines(items: TextItemLike[], opts: ClusterOptions = {}): PdfLine[] {
-  const ordered = reorderColumns(extractSegments(items, opts), opts);
+  // pdf.js emits a separate space run even for gaps below the geometric
+  // threshold. Carry its separator, never its font metrics or gutter width.
+  let space = false;
+  items = items.map(item => {
+    if (!item.str) return item;
+    if (!item.str.trim()) { space = true; return item; }
+    const separated = space && !/^\s/.test(item.str);
+    space = false;
+    return separated ? { ...item, str: ' ' + item.str } : item;
+  });
+  const gutter = paperGutter(items, opts);
+  const ordered = gutter === undefined ? reorderColumns(extractSegments(items, opts), opts) : paperSegments(items, gutter, opts);
+  const rowSizes = new Map<string, number>();
+  const rowKey = (s: Segment) => `${s.column ?? ''}:${s.y}`;
+  for (const seg of ordered) rowSizes.set(rowKey(seg), (rowSizes.get(rowKey(seg)) ?? 0) + 1);
   const lines: PdfLine[] = [];
   let prevY = Number.NaN;
+  let prevColumn: Segment['column'];
   for (const seg of ordered) {
     let gapBefore: number;
     if (Number.isNaN(prevY)) gapBefore = 0;
-    else if (seg.y < prevY - 0.5) gapBefore = Number.POSITIVE_INFINITY; // column jump
+    else if (seg.y < prevY - 0.5 || prevColumn !== seg.column) gapBefore = Number.POSITIVE_INFINITY;
     else gapBefore = seg.y - prevY;
     lines.push({
       y: seg.y,
+      lineExtent: seg.lineExtent,
+      bounds: seg.bounds,
       gapBefore,
       indent: seg.x0,
+      right: seg.x1,
+      tableRow: seg.tableRow || (rowSizes.get(rowKey(seg)) ?? 0) >= (opts.cellBreak ? 2 : 3),
       fontSize: seg.fontSize,
       text: seg.text,
     });
     prevY = seg.y;
+    prevColumn = seg.column;
   }
   return lines.filter((l) => l.text.length > 0);
 }
@@ -285,6 +487,9 @@ export function clusterParagraphs(lines: PdfLine[], opts: ClusterOptions = {}): 
     paragraphs.push({
       text: joinLines(buffer),
       fontSize: buffer[0].fontSize,
+      bounds: buffer.reduce<PdfParagraph['bounds']>((box, line) => unionBounds(box, line.bounds ?? [
+        line.indent, -line.y - line.fontSize * 0.22, line.right ?? line.indent, -line.y + line.fontSize,
+      ]), [Infinity, Infinity, -Infinity, -Infinity]),
     });
     buffer = [];
   };
@@ -305,7 +510,7 @@ export function clusterParagraphs(lines: PdfLine[], opts: ClusterOptions = {}): 
         opts.cellBreak === true &&
         Math.abs(line.y - prev.y) <= 0.5 &&
         Math.abs(line.indent - prev.indent) > 2 * lineHeight;
-      if (gapBreak || columnJump || sizeChanged || indentStarted || cellBreak) {
+      if (gapBreak || columnJump || sizeChanged || indentStarted || cellBreak || line.tableRow || prev.tableRow) {
         flush();
       }
     }
@@ -355,8 +560,9 @@ export function clusterPageFromLines(
   const hf = options.headerFooterSet;
   const pageHeight = options.pageHeight ?? DEFAULT_PDF_PAGE_HEIGHT;
   const filtered = lines.filter((line) => {
-    if (isPageNumberLine(line.text) && isNearPageEdge(line.y, pageHeight)) return false;
-    if (skip && hf && hf.has(normalizeForRepeat(line.text))) return false;
+    if (!skip || !lineIsNearPageEdge(line.y, line.lineExtent ?? pageHeight)) return true;
+    if (!line.tableRow && isPageNumberLine(line.text)) return false;
+    if (hf?.has(normalizeForRepeat(line.text))) return false;
     return true;
   });
   const paragraphs = clusterParagraphs(filtered, options.cluster);
@@ -385,12 +591,18 @@ export function clusterPage(
  * header/footer signature (spec 3.0 §5.3 item 3). A line qualifies when it
  * appears on at least max(3, 40%) of pages and is at most 60 chars long.
  */
-export function collectRepeatingLines(pages: PdfLine[][]): Set<string> {
+export function collectRepeatingLines(
+  pages: Array<PdfLine[] | { lines: PdfLine[]; pageHeight?: number }>,
+  defaultPageHeight = DEFAULT_PDF_PAGE_HEIGHT,
+): Set<string> {
   const counts = new Map<string, number>();
-  for (const lines of pages) {
+  for (const page of pages) {
+    const lines = Array.isArray(page) ? page : page.lines;
+    const pageHeight = Array.isArray(page) ? defaultPageHeight : page.pageHeight ?? defaultPageHeight;
     if (lines.length === 0) continue;
-    const edge = Math.min(2, lines.length);
-    const candidates = [...lines.slice(0, edge), ...lines.slice(-edge)];
+    // Only physical edge lines can become headers/footers. Taking the first
+    // and last rows alone misclassifies a short page or repeated body text.
+    const candidates = lines.filter((line) => lineIsNearPageEdge(line.y, line.lineExtent ?? pageHeight));
     const seen = new Set<string>();
     for (const line of candidates) {
       const t = line.text.trim();

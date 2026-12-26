@@ -48,34 +48,39 @@ export class NativeHostProvider implements TranslationProvider {
     return params;
   }
 
+  private textParams(ctx: TranslationContext): Record<string, unknown> {
+    return {
+      ...this.baseParams(ctx),
+      documentTitle: ctx.documentContext?.title,
+      section: ctx.documentContext?.section,
+      glossary: ctx.glossary || undefined,
+    };
+  }
+
   async translateTexts(
     texts: string[],
     ctx: TranslationContext,
     signal: AbortSignal,
   ): Promise<string[]> {
     if (texts.length === 0) return [];
-    let requestId = 0;
-    const onAbort = () => {
-      if (requestId > 0) nativeNotify(this.hostName, 'cancel', { id: requestId });
-    };
-    signal.addEventListener('abort', onAbort);
-    try {
-      const result = await nativeRequest<GatewayTranslateResult>(
-        this.hostName,
-        'translate',
-        { texts, stream: false, ...this.baseParams(ctx) },
-        {
-          timeoutMs: this.config.timeoutMs,
-          onId: (id) => {
-            requestId = id;
-            if (signal.aborted) onAbort();
-          },
-        },
-      );
-      return this.parseTranslations(result, texts.length);
-    } finally {
-      signal.removeEventListener('abort', onAbort);
+    const caps = await this.capabilities(signal);
+    if (caps.supportsText === false) {
+      throw new ProviderError('config', '当前本地网关后端仅支持转写，不支持文本翻译');
     }
+    const batches = splitGatewayBatches(
+      texts,
+      this.config.maxBatchItems,
+      this.config.maxBatchChars,
+      caps,
+    );
+    const translated: string[] = [];
+    for (const batch of batches) {
+      const result = await this.rpc<GatewayTranslateResult>(
+        'translate', { texts: batch, stream: false, ...this.textParams(ctx) }, signal,
+      );
+      translated.push(...this.parseTranslations(result, batch.length));
+    }
+    return translated;
   }
 
   /** Streaming single-text translation through gateway notifications. */
@@ -85,42 +90,33 @@ export class NativeHostProvider implements TranslationProvider {
     onDelta: StreamDeltaHandler,
     signal: AbortSignal,
   ): Promise<string> {
-    let requestId = 0;
-    const onAbort = () => {
-      if (requestId > 0) nativeNotify(this.hostName, 'cancel', { id: requestId });
-    };
-    signal.addEventListener('abort', onAbort);
-    try {
-      const result = await nativeRequest<{ translation?: unknown }>(
-        this.hostName,
-        'translate.stream',
-        { text, ...this.baseParams(ctx) },
-        {
-          timeoutMs: this.config.timeoutMs,
-          onId: (id) => {
-            requestId = id;
-            if (signal.aborted) onAbort();
-          },
-          onNotification: (method, params) => {
-            if (method !== 'translate.delta') return;
-            const delta = (params as { delta?: unknown })?.delta;
-            if (typeof delta === 'string' && delta !== '') onDelta(delta);
-          },
+    const result = await nativeRequest<{ translation?: unknown }>(
+      this.hostName, 'translate.stream', { text, ...this.textParams(ctx) },
+      {
+        timeoutMs: this.config.timeoutMs, signal,
+        onNotification: (method, params) => {
+          if (method !== 'translate.delta') return;
+          const delta = (params as { delta?: unknown })?.delta;
+          if (typeof delta === 'string' && delta !== '') onDelta(delta);
         },
-      );
-      const translation = result?.translation;
-      if (typeof translation !== 'string' || translation.trim() === '') {
-        throw new ProviderError('invalid_response', '本地网关流式响应缺少最终译文');
-      }
-      return translation;
-    } finally {
-      signal.removeEventListener('abort', onAbort);
+      },
+    );
+    const translation = result?.translation;
+    if (typeof translation !== 'string' || translation.trim() === '') {
+      throw new ProviderError('invalid_response', '本地网关流式响应缺少最终译文');
     }
+    return translation;
   }
 
   /** Query gateway capabilities (used by host-status UI). */
-  async capabilities(): Promise<GatewayCapabilities> {
-    return nativeRequest<GatewayCapabilities>(this.hostName, 'capabilities', {}, { timeoutMs: 8000 });
+  async capabilities(signal?: AbortSignal): Promise<GatewayCapabilities> {
+    const backend = this.config.backend?.trim();
+    return nativeRequest<GatewayCapabilities>(
+      this.hostName,
+      'capabilities',
+      backend ? { backend } : {},
+      { timeoutMs: 8000, signal },
+    );
   }
 
   async translateImage(
@@ -128,7 +124,8 @@ export class NativeHostProvider implements TranslationProvider {
     ctx: TranslationContext,
     signal: AbortSignal,
   ): Promise<string> {
-    const caps = await this.capabilities();
+    const caps = await this.capabilities(signal);
+    if (signal.aborted) throw new ProviderError('aborted', '请求已取消');
     if ((caps.protocol ?? 1) < 2 || !caps.supportsVision) {
       throw new ProviderError('config', '本地网关不支持视觉翻译（需要协议 v2 且 supportsVision）');
     }
@@ -157,7 +154,8 @@ export class NativeHostProvider implements TranslationProvider {
     ctx: TranslationContext & { languageHint?: string },
     signal: AbortSignal,
   ): Promise<{ text: string; segments?: Array<{ start: number; end: number; text: string }> }> {
-    const caps = await this.capabilities();
+    const caps = await this.capabilities(signal);
+    if (signal.aborted) throw new ProviderError('aborted', '请求已取消');
     if ((caps.protocol ?? 1) < 2 || !caps.supportsAsr) {
       throw new ProviderError('config', '本地网关不支持转写（需要协议 v2 且 supportsAsr）');
     }
@@ -194,12 +192,17 @@ export class NativeHostProvider implements TranslationProvider {
   }
 
   private async uploadBinary(bytes: Uint8Array, mime: string, signal: AbortSignal): Promise<string> {
+    if (signal.aborted) throw new ProviderError('aborted', '请求已取消');
     const transferId = `xfer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const digest = await sha256Hex(bytes);
     const chunks = splitBinaryChunks(bytes, mime, transferId, digest);
-    for (const chunk of chunks) {
-      if (signal.aborted) throw new ProviderError('aborted', '请求已取消');
-      await nativeRequest(this.hostName, 'binary.chunk', chunk, { timeoutMs: this.config.timeoutMs });
+    try {
+      for (const chunk of chunks) {
+        await nativeRequest(this.hostName, 'binary.chunk', chunk, { timeoutMs: this.config.timeoutMs, signal });
+      }
+    } catch (error) {
+      nativeNotify(this.hostName, 'binary.release', { transferId });
+      throw error;
     }
     return transferId;
   }
@@ -210,21 +213,11 @@ export class NativeHostProvider implements TranslationProvider {
     signal: AbortSignal,
     timeoutMs = this.config.timeoutMs,
   ): Promise<T> {
-    let requestId = 0;
-    const onAbort = () => {
-      if (requestId > 0) nativeNotify(this.hostName, 'cancel', { id: requestId });
-    };
-    signal.addEventListener('abort', onAbort);
     try {
-      return await nativeRequest<T>(this.hostName, method, params, {
-        timeoutMs,
-        onId: (id) => {
-          requestId = id;
-          if (signal.aborted) onAbort();
-        },
-      });
-    } finally {
-      signal.removeEventListener('abort', onAbort);
+      return await nativeRequest<T>(this.hostName, method, params, { timeoutMs, signal });
+    } catch (error) {
+      if (params.transferId) nativeNotify(this.hostName, 'binary.release', { transferId: params.transferId });
+      throw error;
     }
   }
 
@@ -242,6 +235,54 @@ export class NativeHostProvider implements TranslationProvider {
     }
     return out;
   }
+}
+
+/** Split before a gateway request so the selected backend's limits are honored. */
+export function splitGatewayBatches(
+  texts: string[],
+  configuredMaxItems: number,
+  configuredMaxChars: number,
+  caps: GatewayCapabilities,
+): string[][] {
+  const gatewayItems = positiveLimit(caps.maxBatchItems);
+  const gatewayChars = positiveLimit(caps.maxBatchChars);
+  const maxItems = Math.min(
+    positiveLimit(configuredMaxItems) ?? Number.MAX_SAFE_INTEGER,
+    gatewayItems ?? Number.MAX_SAFE_INTEGER,
+  );
+  const maxChars = Math.min(
+    positiveLimit(configuredMaxChars) ?? Number.MAX_SAFE_INTEGER,
+    gatewayChars ?? Number.MAX_SAFE_INTEGER,
+  );
+  const batches: string[][] = [];
+  let current: string[] = [];
+  let chars = 0;
+  for (const text of texts) {
+    if (text.length > maxChars) {
+      throw new ProviderError(
+        'config',
+        `单条文本超过本地网关后端上限（${text.length} > ${maxChars} 字符）`,
+      );
+    }
+    if (
+      current.length > 0 &&
+      (current.length >= maxItems || chars + text.length > maxChars)
+    ) {
+      batches.push(current);
+      current = [];
+      chars = 0;
+    }
+    current.push(text);
+    chars += text.length;
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
+function positiveLimit(value: number | undefined): number | null {
+  return Number.isFinite(value) && value !== undefined && value > 0
+    ? Math.floor(value)
+    : null;
 }
 
 function mimeFromDataUrl(dataUrl: string): string {

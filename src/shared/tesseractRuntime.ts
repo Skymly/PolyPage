@@ -31,6 +31,19 @@ export function computeOcrAvailable(
   return vision;
 }
 
+export function ocrUnavailableReason(
+  enabled: boolean,
+  engine: 'tesseract-wasm' | 'llm-vision',
+  vision: boolean,
+  tessRuntime: boolean,
+): string | null {
+  if (!enabled) return '图片识别已在设置中关闭。';
+  if (engine === 'tesseract-wasm') {
+    return tessRuntime ? null : '当前环境无法运行本地识别。';
+  }
+  return vision ? null : '当前翻译服务不支持视觉识别。';
+}
+
 /** Context-menu projection (M-36). Must match hover `ocrAvailable`, not vision-only. */
 export function imageContextMenuState(
   imageEnabled: boolean,

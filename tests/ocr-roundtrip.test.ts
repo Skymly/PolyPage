@@ -83,6 +83,7 @@ function make(
     fetchImage:
       extra.fetchImage ??
       (async () => ({ buffer: new Uint8Array([1, 2, 3]).buffer, mime: 'image/png' })),
+    prepareImage: extra.prepareImage,
     prepareDataUrl: extra.prepareDataUrl ?? (async () => 'data:image/png;base64,AA'),
     createEngine:
       extra.createEngine ??
@@ -197,6 +198,9 @@ describe('OcrRoundTrip', () => {
       targetLanguage: '简体中文',
       glossaryVersion: 0,
       identity: `img|${hash}`,
+      translationMode: 'translated',
+      model: 'gpt-4o-mini',
+      recognitionLanguages: [],
     });
     await cache.put(key, [{ text: 'HELLO', translation: '<think>stale</think>' }]);
     const { trip, engineCalls } = make(settings(), { cache });
@@ -219,6 +223,156 @@ describe('OcrRoundTrip', () => {
     const vis = make(settings(), { engineSegments: [{ text: 'X', translation: 'Y' }] });
     await vis.trip.recognize(input);
     expect(vis.translateCalls).toEqual([]);
+  });
+
+  it('keeps a fallback OCR translation under the primary language identity', async () => {
+    const primary = { ...provider('a'), targetLanguage: '中文' };
+    const fallback = { ...provider('b'), name: 'Beta', targetLanguage: 'Français' };
+    const s = settings(
+      { imageTranslate: { ...defaultSettings().imageTranslate, engine: 'tesseract-wasm', enabled: true } },
+      [primary, fallback],
+    );
+    const cache = new MemoryOcrCache();
+    const { sha256Hex } = await import('../src/ocr/imagePrep');
+    const hash = await sha256Hex(new Uint8Array([1, 2, 3]).buffer);
+    const result = make(s, {
+      cache,
+      engineSegments: [{ text: 'Hello', translation: '' }],
+      translateTexts: async (texts) => ({
+        translations: texts.map(() => '你好'),
+        actualProviderId: 'b',
+      }),
+    });
+    const rec = await result.trip.recognize(input);
+    expect(rec.ok).toBe(true);
+    const identity = `img|${hash}`;
+    const primaryKey = buildOcrCacheKey({
+      providerId: 'a',
+      engineId: 'tesseract-wasm',
+      sourceLanguage: 'English',
+      targetLanguage: '中文',
+      glossaryVersion: 0,
+      identity,
+      translationMode: 'translated',
+      model: 'gpt-4o-mini',
+      recognitionLanguages: ['eng', 'chi_sim'],
+    });
+    const fallbackKey = buildOcrCacheKey({
+      providerId: 'b',
+      engineId: 'tesseract-wasm',
+      sourceLanguage: 'English',
+      targetLanguage: 'Français',
+      glossaryVersion: 0,
+      identity,
+      translationMode: 'translated',
+      model: 'gpt-4o-mini',
+      recognitionLanguages: ['eng', 'chi_sim'],
+    });
+    expect(cache.map.has(primaryKey)).toBe(true);
+    expect(cache.map.has(fallbackKey)).toBe(false);
+  });
+
+  it('separates OCR cache entries by translation mode, model and effective languages', () => {
+    const base = {
+      providerId: 'a',
+      engineId: 'tesseract-wasm' as const,
+      sourceLanguage: 'English',
+      targetLanguage: '简体中文',
+      glossaryVersion: 0,
+      identity: 'img|same',
+    };
+    const translated = buildOcrCacheKey({
+      ...base,
+      translationMode: 'translated',
+      model: 'vision-1',
+      recognitionLanguages: ['eng', 'chi_sim'],
+    });
+    expect(buildOcrCacheKey({
+      ...base,
+      translationMode: 'ocr-only',
+      model: '',
+      recognitionLanguages: ['eng', 'chi_sim'],
+    })).not.toBe(translated);
+    expect(buildOcrCacheKey({
+      ...base,
+      translationMode: 'translated',
+      model: 'vision-2',
+      recognitionLanguages: ['eng', 'chi_sim'],
+    })).not.toBe(translated);
+    expect(buildOcrCacheKey({
+      ...base,
+      translationMode: 'translated',
+      model: 'vision-1',
+      recognitionLanguages: ['chi_sim', 'eng'],
+    })).toBe(translated);
+  });
+
+  it('restores OCR boxes to the original image after downsampling', async () => {
+    const result = make(settings(), {
+      prepareImage: async () => ({ dataUrl: 'data:image/jpeg;base64,AA', scaleX: 2, scaleY: 3 }),
+      createEngine: () => ({
+        id: 'llm-vision',
+        recognize: async () => ({
+          engine: 'llm-vision',
+          segments: [{ text: 'BOX', translation: '框', bbox: { x0: 1, y0: 2, x1: 5, y1: 6 } }],
+        }),
+      }),
+    });
+    const response = await result.trip.recognize(input);
+    expect(response.ok).toBe(true);
+    if (response.ok) {
+      expect(response.segments[0].bbox).toEqual({ x0: 2, y0: 6, x1: 10, y1: 18 });
+    }
+  });
+
+  it('keeps OCR source text and marks partial second-step translation failures', async () => {
+    const result = make(
+      settings({ imageTranslate: { ...defaultSettings().imageTranslate, engine: 'tesseract-wasm', enabled: true } }),
+      {
+        translateTexts: async () => ({
+          translations: ['译:A', ''],
+          errors: [{ index: 1, kind: 'server', message: '服务暂时不可用' }],
+        }),
+        engineSegments: [
+          { text: 'A', translation: '' },
+          { text: 'B', translation: '' },
+        ],
+      },
+    );
+    const response = await result.trip.recognize(input);
+    expect(response.ok).toBe(true);
+    if (response.ok) {
+      expect(response.translationStatus).toBe('partial');
+      expect(response.translationError).toContain('服务暂时不可用');
+      expect(response.segments).toEqual([
+        { text: 'A', translation: '译:A' },
+        { text: 'B', translation: '', translationError: '服务暂时不可用' },
+      ]);
+    }
+    expect((result.cache as MemoryOcrCache).map.size).toBe(0);
+  });
+
+  it('returns a failed translation status when the whole second step throws', async () => {
+    const result = make(
+      settings({ imageTranslate: { ...defaultSettings().imageTranslate, engine: 'tesseract-wasm', enabled: true } }),
+      {
+        translateTexts: async () => {
+          throw new ProviderError('server', '翻译服务不可用');
+        },
+        engineSegments: [{ text: 'A', translation: '' }],
+      },
+    );
+    const response = await result.trip.recognize(input);
+    expect(response.ok).toBe(true);
+    if (response.ok) {
+      expect(response.translationStatus).toBe('failed');
+      expect(response.translationError).toBe('翻译服务不可用');
+      expect(response.segments[0]).toMatchObject({
+        text: 'A',
+        translation: '',
+        translationError: '翻译服务不可用',
+      });
+    }
   });
 
   it('does not failover vision failures', async () => {
@@ -286,6 +440,9 @@ describe('OcrRoundTrip', () => {
       targetLanguage: '简体中文',
       glossaryVersion: 0,
       identity: 'pdf|p1|s0',
+      translationMode: 'translated',
+      model: 'gpt-4o-mini',
+      recognitionLanguages: [],
     });
     await cache.put(key, [{ text: 'FROM-ID', translation: '来自身份' }]);
     const { trip, engineCalls } = make(settings(), { cache });
@@ -323,6 +480,9 @@ describe('OcrRoundTrip', () => {
       targetLanguage: tessSettings.defaultTargetLanguage,
       glossaryVersion: tessSettings.glossaryVersion,
       identity: `img|${hash}`,
+      translationMode: 'ocr-only',
+      model: '',
+      recognitionLanguages: ['eng', 'chi_sim'],
     });
     const seeded = make(tessSettings, {
       cache: new MemoryOcrCache(),

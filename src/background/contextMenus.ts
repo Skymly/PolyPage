@@ -95,7 +95,7 @@ export function registerContextMenus(): void {
       if (info.menuItemId === MENU_TRANSLATE_PAGE) {
         await sendTabCommand(tab.id, { type: 'wt:translate' });
       } else if (info.menuItemId === MENU_TRANSLATE_SELECTION) {
-        await sendTabCommand(tab.id, { type: 'wt:translate-selection' });
+        await sendTabCommand(tab.id, { type: 'wt:translate-selection' }, { frameId: contextMenuFrameId(info.frameId) });
       } else if (info.menuItemId === MENU_TRANSLATE_IMAGE) {
         const { imageTranslate } = await getSettings();
         if (!imageTranslate.enabled || imageTranslate.trigger === 'hoverButton') return;

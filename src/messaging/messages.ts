@@ -274,7 +274,7 @@ export type TabCommand =
   | { type: 'wt:toggle-subtitles'; v?: number }
   | { type: 'wt:export-srt'; v?: number }
   /** 3.0 (pillar H): repeat the last selection translation (Alt+Q). */
-  | { type: 'wt:repeat-selection'; v?: number }
+  | { type: 'wt:repeat-selection'; v?: number; focusedOnly?: boolean }
   /** 3.0 (pillar H): re-submit persisted in-flight tasks after SW restart. */
   | { type: 'wt:resume-inflight'; v?: number; tasks: ResumeTask[] }
   | { type: 'wt:transcribe-media'; v?: number; force?: boolean }

@@ -486,7 +486,7 @@ chrome.commands.onCommand.addListener(async (command) => {
       await sendTabCommand(tab.id, { type: 'wt:toggle' });
     } else if (command === 'repeat-selection') {
       // 3.0 (spec §8.3 item 2): Alt+Q repeats the last selection translate.
-      await sendTabCommand(tab.id, { type: 'wt:repeat-selection' });
+      await sendTabCommand(tab.id, { type: 'wt:repeat-selection', focusedOnly: true });
     }
   } catch {
     // content script not present (e.g. chrome:// pages) — ignore

@@ -109,22 +109,52 @@ export function snapshotDraft(editor: DraftEditor): DraftSnapshot {
   }
   const edits: Edit[] = [];
   const walker = editor.ownerDocument.createTreeWalker(editor, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
-  let previousBlock: Element | null = null;
+  // Parse Markdown once across the whole editor, including delimiters outside
+  // the selection. Keep a mapping back to the original DOM text nodes.
+  const runs: Array<{ node: Text; offset: number; protectedText: boolean } | '\n'> = [];
+  let logical = '';
+  let previousBlock: Element | null | undefined;
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if (!range.intersectsNode(node)) continue;
-    if (node instanceof HTMLBRElement) richPreview.push('\n');
-    if (!(node instanceof Text) || node.parentElement?.closest('[hidden], script, style')) continue;
+    if (node.parentElement?.closest('[hidden], script, style')) continue;
+    if (node instanceof HTMLBRElement) {
+      logical += '\n';
+      if (range.intersectsNode(node)) runs.push('\n');
+    }
+    if (!(node instanceof Text)) continue;
+    const block = node.parentElement?.closest('p, div, pre, blockquote, li, h1, h2, h3, h4, h5, h6, section, article, td, th') ?? null;
+    const boundary = previousBlock !== undefined && block !== previousBlock;
+    if (boundary) logical += '\n';
+    previousBlock = block;
+    const protectedText = !!node.parentElement?.closest('blockquote, pre, code, [contenteditable="false"]');
+    if (range.intersectsNode(node)) {
+      if (boundary && runs.length) runs.push('\n');
+      runs.push({ node, offset: logical.length, protectedText });
+    }
+    // A literal backtick inside a native code element cannot delimit Markdown.
+    logical += protectedText ? '\uFFFC' : node.data;
+  }
+  const prose = proseEdits(logical);
+  let index = 0;
+  for (const run of runs) {
+    if (run === '\n') {
+      richPreview.push(run);
+      continue;
+    }
+    const { node, offset, protectedText } = run;
     const from = node === range.startContainer ? range.startOffset : 0;
     const to = node === range.endContainer ? range.endOffset : node.length;
-    const block = node.parentElement?.closest('p, div, pre, blockquote, li, h1, h2, h3') ?? null;
-    if (previousBlock && block !== previousBlock) richPreview.push('\n');
-    previousBlock = block;
     let pos = from;
-    if (!node.parentElement?.closest('blockquote, pre, code, [contenteditable="false"]')) {
-      for (const edit of proseEdits(node.data, from, to)) {
-        richPreview.push(node.data.slice(pos, edit.start), edits.length);
-        edits.push({ ...edit, node });
-        pos = edit.end;
+    if (!protectedText) {
+      while (index < prose.length && prose[index].end <= offset + from) index++;
+      for (let i = index; i < prose.length && prose[i].start < offset + to; i++) {
+        const left = Math.max(from, prose[i].start - offset);
+        const part = node.data.slice(left, Math.min(to, prose[i].end - offset));
+        const source = part.trim();
+        if (!source) continue;
+        const start = left + part.length - part.trimStart().length;
+        richPreview.push(node.data.slice(pos, start), edits.length);
+        pos = start + source.length;
+        edits.push({ node, start, end: pos, source });
       }
     }
     richPreview.push(node.data.slice(pos, to));
@@ -169,25 +199,32 @@ export function applyDraft(snap: DraftSnapshot, results: string[]): (() => boole
   const { editor, edits } = snap;
   if (!edits.length || results.length !== edits.length || results.some(s => !s.trim()) || !draftIntact(snap)) return null;
   if (!notifyBefore(editor, 'insertReplacementText') || !draftIntact(snap)) return null;
+  editor.focus({ preventScroll: true });
+  if (!draftIntact(snap)) return null;
+
+  // Native fields normalize CR/LF on write. Measure the inserted text between
+  // the unchanged neighbours before calculating any post-edit offsets.
+  const write = (plan: Edit[], texts: string[]): string[] => {
+    const actual = [...texts];
+    for (let i = plan.length - 1; i >= 0; i--) {
+      const { node, start, end } = plan[i];
+      if (isField(editor)) {
+        const tailLength = editor.value.length - end;
+        editor.setRangeText(texts[i], start, end, 'preserve');
+        actual[i] = editor.value.slice(start, editor.value.length - tailLength);
+      } else node!.replaceData(start, end - start, texts[i]);
+    }
+    return actual;
+  };
+  const inserted = write(edits, results);
   const inverse: Edit[] = [];
   let delta = 0;
   for (let i = 0; i < edits.length; i++) {
     if (i && edits[i].node !== edits[i - 1].node) delta = 0;
     const start = edits[i].start + delta;
-    inverse.push({ ...edits[i], start, end: start + results[i].length, source: results[i] });
-    delta += results[i].length - edits[i].source.length;
+    inverse.push({ ...edits[i], start, end: start + inserted[i].length, source: inserted[i] });
+    delta += inserted[i].length - edits[i].source.length;
   }
-  const write = (plan: Edit[], texts: string[]): void => {
-    for (let i = plan.length - 1; i >= 0; i--) {
-      const { node, start, end } = plan[i];
-      if (isField(editor)) editor.setRangeText(texts[i], start, end, 'preserve');
-      else node!.replaceData(start, end - start, texts[i]);
-    }
-  };
-
-  editor.focus({ preventScroll: true });
-  if (!draftIntact(snap)) return null;
-  write(edits, results);
   const last = inverse[inverse.length - 1];
   if (isField(editor)) editor.setSelectionRange(last.end, last.end);
   else if (last.node) editor.ownerDocument.getSelection()?.collapse(last.node, last.end);
@@ -208,6 +245,6 @@ export function applyDraft(snap: DraftSnapshot, results: string[]): (() => boole
       }
     }
     notifyInput(editor, 'historyUndo');
-    return true;
+    return draftIntact(snap);
   };
 }

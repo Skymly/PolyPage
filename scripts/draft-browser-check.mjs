@@ -17,6 +17,7 @@ const chineseIssue = '更新后为什么有时会构建失败？';
 const draft = '> quoted issue\n我已复现\n`npm test`\n```js\nrun()\n```';
 const translated = draft.replace('我已复现', 'I reproduced it.');
 const translations = { [issue]: chineseIssue, '我已复现': 'I reproduced it.', '修复': 'fix', '谢谢': 'Thanks' };
+translations.hello = 'foo\r\nbar';
 const requests = [];
 let mode = 'ok';
 const html = `<!doctype html><meta charset="utf-8"><title>Build issue</title>
@@ -140,6 +141,22 @@ try {
   await click('撤销替换');
   assert.deepEqual(await p.eval('[plain.value,plain.selectionStart,plain.selectionEnd,plain.selectionDirection]'), ['前修复后',1,3,'backward']);
 
+  const normalized = [];
+  for (const field of ['plain', 'reply']) {
+    if (field === 'reply') await fillReply('hello world');
+    else await p.eval("plain.focus();plain.value='hello world'");
+    await p.eval(`${field}.setSelectionRange(0,5,'backward')`);
+    await click('预览翻译');
+    await click('替换选区');
+    const replacement = await p.eval(`[${field}.value,${field}.selectionStart]`);
+    await click('撤销替换');
+    normalized.push([replacement, await p.eval(`[${field}.value,${field}.selectionStart,${field}.selectionEnd,${field}.selectionDirection,${message}]`)]);
+  }
+  assert.deepEqual(normalized, [
+    [['foobar world',6],['hello world',0,5,'backward','已还原草稿。']],
+    [['foo\nbar world',7],['hello world',0,5,'backward','已还原草稿。']],
+  ]);
+
   await p.eval("rich.focus(); getSelection().collapse(rich.querySelector('strong').firstChild,1)");
   const richOriginal = await p.eval('rich.innerHTML');
   await click('预览翻译');
@@ -150,6 +167,20 @@ try {
   await p.send('Input.dispatchKeyEvent', {type:'keyDown',key:'z',code:'KeyZ',modifiers:2,windowsVirtualKeyCode:90});
   await p.send('Input.dispatchKeyEvent', {type:'keyUp',key:'z',code:'KeyZ',modifiers:2,windowsVirtualKeyCode:90});
   assert.deepEqual(await p.eval('[rich.innerHTML,rich.dataset.model,getSelection().anchorOffset]'), [richOriginal,richOriginal,1]);
+
+  const splitMarkup = '&gt; <strong>quote</strong><br>`<span>foo()</span>`<br>' +
+    '<div>~~<b>~</b></div><div>hidden</div><div>~~~</div><code>native()</code> hello world';
+  await p.eval(`rich.innerHTML = ${JSON.stringify(splitMarkup)};
+    window.startNode = rich.querySelector('strong').firstChild; window.endNode = rich.lastChild;
+    getSelection().setBaseAndExtent(endNode,6,startNode,1)`);
+  const beforeSplit = requests.length;
+  await click('预览翻译');
+  await click('替换选区');
+  assert.deepEqual(requests.slice(beforeSplit).flatMap(r => r.texts), ['hello']);
+  assert.equal(await p.eval('rich.innerHTML'), splitMarkup.replace('hello', 'foo\r\nbar'));
+  await click('撤销替换');
+  assert.deepEqual(await p.eval(`[rich.innerHTML,getSelection().anchorNode===endNode,getSelection().anchorOffset,
+    getSelection().focusNode===startNode,getSelection().focusOffset]`), [splitMarkup,true,6,true,1]);
 
   await fillReply('慢请求');
   mode = 'slow';
@@ -185,7 +216,8 @@ try {
   await p.eval("pw.focus(); pw.value='fixture-only'; pw.select()");
   assert.equal(await p.eval(`Boolean(${shadow})`), false);
   console.log(JSON.stringify({ browser:(await browser.send('Browser.getVersion')).product, framework:reactDir?'React 18 controlled textarea':'DOM input binding',
-    previewMs, passed:['read issue → preview → replace → undo','selection and caret','protected Markdown and rich nodes',
+    previewMs, passed:['read issue → preview → replace → undo','selection and caret','CRLF undo in input, textarea and rich text',
+    'protected Markdown across rich nodes',
     'input events','editor changed in flight','HTTP failure → retry','timeout → retry','Chromium IME composition and commit','password exclusion'] }));
 } finally {
   await browser.close();

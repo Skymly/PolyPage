@@ -262,6 +262,13 @@ function rejectWhenBlacklisted(): { ok: false; error: string } | null {
   return translator.blacklisted ? { ok: false, error: '当前网站已列入黑名单，入口已停用' } : null;
 }
 
+function selectionFrameFocused(): boolean {
+  if (!document.hasFocus()) return false;
+  let focused = document.activeElement;
+  while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
+  return !(focused instanceof HTMLIFrameElement || focused instanceof HTMLFrameElement);
+}
+
 async function handleCommand(cmd: TabCommand): Promise<unknown> {
   switch (cmd.type) {
     case 'wt:get-state':
@@ -332,6 +339,10 @@ async function handleCommand(cmd: TabCommand): Promise<unknown> {
       return { ok: true };
     }
     case 'wt:repeat-selection':
+      // Commands lack a frame id. Only the focused leaf may replay a selection.
+      if (cmd.focusedOnly && !selectionFrameFocused()) {
+        return { ok: false };
+      }
       if (translator.blacklisted) return rejectWhenBlacklisted();
       return { ok: selectionTranslator.repeatLast() };
     case 'wt:resume-inflight':

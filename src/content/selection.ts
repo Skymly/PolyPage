@@ -10,6 +10,7 @@
  *    speaks the original), bad-translation mark button, and repeatLast()
  *    for the Alt+Q command (spec 3.0 §8.3).
  */
+import { resolveLanguageCode } from '../shared/langCodes';
 import { sendRuntime } from '../messaging/messages';
 import { SELECTION_MAX_LEN, SELECTION_MIN_LEN } from '../shared/constants';
 import type { SelectionTranslateMode } from '../shared/types';
@@ -34,7 +35,9 @@ const SEL_CSS = `
   .wt-sel-panel {
     display: none;
     position: absolute;
-    max-width: 420px; min-width: 180px;
+    box-sizing: border-box;
+    max-width: min(420px, calc(100vw - 24px)); min-width: min(180px, calc(100vw - 24px));
+    max-height: calc(100vh - 24px); overflow: auto;
     background: #ffffff; color: #1f2937;
     border: 1px solid #d1d5db; border-radius: 10px;
     box-shadow: 0 8px 28px rgba(0,0,0,.22);
@@ -72,6 +75,7 @@ export class SelectionTranslator {
     null;
   private lastPanelPos: { x: number; y: number } | null = null;
   private speakEnabled = false;
+  private utterance: SpeechSynthesisUtterance | null = null;
   private streamingTarget: string | null = null;
   private panelStatus: PanelStatus = 'pending';
   private request: AbortController | null = null;
@@ -85,6 +89,7 @@ export class SelectionTranslator {
   /** 3.0: speak availability comes from settings + capability probe. */
   setSpeak(enabled: boolean): void {
     this.speakEnabled = enabled && typeof window.speechSynthesis !== 'undefined';
+    if (!this.speakEnabled) this.stopSpeaking();
     if (this.speakBtn) this.speakBtn.disabled = !this.speakEnabled || this.panelStatus !== 'done';
   }
 
@@ -104,7 +109,7 @@ export class SelectionTranslator {
   }
 
   destroy(): void {
-    this.cancelTranslation();
+    this.hideAll();
     this.started = false;
     document.removeEventListener('mouseup', this.onMouseUp, true);
     document.removeEventListener('keyup', this.onKeyUp, true);
@@ -178,11 +183,6 @@ export class SelectionTranslator {
     if (!this.lastResult) return false;
     this.cancelTranslation();
     this.ensureHost();
-    if (this.lastPanelPos && this.host) {
-      this.host.style.transform = `translate(${this.lastPanelPos.x}px, ${this.lastPanelPos.y}px)`;
-    } else {
-      this.host!.style.transform = `translate(${Math.round(window.innerWidth / 2 - 160)}px, 90px)`;
-    }
     this.currentSelectionText = this.lastResult.source;
     this.showPanel(this.lastResult.translated, 'done');
     return true;
@@ -338,12 +338,31 @@ export class SelectionTranslator {
     }
     if (this.copyBtn) this.copyBtn.disabled = status === 'pending';
     if (this.speakBtn) this.speakBtn.disabled = !this.speakEnabled || status !== 'done';
+    this.fitPanel();
+  }
+
+  /** An old selection anchor can now be several screens away. Clamp the
+   * measured panel (which expands to the left), including after text reflow. */
+  private fitPanel(): void {
+    if (!this.host || !this.panel) return;
+    const anchor = this.lastPanelPos ?? { x: window.scrollX + window.innerWidth / 2, y: window.scrollY + 90 };
+    this.host.style.transform = 'translate(' + anchor.x + 'px,' + anchor.y + 'px)';
+    const box = this.panel.getBoundingClientRect();
+    const x = anchor.x + Math.max(8 - box.left, Math.min(0, window.innerWidth - box.right - 8));
+    const y = anchor.y + Math.max(8 - box.top, Math.min(0, window.innerHeight - box.bottom - 8));
+    this.host.style.transform = 'translate(' + x + 'px,' + y + 'px)';
   }
 
   private hideAll(): void {
     this.cancelTranslation();
     if (this.button) this.button.style.display = 'none';
     if (this.panel) this.panel.style.display = 'none';
+    this.stopSpeaking();
+  }
+
+  private stopSpeaking(): void {
+    if (!this.utterance) return;
+    this.utterance = null;
     try {
       window.speechSynthesis?.cancel();
     } catch {
@@ -354,22 +373,28 @@ export class SelectionTranslator {
   /* --------------------------------- speaking --------------------------------- */
 
   private speak(text: string, language: string | null): void {
-    if (typeof window.speechSynthesis === 'undefined' || text.trim() === '') return;
+    if (!this.speakEnabled || text.trim() === '') return;
+    this.stopSpeaking();
     try {
-      window.speechSynthesis.cancel();
       const utterance = new SpeechSynthesisUtterance(text);
-      if (language) utterance.lang = language;
-      const voices = window.speechSynthesis.getVoices();
-      if (language && voices.length > 0) {
-        const prefix = language.split('-')[0].toLowerCase();
-        const match =
-          voices.find((v) => v.lang.toLowerCase() === language.toLowerCase()) ??
-          voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
+      const tag = language && speechLanguage(language);
+      if (tag) {
+        const wanted = new Intl.Locale(tag);
+        const voices = window.speechSynthesis.getVoices().filter(v =>
+          v.lang.split(/[-_]/)[0].toLowerCase() === wanted.language);
+        const exact = voices.filter(v => v.lang.replace('_', '-').toLowerCase() === tag.toLowerCase());
+        const candidates = exact.length ? exact : voices;
+        const match = candidates.find(v => v.localService) ?? candidates[0];
         if (match) utterance.voice = match;
+        utterance.lang = match?.lang.replace('_', '-') ?? tag;
       }
+      this.utterance = utterance;
+      utterance.onend = utterance.onerror = () => {
+        if (this.utterance === utterance) this.utterance = null;
+      };
       window.speechSynthesis.speak(utterance);
     } catch {
-      // Voice missing or engine busy — capability probe keeps button honest.
+      this.utterance = null;
     }
   }
 
@@ -413,6 +438,7 @@ export class SelectionTranslator {
           if (signal.aborted || deltaKey !== key || !this.textEl) return;
           partial += delta;
           this.textEl.textContent = partial;
+          this.fitPanel();
         },
       });
       if (results[key] === undefined) throw new Error(errors[key]?.message ?? '未知错误');
@@ -421,5 +447,17 @@ export class SelectionTranslator {
     const res = await sendRuntime({ type: 'translate-selection', text, domain: location.hostname });
     if (!res?.ok || res.translated === undefined) throw new Error(res?.error ?? '未知错误');
     return { translated: res.translated, language: res.language ?? null };
+  }
+}
+
+function speechLanguage(language: string): string | undefined {
+  const code = resolveLanguageCode(language);
+  if (!code) return;
+  if (/^zh(?:-hans)?$/i.test(code)) return 'zh-CN';
+  if (/^zh-hant$/i.test(code)) return 'zh-TW';
+  try {
+    return Intl.getCanonicalLocales(code.replace('_', '-'))[0];
+  } catch {
+    return undefined;
   }
 }

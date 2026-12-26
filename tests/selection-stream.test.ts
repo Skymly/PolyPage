@@ -74,6 +74,36 @@ describe('划词流式翻译', () => {
     expect(port.disconnect).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    ['简体中文', 'zh-CN'], ['繁体中文', 'zh-TW'], ['English', 'en-US'], ['ja-JP', 'ja-JP'],
+  ])('chooses the installed voice for %s and stops only its active utterance', async (language, expected) => {
+    const voices = ['fr-FR','zh-TW','zh-CN','ja-JP','en-US'].map(lang => ({ lang, localService: true }));
+    const speak = vi.fn();
+    const cancel = vi.fn();
+    vi.stubGlobal('speechSynthesis', { speak, cancel, getVoices: () => voices });
+    vi.stubGlobal('SpeechSynthesisUtterance', class { constructor(public text: string) {} });
+    const port = mockPort();
+    vi.stubGlobal('chrome', { runtime: { connect: () => port } });
+    selection.setSpeak(true);
+    selection.setStreamingTarget(language);
+    selection.translateCurrentSelection();
+    port.receive({ type: 'done', key: 'selection', text: '示例' });
+    port.receive({ type: 'finished' });
+    const { panel, text } = selectionPanel();
+    await vi.waitFor(() => expect(text.textContent).toBe('示例'));
+    const button = [...panel.querySelectorAll('button')].find(b => b.textContent === '朗读')!;
+    button.click();
+    expect(speak).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      text: '示例', lang: expected, voice: voices.find(v => v.lang === expected),
+    }));
+    expect(cancel).not.toHaveBeenCalled();
+    selection.setSpeak(false);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(button.disabled).toBe(true);
+    selectionPanel().close.click();
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
   it('disconnects a dismissed stream and ignores stale output', async () => {
     const oldPort = mockPort();
     const newPort = mockPort();

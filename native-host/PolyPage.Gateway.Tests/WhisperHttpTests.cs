@@ -1,5 +1,4 @@
-using System.Net;
-using System.Text;
+using Microsoft.AspNetCore.Http;
 using PolyPage.Gateway.Backends;
 using Xunit;
 
@@ -10,29 +9,43 @@ public class WhisperHttpTests
 {
     private static async Task<TranscriptResult?> TranscribeAsync(string responseJson)
     {
-        using var listener = new HttpListener();
+        var received = new TaskCompletionSource<(string Method, string? Path)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var sendResponse = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = await LoopbackHttp.StartAsync(async context =>
+        {
+            await context.Request.Body.CopyToAsync(Stream.Null, context.RequestAborted);
+            received.SetResult((context.Request.Method, context.Request.Path.Value));
+            // The client must not finish before the test has observed and checked the POST.
+            await sendResponse.Task.WaitAsync(context.RequestAborted);
+            context.Response.ContentType = "application/json";
+            await context.Response.WriteAsync(responseJson);
+        });
         var backend = new WhisperBackend(new WhisperBackendConfig
         {
             Id = "whisper-http",
-            Url = LoopbackHttp.Start(listener),
+            Url = server.Origin,
             Model = "whisper-1",
             TimeoutMs = 5000,
         });
 
-        var request = listener.GetContextAsync();
+        var request = received.Task;
         var transcription = backend.TranscribeAsync(
             new byte[] { 1, 2, 3 }, "audio/webm", new TranslateContext("en", "zh"), CancellationToken.None);
-        // A client-side failure before the POST must not count as a rejected response.
-        if (await Task.WhenAny(request, transcription) == transcription)
-            throw new InvalidOperationException("Whisper completed before reaching the HTTP fixture.", transcription.Exception);
+        try
+        {
+            // A client-side failure before the POST must not count as a rejected response.
+            if (await Task.WhenAny(request, transcription) == transcription)
+                throw new InvalidOperationException("Whisper completed before reaching the HTTP fixture.", transcription.Exception);
 
-        var context = await request;
-        await context.Request.InputStream.CopyToAsync(Stream.Null);
-        Assert.Equal("POST", context.Request.HttpMethod);
-        Assert.Equal("/v1/audio/transcriptions", context.Request.Url?.AbsolutePath);
-        context.Response.StatusCode = 200;
-        context.Response.ContentType = "application/json";
-        context.Response.Close(Encoding.UTF8.GetBytes(responseJson), false);
+            var (method, path) = await request;
+            Assert.Equal("POST", method);
+            Assert.Equal("/v1/audio/transcriptions", path);
+        }
+        finally
+        {
+            sendResponse.TrySetResult();
+        }
         return await transcription;
     }
 

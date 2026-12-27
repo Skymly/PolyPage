@@ -1,19 +1,20 @@
-using System.Net;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Extensions;
 using PolyPage.Gateway.Backends;
 using Xunit;
 
 namespace PolyPage.Gateway.Tests;
 
 /// <summary>
-/// HttpBackend contract tests against a local HttpListener stub:
+/// HttpBackend contract tests against a local HTTP server:
 /// body template rendering, auth header, response path parsing, error mapping.
 /// </summary>
-public class HttpBackendTests : IDisposable
+public class HttpBackendTests : IAsyncLifetime
 {
-    private readonly HttpListener _listener = new();
-    private readonly string _baseUrl;
+    private LoopbackHttp _server = null!;
+    private string _baseUrl => _server.Origin + "/";
     private string _responseJson = "{}";
     private int _responseStatus = 200;
     private string _lastBody = "";
@@ -22,35 +23,21 @@ public class HttpBackendTests : IDisposable
     private string _lastUrl = "";
     private int _calls;
 
-    public HttpBackendTests()
+    public async Task InitializeAsync() => _server = await LoopbackHttp.StartAsync(ServeAsync);
+
+    public Task DisposeAsync() => _server.DisposeAsync().AsTask();
+
+    private async Task ServeAsync(HttpContext ctx)
     {
-        _baseUrl = LoopbackHttp.Start(_listener) + "/";
-        _ = Task.Run(async () =>
-        {
-            while (_listener.IsListening)
-            {
-                HttpListenerContext ctx;
-                try
-                {
-                    ctx = await _listener.GetContextAsync();
-                }
-                catch
-                {
-                    break;
-                }
-                using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
-                _lastBody = await reader.ReadToEndAsync();
-                _lastAuth = ctx.Request.Headers["Authorization"] ?? "";
-                _lastMethod = ctx.Request.HttpMethod;
-                _calls++;
-                _lastUrl = ctx.Request.Url?.ToString() ?? "";
-                var payload = Encoding.UTF8.GetBytes(_responseJson);
-                ctx.Response.StatusCode = _responseStatus;
-                ctx.Response.ContentType = "application/json";
-                ctx.Response.OutputStream.Write(payload);
-                ctx.Response.Close();
-            }
-        });
+        using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8, leaveOpen: true);
+        _lastBody = await reader.ReadToEndAsync();
+        _lastAuth = ctx.Request.Headers.Authorization.ToString();
+        _lastMethod = ctx.Request.Method;
+        Interlocked.Increment(ref _calls);
+        _lastUrl = ctx.Request.GetEncodedUrl();
+        ctx.Response.StatusCode = _responseStatus;
+        ctx.Response.ContentType = "application/json";
+        await ctx.Response.WriteAsync(_responseJson);
     }
 
     private HttpBackend MakeBackend(string responsePath) => new(new HttpBackendConfig
@@ -212,18 +199,5 @@ public class HttpBackendTests : IDisposable
         var cli=await new WhisperBackend(new WhisperBackendConfig {Command="fixture"}).ProbeAsync(default);
         Assert.False(cli.Ok);
         Assert.Contains("未探测",cli.Detail);
-    }
-
-    public void Dispose()
-    {
-        try
-        {
-            _listener.Stop();
-            _listener.Close();
-        }
-        catch
-        {
-            // ignore
-        }
     }
 }

@@ -1,15 +1,17 @@
 using System.Net;
 using System.Text;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using PolyPage.Gateway.Backends;
 using Xunit;
 
 namespace PolyPage.Gateway.Tests;
 
-/// <summary>M-48: Ollama batch / retry / SSE / vision against a local HttpListener.</summary>
-public class OllamaBackendTests : IDisposable
+/// <summary>M-48: Ollama batch / retry / SSE / vision against a local HTTP server.</summary>
+public class OllamaBackendTests : IAsyncLifetime
 {
-    private readonly HttpListener _listener = new();
-    private readonly string _baseUrl;
+    private LoopbackHttp _server = null!;
+    private string _baseUrl => _server.Origin;
     private int _chatCalls;
     private readonly List<(string Method, string? Authorization)> _requests = [];
     private (int Status, string Body) _tags = (200, """{"models":[{"name":"llama3"}]}""");
@@ -17,98 +19,82 @@ public class OllamaBackendTests : IDisposable
     private string _lastPath = "";
     private string _lastPrompt = "";
 
-    public OllamaBackendTests()
-    {
-        _baseUrl = LoopbackHttp.Start(_listener);
-        _ = Task.Run(ServeAsync);
-    }
+    public async Task InitializeAsync() => _server = await LoopbackHttp.StartAsync(ServeAsync);
 
-    private async Task ServeAsync()
+    public Task DisposeAsync() => _server.DisposeAsync().AsTask();
+
+    private async Task ServeAsync(HttpContext ctx)
     {
-        while (_listener.IsListening)
+        try
         {
-            HttpListenerContext ctx;
-            try
+            _lastPath = ctx.Request.Path.Value ?? "";
+            _requests.Add((ctx.Request.Method, ctx.Request.Headers.Authorization.FirstOrDefault()));
+            var target = ctx.Features.Get<IHttpRequestFeature>()!.RawTarget;
+            if (ctx.Request.Method == "GET" && target=="/api/tags")
             {
-                ctx = await _listener.GetContextAsync();
-            }
-            catch
-            {
-                break;
+                if(ctx.Features.Get<IHttpRequestBodyDetectionFeature>()!.CanHaveBody) { await Write(ctx,400,"{}","application/json"); return; }
+                await Write(ctx, _tags.Status, _tags.Body, "application/json");
+                return;
             }
 
-            try
-            {
-                _lastPath = ctx.Request.Url?.AbsolutePath ?? "";
-                _requests.Add((ctx.Request.HttpMethod, ctx.Request.Headers["Authorization"]));
-                if (ctx.Request.HttpMethod == "GET" && ctx.Request.RawUrl=="/api/tags")
-                {
-                    if(ctx.Request.HasEntityBody) { await Write(ctx,400,"{}","application/json"); continue; }
-                    await Write(ctx, _tags.Status, _tags.Body, "application/json");
-                    continue;
-                }
-
-                if (ctx.Request.HttpMethod!="POST" || ctx.Request.RawUrl!="/v1/chat/completions" ||
-                    ctx.Request.ContentType?.StartsWith("application/json")!=true)
-                {
-                    await Write(ctx,400,"{}","application/json");
-                    continue;
-                }
-                using var input = await System.Text.Json.JsonDocument.ParseAsync(ctx.Request.InputStream);
-                var messages=input.RootElement.GetProperty("messages");
-                var userMessage = messages.EnumerateArray().Last().GetProperty("content");
-                var vision=userMessage.ValueKind==System.Text.Json.JsonValueKind.Array;
-                if (input.RootElement.GetProperty("model").GetString()!="llama3" ||
-                    messages.GetArrayLength()!=(vision?1:2) ||
-                    messages.EnumerateArray().Last().GetProperty("role").GetString()!="user" ||
-                    (!vision && (messages[0].GetProperty("role").GetString()!="system" ||
-                        string.IsNullOrWhiteSpace(messages[0].GetProperty("content").GetString()) ||
-                        string.IsNullOrWhiteSpace(userMessage.GetString()))) ||
-                    (vision && (userMessage[0].GetProperty("type").GetString()!="text" ||
-                        userMessage[1].GetProperty("image_url").GetProperty("url").GetString()!="data:image/png;base64,AQID")))
-                {
-                    await Write(ctx,400,"{}","application/json");
-                    continue;
-                }
-                var n = Interlocked.Increment(ref _chatCalls);
-                if (userMessage.ValueKind == System.Text.Json.JsonValueKind.String) _lastPrompt = userMessage.GetString() ?? "";
-                var (status, body, sse) = _chat(n);
-                if (input.RootElement.GetProperty("stream").GetBoolean()!=sse)
-                {
-                    await Write(ctx,400,"{}","application/json");
-                    continue;
-                }
-                if (sse)
-                {
-                    ctx.Response.StatusCode = status;
-                    ctx.Response.ContentType = "text/event-stream";
-                    var bytes = Encoding.UTF8.GetBytes(body);
-                    await ctx.Response.OutputStream.WriteAsync(bytes);
-                    ctx.Response.Close();
-                    continue;
-                }
-
-                await Write(ctx, status, body, "application/json");
-            }
-            catch (System.Text.Json.JsonException)
+            if (ctx.Request.Method!="POST" || target!="/v1/chat/completions" ||
+                ctx.Request.ContentType?.StartsWith("application/json")!=true)
             {
                 await Write(ctx,400,"{}","application/json");
+                return;
             }
-            catch
+            using var input = await System.Text.Json.JsonDocument.ParseAsync(ctx.Request.Body);
+            var messages=input.RootElement.GetProperty("messages");
+            var userMessage = messages.EnumerateArray().Last().GetProperty("content");
+            var vision=userMessage.ValueKind==System.Text.Json.JsonValueKind.Array;
+            if (input.RootElement.GetProperty("model").GetString()!="llama3" ||
+                messages.GetArrayLength()!=(vision?1:2) ||
+                messages.EnumerateArray().Last().GetProperty("role").GetString()!="user" ||
+                (!vision && (messages[0].GetProperty("role").GetString()!="system" ||
+                    string.IsNullOrWhiteSpace(messages[0].GetProperty("content").GetString()) ||
+                    string.IsNullOrWhiteSpace(userMessage.GetString()))) ||
+                (vision && (userMessage[0].GetProperty("type").GetString()!="text" ||
+                    userMessage[1].GetProperty("image_url").GetProperty("url").GetString()!="data:image/png;base64,AQID")))
             {
-                try { ctx.Response.Abort(); } catch { /* closed */ }
+                await Write(ctx,400,"{}","application/json");
+                return;
             }
+            var n = Interlocked.Increment(ref _chatCalls);
+            if (userMessage.ValueKind == System.Text.Json.JsonValueKind.String) _lastPrompt = userMessage.GetString() ?? "";
+            var (status, body, sse) = _chat(n);
+            if (input.RootElement.GetProperty("stream").GetBoolean()!=sse)
+            {
+                await Write(ctx,400,"{}","application/json");
+                return;
+            }
+            if (sse)
+            {
+                ctx.Response.StatusCode = status;
+                ctx.Response.ContentType = "text/event-stream";
+                await ctx.Response.WriteAsync(body);
+                return;
+            }
+
+            await Write(ctx, status, body, "application/json");
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            await Write(ctx,400,"{}","application/json");
+        }
+        catch
+        {
+            ctx.Abort();
+            throw;
         }
     }
 
-    private static async Task Write(HttpListenerContext ctx, int status, string body, string contentType)
+    private static async Task Write(HttpContext ctx, int status, string body, string contentType)
     {
         var payload = Encoding.UTF8.GetBytes(body);
         ctx.Response.StatusCode = status;
         ctx.Response.ContentType = contentType;
-        ctx.Response.ContentLength64 = payload.Length;
-        await ctx.Response.OutputStream.WriteAsync(payload);
-        ctx.Response.Close();
+        ctx.Response.ContentLength = payload.Length;
+        await ctx.Response.Body.WriteAsync(payload);
     }
 
     private static string ChatJson(string content) =>
@@ -179,7 +165,7 @@ public class OllamaBackendTests : IDisposable
     [Fact]
     public async Task UnreachableServiceDoesNotPassHealthCheck()
     {
-        _listener.Stop();
+        await _server.StopAsync();
         var health=await Make().ProbeAsync(default);
         Assert.False(health.Ok);
         Assert.Contains("无法连接",health.Detail);
@@ -417,10 +403,5 @@ public class OllamaBackendTests : IDisposable
         var ex = await Assert.ThrowsAsync<GatewayBackendException>(
             () => Make().TranslateAsync(new[] { "x" }, new TranslateContext("en", "zh"), CancellationToken.None));
         Assert.Equal(RpcCodes.Server, ex.RpcCode);
-    }
-
-    public void Dispose()
-    {
-        try { _listener.Stop(); _listener.Close(); } catch { /* ignore */ }
     }
 }

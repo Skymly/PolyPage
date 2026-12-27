@@ -1,6 +1,7 @@
 using System.Diagnostics;
-using System.Net;
 using System.Text;
+using System.Threading.Channels;
+using Microsoft.AspNetCore.Http;
 using PolyPage.Gateway.Backends;
 
 namespace PolyPage.Gateway.Tests;
@@ -10,24 +11,39 @@ namespace PolyPage.Gateway.Tests;
 public sealed class GatewayTimingCollection { }
 
 [Collection("gateway-timing")]
-public sealed class HttpTransportTests : IDisposable
+public sealed class HttpTransportTests : IAsyncLifetime
 {
-    private readonly HttpListener _listener = new();
-    private readonly string _url;
+    private LoopbackHttp _server = null!;
+    private string _url => _server.Origin;
     private readonly CancellationTokenSource _stop = new(TimeSpan.FromSeconds(10));
+    private readonly CancellationTokenSource _shutdown = new();
     private static readonly TranslateContext Context = new("en", "zh");
+    private readonly Channel<PendingResponse> _requests = Channel.CreateUnbounded<PendingResponse>();
 
-    public HttpTransportTests()
+    // Hold the HTTP handler open while the test controls each write and disconnect.
+    private sealed class PendingResponse(HttpContext context) : IDisposable
     {
-        _url = LoopbackHttp.Start(_listener);
+        public HttpResponse Response => context.Response;
+        private readonly TaskCompletionSource _finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task Finished => _finished.Task;
+        public void Abort() => context.Abort();
+        public void Complete() => _finished.TrySetResult();
+        public void Dispose() => Complete();
     }
 
-    private async Task<HttpListenerResponse> Accept()
+    public async Task InitializeAsync()
     {
-        var context = await _listener.GetContextAsync().WaitAsync(_stop.Token);
-        await context.Request.InputStream.CopyToAsync(Stream.Null, _stop.Token);
-        return context.Response;
+        _server = await LoopbackHttp.StartAsync(async context =>
+        {
+            await context.Request.Body.CopyToAsync(Stream.Null, _stop.Token);
+            var pending = new PendingResponse(context);
+            await _requests.Writer.WriteAsync(pending, _stop.Token);
+            // Cancelling the client must not race a server-side disconnect.
+            await pending.Finished.WaitAsync(_shutdown.Token);
+        });
     }
+
+    private ValueTask<PendingResponse> Accept() => _requests.Reader.ReadAsync(_stop.Token);
 
     private static async Task Drain(OllamaBackend backend, CancellationToken ct)
     {
@@ -40,14 +56,15 @@ public sealed class HttpTransportTests : IDisposable
         var backend = new OllamaBackend(new() { BaseUrl = _url, Model = "fixture" });
         await using var stream = backend.StreamAsync("hello", Context, _stop.Token)!.GetAsyncEnumerator();
         var first = stream.MoveNextAsync().AsTask();
-        using var response = await Accept();
+        using var reply = await Accept();
+        var response = reply.Response;
         var bytes = Encoding.UTF8.GetBytes("data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n");
-        response.ContentLength64 = bytes.Length + 100;
-        await response.OutputStream.WriteAsync(bytes, _stop.Token);
-        await response.OutputStream.FlushAsync(_stop.Token);
+        response.ContentLength = bytes.Length + 100;
+        await response.Body.WriteAsync(bytes, _stop.Token);
+        await response.Body.FlushAsync(_stop.Token);
         Assert.True(await first);
         Assert.Equal("part", stream.Current);
-        response.Abort();
+        reply.Abort();
         var error = await Assert.ThrowsAsync<GatewayBackendException>(() => stream.MoveNextAsync().AsTask());
         Assert.Equal(RpcCodes.Network, error.RpcCode);
     }
@@ -71,15 +88,15 @@ public sealed class HttpTransportTests : IDisposable
         if (stage != "discovery")
         {
             await Task.Delay(discoveryDelayMs);
-            tags.Close(Encoding.UTF8.GetBytes("""{"models":[{"name":"fixture"}]}"""),false);
+            await tags.Response.WriteAsync("""{"models":[{"name":"fixture"}]}""");
+            tags.Complete();
             using var chat = await Accept();
             if (stage != "headers")
             {
-                chat.SendChunked = true;
-                await chat.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(stage == "tail"
+                await chat.Response.Body.WriteAsync(Encoding.UTF8.GetBytes(stage == "tail"
                     ? "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\n"
                     : "data: {"));
-                await chat.OutputStream.FlushAsync();
+                await chat.Response.Body.FlushAsync();
             }
             if (stage == "cancel")
             {
@@ -123,9 +140,9 @@ public sealed class HttpTransportTests : IDisposable
                 "stream" => Drain(ollama, token),
                 _ => ollama.TranslateAsync(["hello"], Context, token),
             };
-            using var response = await Accept();
-            if (knownLength) response.ContentLength64 = size > max ? size + max : size;
-            else response.SendChunked = true;
+            using var reply = await Accept();
+            var response = reply.Response;
+            if (knownLength) response.ContentLength = size > max ? size + max : size;
             // Never finish an oversized reply. A buffering client waits forever here.
             var bytes = Encoding.ASCII.GetBytes(sample.PadLeft(size));
             if (backend == "stream" && size > sample.Length)
@@ -136,25 +153,27 @@ public sealed class HttpTransportTests : IDisposable
             }
             try
             {
-                await response.OutputStream.WriteAsync(bytes,token);
-                if (size <= max) response.Close();
+                await response.Body.WriteAsync(bytes,token);
+                if (size <= max) reply.Complete();
             }
-            catch (HttpListenerException) when (size > max) { /* early close on Content-Length */ }
+            catch (IOException) when (knownLength && size > max) { /* early close on Content-Length */ }
             if (size <= max) await work.WaitAsync(TimeSpan.FromSeconds(3));
             else
             {
                 var error = await Assert.ThrowsAsync<GatewayBackendException>(() => work.WaitAsync(TimeSpan.FromSeconds(2)));
                 Assert.Equal(-32006, error.RpcCode);
                 Assert.Contains("8388608", error.Message);
-                response.Abort();
+                reply.Abort();
             }
         }
     }
 
-    public void Dispose()
+    public async Task DisposeAsync()
     {
         _stop.Cancel();
-        _listener.Close();
+        _shutdown.Cancel();
+        await _server.DisposeAsync();
+        _shutdown.Dispose();
         _stop.Dispose();
     }
 }

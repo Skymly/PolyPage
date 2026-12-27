@@ -1,5 +1,5 @@
-import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { inflateSync } from 'node:zlib';
@@ -10,10 +10,10 @@ const root = mkdtempSync(path.join(tmpdir(), 'pp-isolated-build-'));
 const local = name => path.join(root, name);
 const read = name => readFileSync(local(name));
 const manifest = JSON.parse(readFileSync('public/manifest.json', 'utf8'));
-function build(corrupt) {
+function build(corrupt, cwd = root) {
   const args = corrupt ? ['--import', new URL('./fixtures/corrupt-dist.mjs', import.meta.url).href] : [];
   const run = spawnSync(process.execPath, [...args, 'scripts/build.mjs'], {
-    cwd: root, encoding: 'utf8', timeout: 30000, env: { ...process.env, TEST_DEST: corrupt ?? '' },
+    cwd, encoding: 'utf8', timeout: 30000, env: { ...process.env, TEST_DEST: corrupt ?? '' },
   });
   if (run.error) throw run.error;
   return run;
@@ -32,6 +32,27 @@ afterAll(() => {
   if (existsSync(local('node_modules'))) unlinkSync(local('node_modules'));
   rmSync(root, { recursive: true, force: true, maxRetries: 4 });
 });
+
+it('keeps HTML assets package-relative when launched via a Windows 8.3 path', () => {
+  // Ask Windows for real short names, even when TEMP uses the long path.
+  // On volumes without 8.3 aliases, %~fsI retains the long names.
+  const cwd = process.platform === 'win32'
+    ? execFileSync('cmd.exe', ['/d', '/u', '/c', 'for %I in (.) do @echo %~fsI'], {
+      cwd: root, encoding: 'utf16le', windowsHide: true, timeout: 10000,
+    }).trim()
+    : root;
+  expect(realpathSync.native(cwd)).toBe(realpathSync.native(root));
+  const run = build(undefined, cwd);
+  expect(run.status, run.stderr).toBe(0);
+  for (const dir of ['dist', 'dist-firefox']) {
+    for (const entry of ['popup/popup.html', 'options/options.html', 'offscreen/offscreen.html', 'viewer/pdf-viewer.html']) {
+      const html = read(`${dir}/${entry}`).toString();
+      const script = html.match(/src="\.\/(assets\/[^"/]+\.js)"/)?.[1];
+      expect(script, `${dir}/${entry}`).toBeTruthy();
+      expect(read(path.join(dir, path.dirname(entry), script)).length).toBeGreaterThan(0);
+    }
+  }
+}, 60000);
 
 it.each(requiredNotices)('fails the actual build on missing %s', file => {
   const src = local(`vendor/${file}`);

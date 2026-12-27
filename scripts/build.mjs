@@ -10,16 +10,17 @@
  * The three builds are separate because MV3 content scripts cannot be ES
  * modules and cannot load shared chunks, while the service worker is a module.
  */
-import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { verifyVendor } from './vendor-integrity.mjs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { GECKO_ID, prepareFirefoxDist } from './manifest-firefox.mjs';
 import { stagePackages } from './package-output.mjs';
 import { generateIcons } from './generate-icons.mjs';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// Match Vite's resolved HTML entries even when Windows supplies an 8.3
+// alias for a parent directory (for example, RUNNER~1 in TEMP).
+const root = await realpath(new URL('../', import.meta.url));
 
 const shared = {
   target: 'chrome116',

@@ -6,6 +6,11 @@ using PolyPage.Gateway.Backends;
 
 namespace PolyPage.Gateway.Tests;
 
+// Keep real timers and process startup out of contention with the other gateway fixtures.
+[CollectionDefinition("gateway-timing", DisableParallelization = true)]
+public sealed class GatewayTimingCollection { }
+
+[Collection("gateway-timing")]
 public sealed class HttpTransportTests : IDisposable
 {
     private readonly HttpListener _listener = new();
@@ -61,13 +66,17 @@ public sealed class HttpTransportTests : IDisposable
     [InlineData("cancel")]
     public async Task OneDeadlineIncludingDiscoveryAndStreamingTail(string stage)
     {
-        var backend = new OllamaBackend(new() { BaseUrl = _url, TimeoutMs = 600 });
+        // Spend half the budget on discovery. A fresh timeout for chat would
+        // take at least 1.5 budgets, well beyond the 1.25 allowed below.
+        const int timeoutMs = 3_000;
+        const int discoveryDelayMs = timeoutMs / 2;
+        var backend = new OllamaBackend(new() { BaseUrl = _url, TimeoutMs = timeoutMs });
         var sw = Stopwatch.StartNew();
         var work = Drain(backend, _stop.Token);
         using var tags = await Accept();
         if (stage != "discovery")
         {
-            await Task.Delay(350);
+            await Task.Delay(discoveryDelayMs);
             tags.Close(Encoding.UTF8.GetBytes("""{"models":[{"name":"fixture"}]}"""),false);
             using var chat = await Accept();
             if (stage != "headers")
@@ -90,9 +99,10 @@ public sealed class HttpTransportTests : IDisposable
 
         async Task CheckDeadline()
         {
-            var error = await Assert.ThrowsAsync<GatewayBackendException>(() => work.WaitAsync(TimeSpan.FromSeconds(2)));
+            var error = await Assert.ThrowsAsync<GatewayBackendException>(
+                () => work.WaitAsync(TimeSpan.FromMilliseconds(2 * timeoutMs)));
             Assert.Equal(-32002, error.RpcCode);
-            Assert.InRange(sw.ElapsedMilliseconds, 500, 875);
+            Assert.InRange(sw.ElapsedMilliseconds, timeoutMs - 100, timeoutMs + discoveryDelayMs / 2);
         }
     }
 

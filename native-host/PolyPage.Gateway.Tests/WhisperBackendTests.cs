@@ -5,6 +5,7 @@ using Xunit;
 namespace PolyPage.Gateway.Tests;
 
 /// <summary>M-15: Whisper CLI ArgumentList, concurrent stdio, timeout, Kill.</summary>
+[Collection("gateway-timing")]
 public class WhisperBackendTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "whisper test " + Guid.NewGuid().ToString("N"));

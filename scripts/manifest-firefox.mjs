@@ -61,6 +61,13 @@ export async function prepareFirefoxDist(distDir, candidate, onVerified) {
 
 const invokedDirectly = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (invokedDirectly) {
-  const result = await writeFirefoxDist();
-  console.log(`Firefox MV3 package ready: ${result.outDir} (gecko.id=${result.geckoId})`);
+  try {
+    const result = await writeFirefoxDist();
+    console.log(`Firefox MV3 package ready: ${result.outDir} (gecko.id=${result.geckoId})`);
+  } catch (error) {
+    // On Windows, Node 24 can hang joining a V8 compiler thread during
+    // uncaught exception shutdown. Report the failure and let Node drain.
+    console.error(error);
+    process.exitCode = 1;
+  }
 }

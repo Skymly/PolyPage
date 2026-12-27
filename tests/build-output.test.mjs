@@ -170,6 +170,28 @@ it('standalone Firefox packaging validates both copies and keeps the last good o
   expect(read('dist-firefox/manifest.json').equals(previous)).toBe(true);
 }, 120000);
 
+it('lets Node drain normally after a missing Firefox vendor notice', () => {
+  const built = build();
+  expect(built.status, built.stderr).toBe(0);
+  const notice = local('dist/vendor/worker.min.js.LICENSE.txt');
+  const observer = new URL('./fixtures/observe-package-exit.mjs', import.meta.url).href;
+  renameSync(notice, notice + '.bak');
+  try {
+    const child = spawnSync(process.execPath, ['--import', observer, 'scripts/manifest-firefox.mjs'], {
+      cwd: root, encoding: 'utf8', timeout: 30000,
+    });
+    if (child.error) throw child.error;
+    expect(child.status, child.stderr).toBe(1);
+    expect(child.stderr).toContain(path.basename(notice));
+    // Exit code 1 alone also passes on an uncaught top-level rejection.
+    expect(child.stdout).not.toContain('uncaught');
+    expect(child.stdout).toContain('beforeExit=1');
+    expect(child.stdout).not.toContain('package ready');
+  } finally {
+    renameSync(notice + '.bak', notice);
+  }
+}, 60000);
+
 it('composites generated PNG edges with straight alpha at every size', async () => {
   const { generateIcons } = await import('../scripts/generate-icons.mjs');
   await generateIcons(local('sample'));

@@ -61,7 +61,10 @@ function throwHttpFailure(res: Response, detail: string, local: boolean, label: 
 }
 
 export class OpenAICompatibleProvider implements TranslationProvider {
-  constructor(public readonly config: ProviderConfig) {}
+  constructor(
+    public readonly config: ProviderConfig,
+    private readonly streamApi: 'chat/completions' | 'responses' = 'chat/completions',
+  ) {}
 
   async translateTexts(
     texts: string[],
@@ -103,18 +106,26 @@ export class OpenAICompatibleProvider implements TranslationProvider {
         ? config.userPromptTemplate
         : 'Translate the following text from {{sourceLanguage}} to {{targetLanguage}}:\n\n{{text}}';
     const userContent = renderTemplate(template, this.templateVars(ctx, { text, texts: text }));
-    const url = apiEndpoint(config.baseUrl, 'chat/completions').href;
+    const url = apiEndpoint(config.baseUrl, this.streamApi).href;
     const headers = compatibleHeaders(config, { 'Content-Type': 'application/json' });
+    const messages = [
+      ...(config.systemPrompt.trim() !== ''
+        ? [{ role: 'system', content: this.renderSystemPrompt(ctx) }]
+        : []),
+      { role: 'user', content: this.withReferences(userContent, ctx) },
+    ];
     const body = JSON.stringify({
       model: config.model,
       stream: true,
-      ...this.generationOptions(),
-      messages: [
-        ...(config.systemPrompt.trim() !== ''
-          ? [{ role: 'system', content: this.renderSystemPrompt(ctx) }]
-          : []),
-        { role: 'user', content: this.withReferences(userContent, ctx) },
-      ],
+      ...(this.streamApi === 'responses'
+        ? {
+            input: messages,
+            store: false,
+            max_output_tokens: config.maxTokens,
+            temperature: config.temperature,
+            reasoning: config.thinkingLevel ? { effort: config.thinkingLevel } : undefined,
+          }
+        : { ...this.generationOptions(), messages }),
     });
 
     let full = '';
@@ -154,6 +165,9 @@ export class OpenAICompatibleProvider implements TranslationProvider {
     finishReason: string | undefined;
     sawDone: boolean;
   }): void {
+    if (this.streamApi === 'responses' && streamed.finishReason !== 'stop') {
+      throw new ProviderError('invalid_response', '流式响应在 response.completed 之前结束');
+    }
     if (streamed.finishReason && streamed.finishReason !== 'stop') {
       throw new ProviderError(
         'invalid_response',
@@ -223,6 +237,32 @@ export class OpenAICompatibleProvider implements TranslationProvider {
           kind,
           `流式 API 返回错误（${kind}）`,
         );
+      }
+      if (this.streamApi === 'responses') {
+        const event = json as { type?: unknown; delta?: unknown; response?: { status?: unknown } } | null;
+        switch (event?.type) {
+          case 'response.output_text.delta':
+            if (typeof event.delta !== 'string') {
+              throw new ProviderError('invalid_response', '流式响应包含无效的正文增量');
+            }
+            if (event.delta) {
+              full += event.delta;
+              onDelta(event.delta, true);
+            }
+            break;
+          case 'response.completed':
+            if (event.response?.status !== 'completed') {
+              throw new ProviderError('invalid_response', '流式响应未完整结束');
+            }
+            finishReason = 'stop';
+            return true;
+          case 'response.failed':
+          case 'response.incomplete':
+          case 'error':
+            throw new ProviderError('invalid_response', '流式 API 未能完成响应');
+        }
+        // Reasoning, summaries and final snapshots never contribute translation text.
+        return false;
       }
       const choice = (
         json as {

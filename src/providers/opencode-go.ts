@@ -12,13 +12,16 @@ registerProviderFactory('opencode-go', (config) => {
   if (!model) throw new ProviderError('config', '请选择或填写 OpenCode Go 模型');
   // Go translates between model protocols at the current inference endpoint.
   // Keep the same session for retries and batch fallback inside this instance.
+  // Muse chat can report reasoning metadata only after the answer. Responses
+  // identifies output text from the first delta, allowing safe live previews.
+  const streamApi = model === 'muse-ember-1.1' ? 'responses' : 'chat/completions';
   const chat = new OpenAICompatibleProvider({
     ...config,
     baseUrl: DEFAULT_BASE_URLS['opencode-go'],
     apiKey: config.apiKey.trim(),
     model,
     headers: { 'x-opencode-session': `ses_${crypto.randomUUID()}` },
-  });
+  }, streamApi);
   return {
     config,
     translateTexts: chat.translateTexts.bind(chat),

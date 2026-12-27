@@ -4,6 +4,7 @@ import { fetchOpenCodeGoQuota } from '../src/providers/opencode-go';
 import { listProviderModels } from '../src/providers/modelCatalog';
 import { findPreset, presetToProvider } from '../src/providers/presets';
 import { defaultProvider } from '../src/shared/constants';
+import { createThinkDeltaFilter } from '../src/shared/sanitize';
 import { normalizeProvider } from '../src/storage/settings';
 import { isProviderConfigured } from '../src/translation/context';
 
@@ -74,6 +75,87 @@ describe('OpenCode Go provider', () => {
     expect(new Headers(fetchMock.mock.calls[1][1]?.headers).get('x-opencode-session')).toBe(session);
     expect(providerSupportsStreaming(createProvider({ ...config, supportsStreaming: false }))).toBe(false);
     expect(providerSupportsAsr(provider)).toBe(false);
+  });
+
+  it('streams only Muse answer events before completion and keeps page translation on chat', async () => {
+    const stream = new TransformStream<Uint8Array, Uint8Array>();
+    const writer = stream.writable.getWriter();
+    const send = (event: unknown) => writer.write(new TextEncoder().encode('data: ' + JSON.stringify(event) + '\r\n\r\n'));
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: '网页' } }] }))
+      .mockResolvedValueOnce(new Response(stream.readable));
+    vi.stubGlobal('fetch', fetchMock);
+    const provider = createProvider({
+      ...defaultProvider(), type: 'opencode-go', model: 'opencode-go/muse-ember-1.1',
+      apiKey: 'test-key', thinkingLevel: 'high', maxTokens: 2048,
+    });
+    const signal = new AbortController().signal;
+    expect(await provider.translateTexts(['Page'], context, signal)).toEqual(['网页']);
+    const filter = createThinkDeltaFilter(false);
+    const preview: string[] = [];
+    const result = provider.translateStream!('Hello', context, (delta, separated) => {
+      const text = filter(delta, separated);
+      if (text) preview.push(text);
+    }, signal);
+    await send({ type: 'response.reasoning_summary_text.delta', delta: 'private summary' });
+    await send({ type: 'response.output_item.done', item: { type: 'reasoning', encrypted_content: 'opaque' } });
+    await send({ type: 'response.output_text.delta', delta: '你' });
+    await vi.waitFor(() => expect(preview).toEqual(['你']));
+    await send({ type: 'response.output_text.delta', delta: '好' });
+    await send({ type: 'response.output_text.done', text: '你好' });
+    await send({ type: 'response.completed', response: { status: 'completed' } });
+    await writer.close();
+    expect(await result).toBe('你好');
+    expect(preview).toEqual(['你', '好']);
+    const [[pageUrl, page], [streamUrl, request]] = fetchMock.mock.calls;
+    expect(String(pageUrl)).toMatch(/\/chat\/completions$/);
+    expect(String(streamUrl)).toBe('https://opencode.ai/inference/go/openai/v1/responses');
+    const body = JSON.parse(String(request?.body));
+    expect(body).toMatchObject({
+      model: 'muse-ember-1.1', store: false, stream: true, reasoning: { effort: 'high' }, max_output_tokens: 2048,
+    });
+    expect(body.input.at(-1).content).toContain('Hello');
+    expect(body).not.toHaveProperty('messages');
+    expect(new Headers(request?.headers).get('x-opencode-session'))
+      .toBe(new Headers(page?.headers).get('x-opencode-session'));
+  });
+
+  const partial = { type: 'response.output_text.delta', delta: 'partial' };
+  const completed = { type: 'response.completed', response: { status: 'completed' } };
+  it.each([
+    ['early EOF', [partial]],
+    ['chat sentinel', [partial, '[DONE]']],
+    ['failed', [partial, { type: 'response.failed' }]],
+    ['incomplete', [partial, { type: 'response.incomplete' }]],
+    ['wrong status', [partial, { type: 'response.completed', response: { status: 'incomplete' } }]],
+    ['error', [partial, { type: 'error', message: 'private' }]],
+    ['malformed delta', [partial, { type: 'response.output_text.delta', delta: 42 }, completed]],
+    ['reasoning only', [{ type: 'response.reasoning_text.delta', delta: 'private' }, completed]],
+  ] as const)('rejects an invalid Muse response (%s)', async (_, parts) => {
+    const events = parts.map(part =>
+      'data: ' + (typeof part === 'string' ? part : JSON.stringify(part)) + '\n\n',
+    ).join('');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(events)));
+    const provider = createProvider({
+      ...defaultProvider(), type: 'opencode-go', model: 'muse-ember-1.1', apiKey: 'test-key',
+    });
+    await expect(provider.translateStream!('Hello', context, vi.fn(), new AbortController().signal))
+      .rejects.toMatchObject({ kind: 'invalid_response' });
+  });
+
+  it('keeps DeepSeek Flash on chat and excludes separate reasoning from deltas', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(
+      'data: {"choices":[{"delta":{"reasoning_content":"private"}}]}\n\n' +
+      'data: {"choices":[{"delta":{"content":"你好"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    ));
+    vi.stubGlobal('fetch', fetchMock);
+    const provider = createProvider({
+      ...defaultProvider(), type: 'opencode-go', model: 'deepseek-v4.1-flash', apiKey: 'test-key',
+    });
+    const delta = vi.fn();
+    expect(await provider.translateStream!('Hello', context, delta, new AbortController().signal)).toBe('你好');
+    expect(delta.mock.calls).toEqual([['你好', true]]);
+    expect(String(fetchMock.mock.calls[0][0])).toMatch(/\/chat\/completions$/);
   });
 
   it('loads the live catalog shape without credentials and keeps text models with native protocols', async () => {

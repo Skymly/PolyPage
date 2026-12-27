@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net.Sockets;
 using Microsoft.AspNetCore.Http;
 
 namespace PolyPage.Gateway.Tests;
@@ -6,6 +7,23 @@ namespace PolyPage.Gateway.Tests;
 public sealed class LoopbackHttpTests
 {
     private const int Rounds = 32;
+
+    [Fact]
+    public async Task FailedBindClosesTheSocketBeforeReturningAndLeavesTheOwnerServing()
+    {
+        // Reproduce a failed bind on our own port without draining the host's port pool.
+        await using var owner = await LoopbackHttp.StartAsync(ctx => ctx.Response.WriteAsync("owner"));
+        using var contender = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        var handle = contender.SafeHandle;
+        var error = await Assert.ThrowsAsync<IOException>(() => LoopbackHttp.StartOnPortAsync(
+            _ => Task.CompletedTask, new Uri(owner.Origin).Port, () => contender));
+
+        var socketError = Assert.IsType<SocketException>(error.GetBaseException());
+        Assert.Equal(SocketError.AddressAlreadyInUse, socketError.SocketErrorCode);
+        Assert.True(handle.IsClosed);
+        using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false });
+        Assert.Equal("owner", await client.GetStringAsync(owner.Origin));
+    }
 
     [Fact]
     public async Task IndependentProcessesKeepDistinctLiveListeners()
@@ -72,9 +90,18 @@ public sealed class LoopbackHttpTests
         for (int round = 0; round < Rounds; round++)
         {
             var body = $"{Environment.ProcessId}/{round}";
-            await using var server = await LoopbackHttp.StartAsync(ctx => ctx.Response.WriteAsync(body));
-            Console.WriteLine(server.Origin);
-            if (await Console.In.ReadLineAsync() != "next") return 1;
+            try
+            {
+                await using var server = await LoopbackHttp.StartAsync(ctx => ctx.Response.WriteAsync(body));
+                Console.WriteLine(server.Origin);
+                if (await Console.In.ReadLineAsync() != "next") return 1;
+            }
+            catch (Exception error) when (error.GetBaseException() is SocketException socket)
+            {
+                // Report the failed round to the parent without crashing the worker.
+                Console.Error.WriteLine($"Loopback worker {body} failed ({socket.SocketErrorCode}): {error}");
+                return 1;
+            }
         }
         return 0;
     }

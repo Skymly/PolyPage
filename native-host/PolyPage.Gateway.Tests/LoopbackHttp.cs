@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -16,14 +17,28 @@ internal sealed class LoopbackHttp : IAsyncDisposable
         Origin = app.Urls.Single();
     }
 
-    public static async Task<LoopbackHttp> StartAsync(RequestDelegate handler)
+    public static Task<LoopbackHttp> StartAsync(RequestDelegate handler) =>
+        StartOnPortAsync(handler, 0, () => new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp));
+
+    internal static async Task<LoopbackHttp> StartOnPortAsync(
+        RequestDelegate handler, int port, Func<Socket> createSocket)
     {
         var builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
         // The serving socket must own its ephemeral port continuously. A probe
         // followed by a second bind races other processes, even under a lock.
-        builder.WebHost.UseKestrel(options => options.Listen(IPAddress.Loopback, 0));
-        // Each fixture serves one test. Avoid allocating a set of queues per CPU per fixture.
-        builder.WebHost.UseSockets(options => options.IOQueueCount = 1);
+        builder.WebHost.UseKestrel(options => options.Listen(IPAddress.Loopback, port));
+        Socket? listener = null;
+        builder.WebHost.UseSockets(options =>
+        {
+            // Each fixture serves one test. Avoid allocating a set of queues per CPU per fixture.
+            options.IOQueueCount = 1;
+            options.CreateBoundListenSocket = endpoint =>
+            {
+                listener = createSocket();
+                listener.Bind(endpoint);
+                return listener;
+            };
+        });
         var app = builder.Build();
         try
         {
@@ -33,6 +48,9 @@ internal sealed class LoopbackHttp : IAsyncDisposable
         }
         catch
         {
+            // Kestrel only takes ownership after bind and listen succeed. A failed
+            // ephemeral bind must not leave the socket open until finalization.
+            listener?.Dispose();
             await app.DisposeAsync();
             throw;
         }

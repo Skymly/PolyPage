@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        browser: [edge, firefox]
+        browser: [edge, chrome, firefox]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,7 +28,7 @@ jobs:
       - run: npm ci
       - run: npm run build
       - name: Ensure FFmpeg is available
-        if: matrix.browser == 'edge'
+        if: matrix.browser == 'edge' || matrix.browser == 'chrome'
         run: |
           if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
             choco install ffmpeg --yes --no-progress
@@ -38,6 +38,9 @@ jobs:
       - name: Edge smoke test
         if: matrix.browser == 'edge'
         run: npm run smoke
+      - name: Google Chrome smoke test
+        if: matrix.browser == 'chrome'
+        run: npm run smoke -- --chrome
       - name: Firefox native gateway check
         if: matrix.browser == 'firefox'
         run: node scripts/firefox-gateway-ci.mjs

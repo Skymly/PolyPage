@@ -58,7 +58,7 @@ Bring your own **LLM / translation API / local model** to translate web pages, P
 ├── scripts/
 │   ├── build.mjs               # Chrome/Edge dist/ + Firefox dist-firefox/
 │   ├── manifest-firefox.mjs    # gecko.id + background.scripts event page
-│   ├── smoke-test.mjs          # Headless Edge E2E smoke test (see `npm run smoke` output)
+│   ├── smoke-test.mjs          # Headless Edge/Chrome E2E smoke test (see `npm run smoke` output)
 │   ├── gateway-contract-test.mjs
 │   ├── gateway-ollama-check.mjs
 │   └── load-edge-ollama.mjs    # Headed Edge + local Ollama manual integration script
@@ -78,6 +78,8 @@ npm run test         # vitest (see `npm run test` output)
 npm run test:gateway # gateway xUnit
 npm run smoke        # Headless Edge E2E smoke test (requires build; includes gateway install/uninstall)
 npm run smoke -- --isolated  # temporary Edge profile without native host registration
+npm run smoke -- --chrome  # Full Google Chrome smoke test on a disposable Windows runner
+npm run smoke -- --chrome --isolated  # Temporary Chrome profile without native host registration
 npm run verify       # typecheck + test + build + gateway xUnit
 npm run test:contract # Gateway stdio contract against the current commit
 npm run verify:all   # verify + stdio contract + Edge smoke (excludes Firefox)
@@ -87,7 +89,7 @@ dotnet build native-host/PolyPage.slnx
 dotnet test  native-host/PolyPage.slnx                     # see command output
 ```
 
-Run full `smoke` and `verify:all` only on disposable Windows hosts where test gateway registration is authorized. Both smoke modes need Edge and FFmpeg with libvpx and libopus. Set `EDGE_PATH` and `FFMPEG_PATH` to override the defaults.
+Run full `smoke` and `verify:all` only on disposable Windows hosts where test gateway registration is authorized. Both smoke modes require Edge or Google Chrome and FFmpeg with libvpx and libopus. Set `EDGE_PATH`, `CHROME_PATH` or `FFMPEG_PATH` to override the executable paths.
 
 - `npm run firefox:gateway -- --missing --offline-pdf --offline-ocr --storage-probe` checks offline assets, storage access and fallback. Expect exit 3 and `fallbackVerified=true`.
 - `npm run firefox:gateway -- --fixture-host` simulates the registry lookup inside a temporary Firefox process on Windows. Firefox starts the published gateway and sends a loopback request. Expect exit 0 and `fixtureVerified=true`.
@@ -151,7 +153,7 @@ Compared with the 4.2.0 manifest at `d05f66f`, both packages add `alarms` for sc
 
 - See [reading workflow checks](docs/validation/reading-workflows.md) for glossary, draft, PDF, subtitle and image scenarios.
 - Regular CI runs `npm ci`, `npm run verify`, and `npm run test:contract` on Windows.
-- Before release, manually trigger [Browser validation](.github/workflows/browser-validation.yml) in GitHub Actions. Confirm both jobs run against the exact release candidate commit: Edge executes the full E2E smoke test, while Firefox temporarily loads the extension and completes a local stub translation through the gateway built from the same commit. Both jobs run on clean hosted runners without real providers, keys, or Whisper weights.
+- Before release, manually trigger [Browser validation](.github/workflows/browser-validation.yml) in GitHub Actions. Check all three jobs against the same release commit. Edge and Google Chrome each run the full smoke test, including native gateway installation, translation, failover and cleanup. Firefox temporarily loads the extension and verifies a translation through the native gateway. Each job uses its own hosted Windows runner and local test services. No provider keys or Whisper weights are required.
 - Running `npm run smoke` locally temporarily registers and unregisters the test gateway; full Windows browser validation should prefer the hosted runners above.
 - See [4.2 sign-off notes](docs/VALIDATION-4.2.md) for historical release validation and known gaps.
 

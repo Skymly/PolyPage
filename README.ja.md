@@ -58,7 +58,7 @@ Chrome・Edge・Firefox 向けの Manifest V3 バイリンガル翻訳ブラウ�
 ├── scripts/
 │   ├── build.mjs               # Chrome/Edge dist/ + Firefox dist-firefox/
 │   ├── manifest-firefox.mjs    # gecko.id + background.scripts イベントページ
-│   ├── smoke-test.mjs          # ヘッドレス Edge E2E スモーク（`npm run smoke` の出力を参照）
+│   ├── smoke-test.mjs          # ヘッドレス Edge/Chrome E2E スモーク（`npm run smoke` の出力を参照）
 │   ├── gateway-contract-test.mjs
 │   ├── gateway-ollama-check.mjs
 │   └── load-edge-ollama.mjs    # headed Edge + ローカル Ollama 手動結合テスト
@@ -78,6 +78,8 @@ npm run test         # vitest（コマンド出力を参照）
 npm run test:gateway # ゲートウェイ xUnit
 npm run smoke        # ヘッドレス Edge E2E スモーク（要ビルド；ゲートウェイの登録・解除を含む）
 npm run smoke -- --isolated  # 一時 Edge プロファイルを使用、ホスト登録なし
+npm run smoke -- --chrome  # 使い捨ての Windows 環境で Google Chrome の完全版を実行
+npm run smoke -- --chrome --isolated  # 一時 Chrome プロファイルを使用、ホスト登録なし
 npm run verify       # typecheck + test + build + ゲートウェイ xUnit
 npm run test:contract # 現コミットのゲートウェイ stdio 契約テスト
 npm run verify:all   # verify + stdio 契約 + Edge smoke（Firefox は除く）
@@ -87,7 +89,7 @@ dotnet build native-host/PolyPage.slnx
 dotnet test  native-host/PolyPage.slnx                     # コマンド出力を参照
 ```
 
-完全版の `smoke` と `verify:all` は、テスト用ホストの登録が許可された使い捨ての Windows 環境でのみ実行してください。どちらのスモークテストにも Edge と libvpx・libopus 対応の FFmpeg が必要です。`EDGE_PATH` と `FFMPEG_PATH` でパスを指定できます。
+完全版の `smoke` と `verify:all` は、テスト用ホストの登録が許可された使い捨ての Windows 環境でのみ実行してください。どちらのテストにも Edge または Google Chrome と、libvpx・libopus 対応の FFmpeg が必要です。`EDGE_PATH`、`CHROME_PATH`、`FFMPEG_PATH` でパスを指定できます。
 
 - `npm run firefox:gateway -- --missing --offline-pdf --offline-ocr --storage-probe` でオフラインのリソース、ストレージへのアクセス、フォールバックを確認します。期待値は終了コード 3、`fallbackVerified=true` です。
 - `npm run firefox:gateway -- --fixture-host` では Windows 上の一時 Firefox プロセス内でレジストリ参照を模擬します。Firefox が発行済みのゲートウェイを起動し、ループバック先へリクエストを送ります。期待値は終了コード 0、`fixtureVerified=true` です。
@@ -151,7 +153,7 @@ OpenCode Go と OpenAI 互換サービスではモデルに応じた推論レベ
 
 - 用語、下書き、PDF、字幕、画像の操作については[翻訳手順の検証記録](docs/validation/reading-workflows.md)をご覧ください。
 - 通常 CI は Windows 上で `npm ci`、`npm run verify`、`npm run test:contract` を実行します。
-- リリース前に GitHub Actions 上で [Browser validation](.github/workflows/browser-validation.yml) を手動実行します。両ジョブがリリース対象コミットで動作することを確認してください：Edge は完全なスモークテストを実行し、Firefox は拡張機能を一時読み込みして同一コミットからビルドされたゲートウェイ経由でローカルスタブ翻訳を完了します。両ジョブとも独立したホストランナー上で動作し、実 Provider、キー、Whisper 重みは不要です。
+- リリース前に GitHub Actions 上で [Browser validation](.github/workflows/browser-validation.yml) を手動実行し、3 ジョブが同じリリース対象コミットを使うことを確認します。Edge と Google Chrome はそれぞれネイティブゲートウェイの登録、翻訳、フェイルオーバー、削除を含む完全なスモークテストを実行します。Firefox は拡張機能を一時読み込みし、ネイティブゲートウェイ経由の翻訳を検証します。各ジョブは独立した Windows ランナーとローカルのテストサービスを使い、プロバイダーのキーや Whisper の重みは不要です。
 - ローカルで `npm run smoke` を実行するとテストゲートウェイが一時的に登録・解除されます；完全な Windows ブラウザ検証は上記のホストランナーを優先します。
 - 過去のリリース検証と既知のギャップは [4.2 クローズ記録](docs/VALIDATION-4.2.md) を参照してください。
 

@@ -1,8 +1,38 @@
 import { afterAll, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { assertHeldPage, assertResumeDelivery, pageTaskSnapshot, activeSmokeHost, asrPath, autoTranslationComplete, cueComplete, fixtureReady, hoverComplete, hoverSentence, recoveredPdf,
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { assertGoogleChrome, assertHeldPage, assertResumeDelivery, pageTaskSnapshot, activeSmokeHost, asrPath,
+  autoTranslationComplete, findChromeExecutable, cueComplete, fixtureReady, hoverComplete, hoverSentence, recoveredPdf,
   replyToAsr, smokeHosts, syntheticVideo, tmComplete, tmHit, tmSentence } from '../scripts/smoke-checks.mjs';
 import { normalizeSettings } from '../src/storage/settings';
+
+it('selects Chrome independently of EDGE_PATH and fails on a missing explicit override', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'pp-chrome-path-'));
+  try {
+    const env = { ProgramFiles: dir, EDGE_PATH: process.execPath };
+    expect(findChromeExecutable(env)).toBeUndefined();
+    const file = path.join(dir, 'Google', 'Chrome', 'Application', 'chrome.exe');
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, '');
+    expect(findChromeExecutable(env)).toBe(file);
+    expect(findChromeExecutable({ LOCALAPPDATA: dir })).toBe(file);
+    expect(findChromeExecutable({ ...env, CHROME_PATH: process.execPath })).toBe(process.execPath);
+    expect(findChromeExecutable({ ...env, CHROME_PATH: file + '.missing' })).toBeUndefined();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('requires a running Google Chrome and rejects Edge or unbranded Chromium', () => {
+  const chrome = ['Chromium', 'Google Chrome', 'Not/A)Brand'];
+  assertGoogleChrome('Chrome/159.0.8154.113', chrome);
+  expect(() => assertGoogleChrome('Edg/159.0', chrome)).toThrow();
+  expect(() => assertGoogleChrome('Chrome/159.0', ['Chromium', 'Microsoft Edge'])).toThrow();
+  expect(() => assertGoogleChrome('Chrome/159.0', ['Chromium'])).toThrow();
+  expect(() => assertGoogleChrome('Chrome/159.0', [])).toThrow();
+});
 
 it('targets only the two random test hosts after the actual settings normalization', () => {
   const { installed, missing } = smokeHosts();

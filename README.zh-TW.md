@@ -58,7 +58,7 @@
 ├── scripts/
 │   ├── build.mjs               # Chrome/Edge dist/ + Firefox dist-firefox/
 │   ├── manifest-firefox.mjs    # gecko.id + background.scripts 事件頁
-│   ├── smoke-test.mjs          # 無頭 Edge 端對端冒煙（見 `npm run smoke` 輸出）
+│   ├── smoke-test.mjs          # 無頭 Edge/Chrome 端對端冒煙（見 `npm run smoke` 輸出）
 │   ├── gateway-contract-test.mjs
 │   ├── gateway-ollama-check.mjs
 │   └── load-edge-ollama.mjs    # headed Edge + 本機 Ollama 手動聯調
@@ -78,6 +78,8 @@ npm run test         # vitest（見指令輸出）
 npm run test:gateway # 閘道 xUnit
 npm run smoke        # 無頭 Edge 端對端冒煙（需已建置；含閘道安裝/解除安裝）
 npm run smoke -- --isolated  # 使用獨立的 Edge 設定檔，略過註冊閘道
+npm run smoke -- --chrome  # 完整 Google Chrome 冒煙，僅在拋棄式 Windows 環境執行
+npm run smoke -- --chrome --isolated  # 使用獨立的 Chrome 設定檔，略過註冊閘道
 npm run verify       # typecheck + test + build + 閘道 xUnit
 npm run test:contract # 目前提交的閘道 stdio 契約
 npm run verify:all   # verify + stdio 契約 + Edge smoke（不含 Firefox）
@@ -87,7 +89,7 @@ dotnet build native-host/PolyPage.slnx
 dotnet test  native-host/PolyPage.slnx                     # 見指令輸出
 ```
 
-完整的 `smoke` 和 `verify:all` 只適合在獲准註冊測試閘道的拋棄式 Windows 環境執行。兩種冒煙測試均需 Edge 及支援 libvpx、libopus 的 FFmpeg，可用 `EDGE_PATH` 和 `FFMPEG_PATH` 指定路徑。
+完整的 `smoke` 和 `verify:all` 只適合在獲准註冊測試閘道的拋棄式 Windows 環境執行。兩種冒煙測試均需 Edge 或 Google Chrome，以及支援 libvpx、libopus 的 FFmpeg。可用 `EDGE_PATH`、`CHROME_PATH` 和 `FFMPEG_PATH` 指定路徑。
 
 - `npm run firefox:gateway -- --missing --offline-pdf --offline-ocr --storage-probe` 檢查離線資源、儲存權限及降級，預期結束碼為 3，`fallbackVerified=true`。
 - `npm run firefox:gateway -- --fixture-host` 在 Windows 臨時 Firefox 處理程序中模擬登錄查詢，由 Firefox 啟動已發佈的閘道並呼叫本機迴送端點。預期結束碼為 0，`fixtureVerified=true`。
@@ -151,7 +153,7 @@ OpenCode Go 和 OpenAI 相容服務可依模型支援的選項設定推理強度
 
 - 術語、草稿、PDF、字幕和圖片操作見[翻譯流程驗證紀錄](docs/validation/reading-workflows.md)。
 - 常規 CI 在 Windows 執行 `npm ci`、`npm run verify` 與 `npm run test:contract`。
-- 發布前於 GitHub Actions 手動執行 [Browser validation](.github/workflows/browser-validation.yml)。核對兩個工作皆執行於待發布提交：Edge 執行完整冒煙測試，Firefox 暫時載入擴充功能，並透過同一提交編譯出的閘道完成一次本機樁翻譯。兩個工作各自使用獨立託管 runner，不需要真實 Provider、金鑰或 Whisper 權重。
+- 發布前於 GitHub Actions 手動執行 [Browser validation](.github/workflows/browser-validation.yml)。核對三個工作皆使用待發布的提交。Edge 和 Google Chrome 各自執行完整冒煙測試，涵蓋原生閘道安裝、翻譯、容錯移轉與清理。Firefox 暫時載入擴充功能並驗證原生閘道翻譯。三個工作各用獨立的 Windows 託管執行器與本機測試服務，無需供應商金鑰或 Whisper 權重。
 - 本機執行 `npm run smoke` 會暫時註冊並解除安裝測試閘道；完整 Windows 瀏覽器驗證優先於上述託管 runner 上執行。
 - 歷史發布驗證與已知缺口請參閱 [4.2 收斂紀錄](docs/VALIDATION-4.2.md)。
 

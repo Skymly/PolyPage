@@ -1,13 +1,26 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 export const tmSentence = 'The translation memory should reuse this exact sentence.';
 export const hoverSentence = 'This newly inserted paragraph must be streamed when the pointer reaches it.';
 export const asrPath = '/v1/audio/transcriptions';
+
+export function findChromeExecutable(env = process.env) {
+  const candidates = env.CHROME_PATH ? [env.CHROME_PATH] :
+    [env.ProgramFiles, env['ProgramFiles(x86)'], env.LOCALAPPDATA]
+      .filter(Boolean).map(dir => path.join(dir, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+  return candidates.find(file => path.isAbsolute(file) && existsSync(file));
+}
+
+export function assertGoogleChrome(product, brands) {
+  // Chromium also reports Chrome/… over CDP. Check the running extension's brand list too.
+  assert.match(product, /^Chrome\/\d+\./, 'Expected Chrome from Browser.getVersion');
+  assert.ok(brands.includes('Google Chrome'), 'Expected Google Chrome, got ' + brands.join(', '));
+}
 
 export function smokeHosts() {
   const suffix = randomBytes(10).toString('hex');

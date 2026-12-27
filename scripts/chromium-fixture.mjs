@@ -1,4 +1,4 @@
-/** Isolated Edge fixture for UI tests. Uses the DevTools pipe for loading an
+/** Isolated Chromium browser fixture. Uses the DevTools pipe for loading an
  * unpacked extension and for trusted keyboard, IME and pointer input. */
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -6,11 +6,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { gatewayEnv, ownChild } from './test-isolation.mjs';
 
-export async function openFixtureBrowser(extensionDir = 'dist', { headless = true, manualProfile, gatewayDirectory, debugPort } = {}) {
+export async function openFixtureBrowser(extensionDir = 'dist', {
+  headless = true, manualProfile, gatewayDirectory, debugPort,
+  executablePath = process.env.EDGE_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+} = {}) {
   if (manualProfile && headless) throw new Error('Automated checks require a fresh browser profile');
   const temp = path.resolve(os.tmpdir());
   const profile = manualProfile ? path.resolve(manualProfile) : await mkdtemp(path.join(temp, 'polypage-browser-'));
-  const browser = spawn(process.env.EDGE_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', [
+  const browser = spawn(executablePath, [
     ...(headless ? ['--headless=new'] : []), '--autoplay-policy=no-user-gesture-required',
     '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows',
     '--no-first-run', '--no-default-browser-check', '--disable-sync',

@@ -62,7 +62,7 @@
 ├── scripts/
 │   ├── build.mjs               # Chrome/Edge dist/ + Firefox dist-firefox/
 │   ├── manifest-firefox.mjs    # gecko.id + background.scripts 事件页
-│   ├── smoke-test.mjs          # 无头 Edge 端到端冒烟（见 `npm run smoke` 输出）
+│   ├── smoke-test.mjs          # 无头 Edge/Chrome 端到端冒烟（见 `npm run smoke` 输出）
 │   ├── gateway-contract-test.mjs
 │   ├── gateway-ollama-check.mjs
 │   └── load-edge-ollama.mjs    # headed Edge + 本地 Ollama 手动联调
@@ -85,6 +85,8 @@ npm run test         # vitest（见命令输出）
 npm run test:gateway # .NET 网关 xUnit
 npm run smoke        # 无头 Edge 端到端冒烟（需已构建；含网关安装/卸载）
 npm run smoke -- --isolated  # 独立 Edge 配置；跳过网关安装，仍验证未安装时的备用翻译
+npm run smoke -- --chrome  # 完整 Google Chrome 冒烟，仅在可丢弃的 Windows 环境运行
+npm run smoke -- --chrome --isolated  # 使用独立 Chrome 配置，跳过网关安装
 npm run verify       # typecheck + test + build + 网关 xUnit
 npm run test:contract # 当前提交的网关 stdio 契约
 npm run verify:all   # verify + stdio 契约 + Edge smoke（不含 Firefox）
@@ -95,8 +97,8 @@ dotnet test  native-host/PolyPage.slnx                     # 见命令输出
 ```
 
 完整 `smoke` 与 `verify:all` 仅在获准安装测试主机、写入注册表的可丢弃 Windows
-环境运行。两种冒烟模式均需 Edge 及支持 libvpx 和 libopus 的 FFmpeg，可用
-`EDGE_PATH` 和 `FFMPEG_PATH` 指定路径。Firefox 另行验证：在独立配置执行
+环境运行。两种模式均需 Edge 或 Google Chrome，以及支持 libvpx 和 libopus 的 FFmpeg。可用
+`EDGE_PATH`、`CHROME_PATH` 和 `FFMPEG_PATH` 指定路径。Firefox 另行验证：在独立配置执行
 `npm run firefox:gateway -- --missing --offline-pdf --offline-ocr --storage-probe` 检查离线 PDF、OCR、存储和降级（预期退出 3，`fallbackVerified=true`）。
 Windows 下可用 `npm run firefox:gateway -- --fixture-host` 验证成功路径：临时 Firefox
 进程内模拟测试主机的注册表查询，浏览器校验清单、启动本次发布的网关并调用回环端点
@@ -181,8 +183,8 @@ OpenCode Go 和 OpenAI 兼容服务的「模型」下方可设置「思考级别
 - 网页术语、回复草稿、本地 PDF、字幕和图片的试用入口、实测及复核命令见[四条翻译流程验证记录](docs/validation/reading-workflows.md)。
 - 常规 CI 在 Windows 跑 `npm ci`、`npm run verify` 和 `npm run test:contract`。
 - 发布前在 GitHub Actions 手动运行 [Browser validation](.github/workflows/browser-validation.yml)。
-  核对两个任务都运行在待发布提交：Edge 跑完整冒烟，Firefox 临时加载扩展，并通过同一提交编译的网关完成一次本地桩翻译。
-  两个任务各用独立托管 runner，不需要真实 Provider、密钥或 Whisper 权重。
+  核对三个任务都运行在待发布提交。Edge 和 Google Chrome 分别跑完整冒烟，覆盖原生网关安装、翻译、回退和清理。
+  Firefox 临时加载扩展并验证原生网关翻译。三个任务各用独立的 Windows 托管运行器和本地测试服务，无需提供商密钥或 Whisper 权重。
 - 本机 `npm run smoke` 会临时注册和卸载测试网关；完整 Windows 浏览器验证优先放在上述托管 runner。
 - 历史发布验证与已知缺口见 [4.2 收口记录](docs/VALIDATION-4.2.md)。
 

@@ -1,9 +1,9 @@
 /**
- * End-to-end smoke test (headless Edge), 2.0 edition.
+ * End-to-end smoke test (headless Edge by default, Google Chrome with --chrome).
  *
  *  - serves fixture pages (port 8123; cross-origin port 8125) and a mock
  *    OpenAI-compatible API (8124, with SSE streaming support);
- *  - launches headless Edge with dist/ loaded as an unpacked extension;
+ *  - launches the selected browser with dist/ loaded as an unpacked extension;
  *  - drives the content script through the real runtime/tabs pipeline;
  *  - 1.0 assertions stay intact (zero regression, spec 2.0 §0 item 1);
  *  - 2.0 additions: inline mode, Shadow DOM, iframes + frame aggregation,
@@ -13,7 +13,7 @@
  * All commands go to the child browser's private DevTools pipe.
  * --isolated omits system installation, registry access and the installed-host case.
  *
- * Env overrides (M-91): EDGE_PATH, SMOKE_PORT_PAGE / SMOKE_PORT_API /
+ * Env overrides (M-91): EDGE_PATH, CHROME_PATH, SMOKE_PORT_PAGE / SMOKE_PORT_API /
  * SMOKE_PORT_XORIGIN, SMOKE_CDP_PORT, FFMPEG_PATH.
  */
 import { createServer } from 'node:http';
@@ -28,7 +28,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_GATEWAY_EXE, ensurePublishedGateway } from './ensure-gateway-publish.mjs';
 import { openFixtureBrowser } from './chromium-fixture.mjs';
-import { assertHeldPage, assertResumeDelivery, pageTaskSnapshot, activeSmokeHost, autoTranslationComplete, cueComplete, fixtureReady, hoverComplete, hoverSentence, recoveredPdf, replyToAsr,
+import { assertGoogleChrome, assertHeldPage, assertResumeDelivery, pageTaskSnapshot, activeSmokeHost,
+  autoTranslationComplete, findChromeExecutable, cueComplete, fixtureReady, hoverComplete, hoverSentence, recoveredPdf, replyToAsr,
   smokeHosts, syntheticVideo, tmComplete, tmHit, tmSentence } from './smoke-checks.mjs';
 import { hashText } from './shared-source.mjs';
 import { taskRows } from './fixtures/browser-probes.mjs';
@@ -37,7 +38,10 @@ import { hasThinkResidue } from './translation-output-check.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const distDir = path.join(root, 'dist');
 const isolated = process.argv.includes('--isolated');
-if (process.argv.slice(2).some(arg => arg !== '--isolated')) throw Error('Usage: smoke-test.mjs [--isolated]');
+const useChrome = process.argv.includes('--chrome');
+if (process.argv.slice(2).some(arg => !['--isolated', '--chrome'].includes(arg))) {
+  throw Error('Usage: smoke-test.mjs [--chrome] [--isolated]');
+}
 function envPort(name, fallback) {
   const raw = process.env[name];
   if (raw == null || raw === '') return fallback;
@@ -52,7 +56,7 @@ const PORT_PAGE = envPort('SMOKE_PORT_PAGE', 8123);
 const PORT_API = envPort('SMOKE_PORT_API', 8124);
 const PORT_XORIGIN = envPort('SMOKE_PORT_XORIGIN', 8125);
 const PORT_CDP = !isolated && process.env.SMOKE_CDP_PORT ? envPort('SMOKE_CDP_PORT', 9222) : undefined;
-const BROWSER =
+const BROWSER = useChrome ? (findChromeExecutable() ?? '') :
   process.env.EDGE_PATH ||
   'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
 const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
@@ -61,6 +65,7 @@ const { installed: HOST_NAME, missing: MISSING_HOST } = smokeHosts();
 const LOCAL_APP_DATA = process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local');
 const GATEWAY_DIR = path.join(LOCAL_APP_DATA, 'PolyPage');
 const HOST_MANIFEST = path.join(GATEWAY_DIR, `${HOST_NAME}.json`);
+const FIREFOX_MANIFEST = path.join(GATEWAY_DIR, `${HOST_NAME}.firefox.json`);
 const SMOKE_INSTALLED_EXE = path.join(GATEWAY_DIR, `${HOST_NAME}.exe`);
 
 /* ------------------------------- test fixtures ------------------------------- */
@@ -545,7 +550,10 @@ function waitForTarget(predicate, label, timeoutMs = 20000) {
 /* ----------------------------------- main ------------------------------------ */
 
 if (!existsSync(BROWSER)) {
-  throw new Error(`Edge not found at ${BROWSER}. Set EDGE_PATH to msedge.exe.`);
+  console.error(useChrome
+    ? 'Google Chrome not found. Set CHROME_PATH to the absolute path of chrome.exe.'
+    : `Edge not found at ${BROWSER}. Set EDGE_PATH to msedge.exe.`);
+  process.exit(1);
 }
 
 let ownsInstallation = false;
@@ -857,33 +865,42 @@ async function saveAndProbe(payload, hostName, worker) {
 
 try {
   const builtManifest = JSON.parse(await readFile(path.join(distDir, 'manifest.json'), 'utf8'));
-  browserCdp = await openFixtureBrowser(distDir, { gatewayDirectory: path.dirname(gatewayConfigPath), debugPort: PORT_CDP });
+  browserCdp = await openFixtureBrowser(distDir, {
+    executablePath: BROWSER, gatewayDirectory: path.dirname(gatewayConfigPath), debugPort: PORT_CDP,
+  });
+  const { product } = await browserCdp.send('Browser.getVersion');
+  console.log('Smoke browser:', product, BROWSER);
   extensionId = browserCdp.extensionId;
   assert.match(extensionId, /^[a-p]{32}$/);
   const extensionOrigin = `chrome-extension://${extensionId}`;
   const workerUrl = `${extensionOrigin}/${builtManifest.background.service_worker}`;
   const isExtensionWorker = (target) => target.type === 'service_worker' && target.url === workerUrl;
 
-  if (isolated) {
-    console.log('ISOLATED: no system installation or registry changes. Installed-host verification excluded.');
-  } else {
-    if (existsSync(SMOKE_INSTALLED_EXE) || existsSync(HOST_MANIFEST)) throw Error('Test host already exists');
-    ownsInstallation = true;
-    process.once('exit', uninstallSmokeHost);
-    const install = spawnSync(GATEWAY_EXE,
-      ['--host-name', HOST_NAME, '--install', '--allow', `${extensionOrigin}/`], {encoding:'utf8'});
-    assert.equal(install.status, 0, 'Test gateway installation failed');
-    const manifest = JSON.parse(await readFile(HOST_MANIFEST, 'utf8'));
-    assert.equal(manifest.name, HOST_NAME);
-    assert.deepEqual(manifest.allowed_origins, [`${extensionOrigin}/`]);
-    gatewayInstalled = true;
-  }
-
-  // Open Options from PolyPage itself so the navigation has an extension initiator.
-  const optionsUrl = `${extensionOrigin}/${builtManifest.options_page}`;
   const worker = await waitForTarget(isExtensionWorker, 'PolyPage service worker', 30000);
   const workerCdp = await connect(worker);
   try {
+    if (useChrome) {
+      const brands = await workerCdp.eval('navigator.userAgentData?.brands.map(b => b.brand) ?? []');
+      assertGoogleChrome(product, brands);
+      console.log('Verified Google Chrome in the extension worker:', brands);
+    }
+    if (isolated) {
+      console.log('ISOLATED: no system installation or registry changes. Installed-host verification excluded.');
+    } else {
+      if ([SMOKE_INSTALLED_EXE, HOST_MANIFEST, FIREFOX_MANIFEST].some(existsSync)) throw Error('Test host already exists');
+      ownsInstallation = true;
+      process.once('exit', uninstallSmokeHost);
+      const install = spawnSync(GATEWAY_EXE,
+        ['--host-name', HOST_NAME, '--install', '--allow', `${extensionOrigin}/`], {encoding:'utf8'});
+      assert.equal(install.status, 0, 'Test gateway installation failed');
+      const manifest = JSON.parse(await readFile(HOST_MANIFEST, 'utf8'));
+      assert.equal(manifest.name, HOST_NAME);
+      assert.deepEqual(manifest.allowed_origins, [`${extensionOrigin}/`]);
+      gatewayInstalled = true;
+      console.log('Installed test gateway:', HOST_NAME, 'for', extensionOrigin);
+    }
+
+    // Open Options from PolyPage itself so the navigation has an extension initiator.
     await workerCdp.eval(`
       (async () => {
         for (let attempt = 0; attempt < 60; attempt++) {
@@ -901,6 +918,7 @@ try {
   }
   check('extension loaded (service worker registered)', true);
 
+  const optionsUrl = `${extensionOrigin}/${builtManifest.options_page}`;
   const optionsTarget = await waitForTarget(
     (t) => t.type === 'page' && t.url === optionsUrl,
     'options page',
@@ -2419,6 +2437,16 @@ try {
       }
     }
     check('test gateway executable removed', !existsSync(SMOKE_INSTALLED_EXE));
+    check('test gateway manifests removed', !existsSync(HOST_MANIFEST) && !existsSync(FIREFOX_MANIFEST));
+    // The installer registers the same temporary host for all three browsers.
+    const registry = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', String.raw`
+      $ErrorActionPreference = 'Stop'
+      foreach ($browser in 'Google\Chrome', 'Microsoft\Edge', 'Mozilla') {
+        $key = "HKCU:\Software\$browser\NativeMessagingHosts\$env:SMOKE_HOST"
+        if (Test-Path -LiteralPath $key) { throw "Test registration still exists at $key" }
+      }
+    `], { env: { ...process.env, SMOKE_HOST: HOST_NAME }, encoding: 'utf8', windowsHide: true, timeout: 15000 });
+    check('test gateway registry entries removed', registry.status === 0, registry.stderr || registry.error?.message);
   }
   await rm(path.dirname(gatewayConfigPath), { recursive: true, force: true }).catch(() => {});
 }

@@ -6,57 +6,41 @@ using Xunit;
 namespace PolyPage.Gateway.Tests;
 
 /// <summary>M-48: Whisper HTTP verbose_json path (CLI covered by M-15).</summary>
-public class WhisperHttpTests : IDisposable
+public class WhisperHttpTests
 {
-    private readonly HttpListener _listener = new();
-    private readonly string _baseUrl;
-    private string _responseJson =
-        "{\"text\":\"hello world\",\"segments\":[{\"start\":0,\"end\":1.5,\"text\":\"hello world\"}]}";
-
-    public WhisperHttpTests()
+    private static async Task<TranscriptResult?> TranscribeAsync(string responseJson)
     {
-        var port = GetFreePort();
-        _baseUrl = $"http://127.0.0.1:{port}/";
-        _listener.Prefixes.Add(_baseUrl);
-        _listener.Start();
-        _ = Task.Run(async () =>
+        using var listener = new HttpListener();
+        var backend = new WhisperBackend(new WhisperBackendConfig
         {
-            while (_listener.IsListening)
-            {
-                HttpListenerContext ctx;
-                try { ctx = await _listener.GetContextAsync(); }
-                catch { break; }
-                var json = _responseJson;
-                var payload = Encoding.UTF8.GetBytes(json);
-                ctx.Response.StatusCode = 200;
-                ctx.Response.ContentType = "application/json";
-                ctx.Response.OutputStream.Write(payload);
-                ctx.Response.Close();
-            }
+            Id = "whisper-http",
+            Url = LoopbackHttp.Start(listener),
+            Model = "whisper-1",
+            TimeoutMs = 5000,
         });
-    }
 
-    private static int GetFreePort()
-    {
-        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        listener.Stop();
-        return port;
+        var request = listener.GetContextAsync();
+        var transcription = backend.TranscribeAsync(
+            new byte[] { 1, 2, 3 }, "audio/webm", new TranslateContext("en", "zh"), CancellationToken.None);
+        // A client-side failure before the POST must not count as a rejected response.
+        if (await Task.WhenAny(request, transcription) == transcription)
+            throw new InvalidOperationException("Whisper completed before reaching the HTTP fixture.", transcription.Exception);
+
+        var context = await request;
+        await context.Request.InputStream.CopyToAsync(Stream.Null);
+        Assert.Equal("POST", context.Request.HttpMethod);
+        Assert.Equal("/v1/audio/transcriptions", context.Request.Url?.AbsolutePath);
+        context.Response.StatusCode = 200;
+        context.Response.ContentType = "application/json";
+        context.Response.Close(Encoding.UTF8.GetBytes(responseJson), false);
+        return await transcription;
     }
 
     [Fact]
     public async Task HttpTranscribeParsesVerboseJson()
     {
-        var backend = new WhisperBackend(new WhisperBackendConfig
-        {
-            Id = "whisper-http",
-            Url = _baseUrl.TrimEnd('/'),
-            Model = "whisper-1",
-            TimeoutMs = 5000,
-        });
-        var result = await backend.TranscribeAsync(
-            new byte[] { 1, 2, 3 }, "audio/webm", new TranslateContext("en", "zh"), CancellationToken.None);
+        var result = await TranscribeAsync(
+            """{"text":"hello world","segments":[{"start":0,"end":1.5,"text":"hello world"}]}""");
         Assert.Equal("hello world", result?.Text);
         Assert.NotNull(result?.Segments);
         Assert.Single(result!.Segments!);
@@ -73,24 +57,21 @@ public class WhisperHttpTests : IDisposable
     [InlineData("{\"segments\":[{\"text\":\"missing timestamp\"}]}")]
     [InlineData("{\"segments\":[{\"start\":2,\"end\":1,\"text\":\"invalid range\"}]}")]
     [InlineData("not valid JSON")]
-    public async Task HttpTranscribeRejectsStructuredResponsesWithoutContent(string responseJson)
+    public Task HttpTranscribeRejectsStructuredResponsesWithoutContent(string responseJson)
+        => AssertInvalidResponseAsync(responseJson);
+
+    private static async Task AssertInvalidResponseAsync(string responseJson)
     {
-        _responseJson = responseJson;
-        var backend = new WhisperBackend(new WhisperBackendConfig
-        {
-            Id = "whisper-http",
-            Url = _baseUrl.TrimEnd('/'),
-            Model = "whisper-1",
-            TimeoutMs = 5000,
-        });
-        var error = await Assert.ThrowsAsync<GatewayBackendException>(
-            () => backend.TranscribeAsync(
-                new byte[] { 1, 2, 3 }, "audio/webm", new TranslateContext("en", "zh"), CancellationToken.None));
+        var error = await Assert.ThrowsAsync<GatewayBackendException>(() => TranscribeAsync(responseJson));
         Assert.Equal(RpcCodes.InvalidResponse, error.RpcCode);
     }
 
-    public void Dispose()
+    [Fact]
+    public async Task ConcurrentWhisperListenersRejectEmptyText()
     {
-        try { _listener.Stop(); _listener.Close(); } catch { /* ignore */ }
+        // Each request needs an independent listener, just as separate test classes do.
+        await Parallel.ForEachAsync(Enumerable.Range(0, 128),
+            new ParallelOptions { MaxDegreeOfParallelism = 8 },
+            (_, _) => new ValueTask(AssertInvalidResponseAsync("""{"text":""}""")));
     }
 }

@@ -19,10 +19,7 @@ public class OllamaBackendTests : IDisposable
 
     public OllamaBackendTests()
     {
-        var port = GetFreePort();
-        _baseUrl = $"http://127.0.0.1:{port}";
-        _listener.Prefixes.Add(_baseUrl + "/");
-        _listener.Start();
+        _baseUrl = LoopbackHttp.Start(_listener);
         _ = Task.Run(ServeAsync);
     }
 
@@ -125,15 +122,6 @@ public class OllamaBackendTests : IDisposable
         TimeoutMs = 5000,
         SupportsVision = vision,
     });
-
-    private static int GetFreePort()
-    {
-        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        listener.Stop();
-        return port;
-    }
 
     [Fact]
     public async Task DiscoveryAndStrictChatEndpoint()

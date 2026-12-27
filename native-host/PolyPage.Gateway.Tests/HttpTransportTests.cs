@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using PolyPage.Gateway.Backends;
 
@@ -20,12 +19,7 @@ public sealed class HttpTransportTests : IDisposable
 
     public HttpTransportTests()
     {
-        using var port = new TcpListener(IPAddress.Loopback, 0);
-        port.Start();
-        _url = "http://" + port.LocalEndpoint;
-        port.Stop();
-        _listener.Prefixes.Add(_url + "/");
-        _listener.Start();
+        _url = LoopbackHttp.Start(_listener);
     }
 
     private async Task<HttpListenerResponse> Accept()

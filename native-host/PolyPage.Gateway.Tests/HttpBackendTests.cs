@@ -24,10 +24,7 @@ public class HttpBackendTests : IDisposable
 
     public HttpBackendTests()
     {
-        var port = GetFreePort();
-        _baseUrl = $"http://127.0.0.1:{port}/";
-        _listener.Prefixes.Add(_baseUrl);
-        _listener.Start();
+        _baseUrl = LoopbackHttp.Start(_listener) + "/";
         _ = Task.Run(async () =>
         {
             while (_listener.IsListening)
@@ -54,15 +51,6 @@ public class HttpBackendTests : IDisposable
                 ctx.Response.Close();
             }
         });
-    }
-
-    private static int GetFreePort()
-    {
-        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        listener.Stop();
-        return port;
     }
 
     private HttpBackend MakeBackend(string responsePath) => new(new HttpBackendConfig
